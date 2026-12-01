@@ -251,6 +251,52 @@ private slots:
         QCOMPARE(prefs->hostEncoderForHost(QStringLiteral("fp_host_b")), StreamingPreferences::HEC_HARDWARE_VULKAN);
         QVERIFY(prefs->adaptiveRefinementForHost(QStringLiteral("fp_host_b")));
         QCOMPARE(prefs->matchHostResolutionOverrideState(QStringLiteral("fp_host_b")), 1);
+
+        // Adaptive refinement tolerance defaults to 4%, clamps 0..10, persists per host, and clears with clearHostOverrides
+        QSignalSpy toleranceSpy(prefs, &StreamingPreferences::hostAdaptiveRefinementToleranceChanged);
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QStringLiteral("fp_host_a")), 4);
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QString()), 4);
+
+        prefs->setAdaptiveRefinementToleranceForHost(QString(), 0);
+        QCOMPARE(toleranceSpy.count(), 0);
+
+        prefs->setAdaptiveRefinementToleranceForHost(QStringLiteral("fp_host_a"), -3);
+        QCOMPARE(toleranceSpy.count(), 1);
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QStringLiteral("fp_host_a")), 0);
+
+        prefs->setAdaptiveRefinementToleranceForHost(QStringLiteral("fp_host_b"), 42);
+        QCOMPARE(toleranceSpy.count(), 2);
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QStringLiteral("fp_host_b")), 10);
+
+        // Redundant write does not emit signal
+        prefs->setAdaptiveRefinementToleranceForHost(QStringLiteral("fp_host_b"), 10);
+        QCOMPARE(toleranceSpy.count(), 2);
+
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QStringLiteral("fp_host_a")), 0);
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QStringLiteral("fp_host_b")), 10);
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QStringLiteral("fp_other")), 4);
+
+        // Setting back to default 4 removes entry cleanly
+        prefs->setAdaptiveRefinementToleranceForHost(QStringLiteral("fp_host_a"), 4);
+        QVERIFY(!prefs->hostAdaptiveRefinementTolerance.contains(QStringLiteral("fp_host_a")));
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QStringLiteral("fp_host_a")), 4);
+
+        // clearHostOverrides removes host A tolerance without affecting host B
+        prefs->setAdaptiveRefinementToleranceForHost(QStringLiteral("fp_host_a"), 2);
+        QVERIFY(prefs->clearHostOverrides(QStringLiteral("fp_host_a")));
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QStringLiteral("fp_host_a")), 4);
+        QCOMPARE(prefs->adaptiveRefinementToleranceForHost(QStringLiteral("fp_host_b")), 10);
+
+        // Percent-to-threshold mapping contract
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(-5), 0);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(0), 0);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(4), 10);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(10), 26);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(99), 26);
     }
 
 private:

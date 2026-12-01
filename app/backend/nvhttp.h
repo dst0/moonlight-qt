@@ -176,7 +176,8 @@ public:
              bool sdsTileRefinement = false,
              bool sdsLosslessMode = false,
              const QString& sdsLosslessHash = QString(),
-             const QString& sdsLosslessEncoder = QString());
+             const QString& sdsLosslessEncoder = QString(),
+             int sdsTileRefinementThreshold = 10);
 
     QVector<NvApp>
     getAppList();

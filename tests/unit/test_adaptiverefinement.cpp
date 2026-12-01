@@ -1,3 +1,4 @@
+#include "settings/streamingpreferences.h"
 #include "streaming/video/adaptiverefinement.h"
 #include "streaming/video/adaptiverefinement_codec.h"
 #include "tests.h"
@@ -398,6 +399,19 @@ private slots:
         // Average reflects completed 250ms buckets
         QTest::qWait(260);
         QVERIFY(inbox.averageBitrateMbps() > 0.0);
+    }
+
+    void tolerancePercentToThresholdMappingAndClamping()
+    {
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(-10), 0);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(0), 0);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(1), 3);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(2), 5);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(3), 8);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(4), 10);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(5), 13);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(10), 26);
+        QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(100), 26);
     }
 };
 

@@ -397,13 +397,43 @@ private slots:
         QVERIFY(!capturedRequests[1].contains(QStringLiteral("sdsChromaMode")));
         QVERIFY(!capturedRequests[1].contains(QStringLiteral("sdsTileRefinement")));
 
-        // Adaptive tile refinement sends sdsTileRefinement=1 and suppresses hdrMode=1
+        // Adaptive tile refinement sends sdsTileRefinement=1 and sdsTileRefinementThreshold, and suppresses hdrMode=1
         http.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false,
                       rtspUrl, QString(), QString(), true);
         QCOMPARE(capturedRequests.size(), 3);
         QVERIFY(capturedRequests[2].contains(QStringLiteral("sdsTileRefinement=1")));
+        QVERIFY(capturedRequests[2].contains(QStringLiteral("sdsTileRefinementThreshold=10")));
         QVERIFY(!capturedRequests[2].contains(QStringLiteral("hdrMode=1")));
         QVERIFY(!capturedRequests[2].contains(QStringLiteral("sdsChromaMode")));
+
+        // Custom thresholds (0, 26) and clamping (-5 -> 0, 99 -> 32)
+        http.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false,
+                      rtspUrl, QString(), QString(), true, false, QString(), QString(), 0);
+        QCOMPARE(capturedRequests.size(), 4);
+        QVERIFY(capturedRequests[3].contains(QStringLiteral("sdsTileRefinement=1&sdsTileRefinementThreshold=0")));
+
+        http.startApp(QStringLiteral("resume"), false, 1, &cfg, false, false, 0, false,
+                      rtspUrl, QString(), QString(), true, false, QString(), QString(), 26);
+        QCOMPARE(capturedRequests.size(), 5);
+        QVERIFY(capturedRequests[4].contains(QStringLiteral("sdsTileRefinement=1&sdsTileRefinementThreshold=26")));
+
+        http.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false,
+                      rtspUrl, QString(), QString(), true, false, QString(), QString(), -5);
+        QCOMPARE(capturedRequests.size(), 6);
+        QVERIFY(capturedRequests[5].contains(QStringLiteral("sdsTileRefinementThreshold=0")));
+
+        http.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false,
+                      rtspUrl, QString(), QString(), true, false, QString(), QString(), 99);
+        QCOMPARE(capturedRequests.size(), 7);
+        QVERIFY(capturedRequests[6].contains(QStringLiteral("sdsTileRefinementThreshold=32")));
+
+        // Lossless mode suppresses both sdsTileRefinement and sdsTileRefinementThreshold
+        http.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false,
+                      rtspUrl, QString(), QString(), true, true, QStringLiteral("crc32c"), QStringLiteral("auto"), 0);
+        QCOMPARE(capturedRequests.size(), 8);
+        QVERIFY(capturedRequests[7].contains(QStringLiteral("sdsLosslessMode=1")));
+        QVERIFY(!capturedRequests[7].contains(QStringLiteral("sdsTileRefinement")));
+        QVERIFY(!capturedRequests[7].contains(QStringLiteral("sdsTileRefinementThreshold")));
     }
 
 private:

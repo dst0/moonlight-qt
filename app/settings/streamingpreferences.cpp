@@ -68,6 +68,7 @@
 #define SER_SDSHOSTADAPTERS "sdshostadapters"
 #define SER_SDSHOSTCAPTUREADAPTERS "sdshostcaptureadapters"
 #define SER_SDSHOSTADAPTIVEREFINEMENT "sdshostadaptiverefinement"
+#define SER_SDSHOSTADAPTIVEREFINEMENTTOLERANCE "sdshostadaptiverefinementtolerance"
 #define SER_SDSHOSTMATCHRES "sdshostmatchres"
 #define SER_SDSHOSTREVERTRES "sdshostrevertres"
 #define SER_HOSTGAMEOPTS "hostgameopts"
@@ -219,6 +220,7 @@ void StreamingPreferences::reload()
     hostAdapterOverrides = settings.value(SER_SDSHOSTADAPTERS, QVariantMap()).toMap();
     hostCaptureAdapterOverrides = settings.value(SER_SDSHOSTCAPTUREADAPTERS, QVariantMap()).toMap();
     hostAdaptiveRefinement = settings.value(SER_SDSHOSTADAPTIVEREFINEMENT, QVariantMap()).toMap();
+    hostAdaptiveRefinementTolerance = settings.value(SER_SDSHOSTADAPTIVEREFINEMENTTOLERANCE, QVariantMap()).toMap();
     hostMatchResolutionOverrides = settings.value(SER_SDSHOSTMATCHRES, QVariantMap()).toMap();
     hostRevertResolutionOverrides = settings.value(SER_SDSHOSTREVERTRES, QVariantMap()).toMap();
     hostGameOptimizationsOverrides = settings.value(SER_HOSTGAMEOPTS, QVariantMap()).toMap();
@@ -452,6 +454,7 @@ void StreamingPreferences::save()
     settings.setValue(SER_SDSHOSTADAPTERS, hostAdapterOverrides);
     settings.setValue(SER_SDSHOSTCAPTUREADAPTERS, hostCaptureAdapterOverrides);
     settings.setValue(SER_SDSHOSTADAPTIVEREFINEMENT, hostAdaptiveRefinement);
+    settings.setValue(SER_SDSHOSTADAPTIVEREFINEMENTTOLERANCE, hostAdaptiveRefinementTolerance);
     settings.setValue(SER_SDSHOSTMATCHRES, hostMatchResolutionOverrides);
     settings.setValue(SER_SDSHOSTREVERTRES, hostRevertResolutionOverrides);
     settings.setValue(SER_HOSTGAMEOPTS, hostGameOptimizationsOverrides);
@@ -623,6 +626,50 @@ void StreamingPreferences::setAdaptiveRefinementForHost(const QString& fingerpri
     emit hostAdaptiveRefinementChanged();
 }
 
+int StreamingPreferences::adaptiveRefinementToleranceForHost(const QString& fingerprint) const
+{
+    if (fingerprint.isEmpty() || !hostAdaptiveRefinementTolerance.contains(fingerprint)) {
+        return 4;
+    }
+    bool ok = false;
+    const int val = hostAdaptiveRefinementTolerance.value(fingerprint).toInt(&ok);
+    if (!ok) {
+        return 4;
+    }
+    return qBound(0, val, 10);
+}
+
+void StreamingPreferences::setAdaptiveRefinementToleranceForHost(const QString& fingerprint, int percent)
+{
+    if (fingerprint.isEmpty()) {
+        return;
+    }
+    const int clamped = qBound(0, percent, 10);
+    if (clamped == 4) {
+        if (!hostAdaptiveRefinementTolerance.contains(fingerprint)) {
+            return;
+        }
+        hostAdaptiveRefinementTolerance.remove(fingerprint);
+        emit hostAdaptiveRefinementToleranceChanged();
+        return;
+    }
+    if (hostAdaptiveRefinementTolerance.contains(fingerprint)) {
+        bool ok = false;
+        const int existing = hostAdaptiveRefinementTolerance.value(fingerprint).toInt(&ok);
+        if (ok && existing == clamped) {
+            return;
+        }
+    }
+    hostAdaptiveRefinementTolerance.insert(fingerprint, clamped);
+    emit hostAdaptiveRefinementToleranceChanged();
+}
+
+int StreamingPreferences::adaptiveRefinementThresholdFromPercent(int percent)
+{
+    const int clamped = qBound(0, percent, 10);
+    return (clamped * 255 + 50) / 100;
+}
+
 int StreamingPreferences::matchHostResolutionOverrideState(const QString& fingerprint) const
 {
     return lookupBoolOverrideState(hostMatchResolutionOverrides, fingerprint);
@@ -729,6 +776,7 @@ bool StreamingPreferences::clearHostOverrides(const QString& fingerprint)
     removeMapEntry(hostAdapterOverrides, [this]() { emit hostAdapterOverridesChanged(); });
     removeMapEntry(hostCaptureAdapterOverrides, [this]() { emit hostCaptureAdapterOverridesChanged(); });
     removeMapEntry(hostAdaptiveRefinement, [this]() { emit hostAdaptiveRefinementChanged(); });
+    removeMapEntry(hostAdaptiveRefinementTolerance, [this]() { emit hostAdaptiveRefinementToleranceChanged(); });
     removeMapEntry(hostMatchResolutionOverrides, [this]() { emit hostMatchResolutionOverridesChanged(); });
     removeMapEntry(hostRevertResolutionOverrides, [this]() { emit hostRevertResolutionOverridesChanged(); });
     removeMapEntry(hostGameOptimizationsOverrides, [this]() { emit hostGameOptimizationsOverridesChanged(); });
