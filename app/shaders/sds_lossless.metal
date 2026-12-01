@@ -153,8 +153,8 @@ inline bool decode_rice_chan(
 }
 
 kernel void cs_copy_rects(
-    device const uchar* prev_bgra [[buffer(0)]],
-    device uchar* curr_bgra [[buffer(1)]],
+    device const uint* prev_bgra [[buffer(0)]],
+    device uint* curr_bgra [[buffer(1)]],
     constant DecodeParams& params [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -169,12 +169,9 @@ kernel void cs_copy_rects(
             sy = r.src_y + (gid.y - r.dst_y);
         }
     }
-    device const uchar* sp = prev_bgra + ulong(sy) * ulong(params.stride) + ulong(sx) * 4ul;
-    device uchar* dp = curr_bgra + ulong(gid.y) * ulong(params.stride) + ulong(gid.x) * 4ul;
-    dp[0] = sp[0];
-    dp[1] = sp[1];
-    dp[2] = sp[2];
-    dp[3] = 255u;
+    uint stride_u32 = params.stride >> 2;
+    curr_bgra[ulong(gid.y) * ulong(stride_u32) + ulong(gid.x)] =
+        prev_bgra[ulong(sy) * ulong(stride_u32) + ulong(sx)] | 0xFF000000u;
 }
 
 kernel void cs_decode_tiles(
@@ -339,6 +336,64 @@ kernel void cs_decode_tiles(
             ycocgr_to_rgb8_i(yv, cov, cgv, r, g, b);
             px[0] = b; px[1] = g; px[2] = r; px[3] = 255u;
         }
+    }
+}
+
+kernel void cs_crc32c_segments(
+    device const uchar* bgra [[buffer(0)]],
+    device uint* seg_crcs [[buffer(1)]],
+    constant uint* crc_table [[buffer(2)]],
+    constant DecodeParams& params [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint sh_tbl[256];
+    threadgroup uint sh_tile[32u * 33u];
+
+    for (uint i = lid; i < 256u; i += 32u) {
+        sh_tbl[i] = crc_table[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint y_base = tgid.y * 32u;
+    uint seg_x = tgid.x * 256u;
+    uint seg_end = min(seg_x + 256u, params.width);
+    uint y = y_base + lid;
+    bool row_valid = (y < params.height);
+    uint crc = 0xFFFFFFFFu;
+    device const uint* bgra_u32 = reinterpret_cast<device const uint*>(bgra);
+    uint stride_u32 = params.stride >> 2;
+
+    for (uint x0 = seg_x; x0 < seg_end; x0 += 32u) {
+        uint gx = x0 + lid;
+        bool x_valid = (gx < seg_end);
+        for (uint r = 0u; r < 32u; ++r) {
+            uint gy = y_base + r;
+            sh_tile[r * 33u + lid] = (x_valid && gy < params.height)
+                ? bgra_u32[ulong(gy) * ulong(stride_u32) + ulong(gx)]
+                : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (row_valid) {
+            uint n = min(32u, seg_end - x0);
+            uint row_off = lid * 33u;
+            for (uint k = 0u; k < n; ++k) {
+                uint px = sh_tile[row_off + k];
+                uint b = px & 0xFFu;
+                uint g = (px >> 8) & 0xFFu;
+                uint r = (px >> 16) & 0xFFu;
+                crc = (crc >> 8) ^ sh_tbl[(crc ^ r) & 0xFFu];
+                crc = (crc >> 8) ^ sh_tbl[(crc ^ g) & 0xFFu];
+                crc = (crc >> 8) ^ sh_tbl[(crc ^ b) & 0xFFu];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row_valid) {
+        uint segs_x = (params.width + 255u) >> 8;
+        seg_crcs[ulong(y) * ulong(segs_x) + ulong(tgid.x)] = crc ^ 0xFFFFFFFFu;
     }
 }
 

@@ -234,6 +234,7 @@ HEADERS += \
     settings/streamingpreferences.h \
     streaming/input/input.h \
     streaming/input/keymapping.h \
+    streaming/pendingoverlays.h \
     streaming/session.h \
     streaming/audio/renderers/renderer.h \
     streaming/audio/renderers/sdl.h \
@@ -305,7 +306,7 @@ HEADERS += \
     streaming/video/lossless_sdl.h
 macx {
     SOURCES += streaming/video/lossless_metal.mm
-    HEADERS += streaming/video/lossless_metal.h
+    HEADERS += streaming/video/lossless_metal.h streaming/video/lossless_render_slots.h
 } else:win32:!winrt {
     SOURCES += streaming/video/lossless_d3d11.cpp
     HEADERS += \

@@ -32,6 +32,7 @@ SOURCES += \
     tst_nvhttp.cpp \
     tst_preferences.cpp \
     test_adaptiverefinement.cpp \
+    test_connectionframestats.cpp \
     test_lossless_codec.cpp \
     test_packed444.cpp \
     $$APP_DIR/backend/boxartmanager.cpp \

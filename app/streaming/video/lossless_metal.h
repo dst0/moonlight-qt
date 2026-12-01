@@ -4,6 +4,7 @@
 
 #include <QMutex>
 
+#include <atomic>
 #include <vector>
 
 class LosslessMetalRenderer final : public ILosslessRenderer
@@ -29,14 +30,15 @@ public:
                        std::uint64_t& outHashUs) override;
 
     void renderOnMainThread() override;
+    void stopWaiting() override;
     bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;
     void notifyOverlayUpdated(Overlay::OverlayType type) override;
 
     const char* backendName() const override
     {
-        return m_UsingGpuCompute ? "Metal-GPU-Compute" : "Metal-CPU-SIMD";
+        return m_UsingGpuCompute.load(std::memory_order_acquire) ? "Metal-GPU-Compute" : "Metal-CPU-SIMD";
     }
-    bool isGpuComputeActive() const override { return m_UsingGpuCompute; }
+    bool isGpuComputeActive() const override { return m_UsingGpuCompute.load(std::memory_order_acquire); }
     bool supportsGpuCompute() const override { return m_GpuPipelineReady; }
 
     // Headless Metal GPU decode helper for automated bit-exact cross-parity unit testing
@@ -56,9 +58,8 @@ private:
     int m_StreamHeight = 0;
     bool m_EnableVsync = true;
     bool m_GpuPipelineReady = false;
-    bool m_UsingGpuCompute = false;
+    std::atomic_bool m_UsingGpuCompute {false};
 
     sds::lossless::cpu_decoder_t m_CpuDecoder;
-    QMutex m_FrameMutex;
-    bool m_OverlayDirty[Overlay::OverlayMax] {};
+    std::atomic<bool> m_OverlayDirty[Overlay::OverlayMax] {};
 };

@@ -30,6 +30,7 @@ int main(int argc, char** argv)
     failures += runPacked444Tests(argc, argv) != 0;
     failures += runAdaptiveRefinementTests(argc, argv) != 0;
     failures += runLosslessCodecTests(argc, argv) != 0;
+    failures += runConnectionFrameStatsTests(argc, argv) != 0;
 
     qInfo("%s: %d test group(s) failed", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

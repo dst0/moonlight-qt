@@ -101,13 +101,43 @@ private slots:
         }
 
         const uint32_t full = sds::lossless::crc32c_rgb24_from_bgra(bgra.data(), w * 4, w, h);
+        std::vector<uint32_t> rowCrcs(static_cast<size_t>(h));
         uint32_t combined = sds::lossless::crc32c_rgb24_from_bgra_row(bgra.data(), w);
+        rowCrcs[0] = combined;
         for (int y = 1; y < h; ++y) {
             const uint32_t rowCrc = sds::lossless::crc32c_rgb24_from_bgra_row(
                 bgra.data() + static_cast<size_t>(y) * w * 4u, w);
+            rowCrcs[static_cast<size_t>(y)] = rowCrc;
             combined = sds::lossless::crc32c_combine(combined, rowCrc, static_cast<uint64_t>(w) * 3ULL);
         }
         QCOMPARE(combined, full);
+        QCOMPARE(sds::lossless::crc32c_combine_rows(rowCrcs.data(), rowCrcs.size(), static_cast<uint64_t>(w) * 3ULL), full);
+
+        const int widths[] = {1, 17, 255, 256, 257, 1366, 1920, 2560};
+        for (int tw : widths) {
+            const int th = 7;
+            std::vector<uint8_t> img(static_cast<size_t>(tw) * th * 4u);
+            for (size_t i = 0; i < img.size(); ++i) {
+                state = state * 1664525u + 1013904223u;
+                img[i] = static_cast<uint8_t>(state >> 24);
+            }
+            const uint32_t expected = sds::lossless::crc32c_rgb24_from_bgra(img.data(), tw * 4, tw, th);
+            std::vector<uint32_t> rCrcs(static_cast<size_t>(th));
+            const int segsX = (tw + 255) / 256;
+            std::vector<uint32_t> segCrcs(static_cast<size_t>(th) * static_cast<size_t>(segsX));
+            for (int y = 0; y < th; ++y) {
+                const uint8_t* rowPtr = img.data() + static_cast<size_t>(y) * tw * 4u;
+                rCrcs[static_cast<size_t>(y)] = sds::lossless::crc32c_rgb24_from_bgra_row(rowPtr, tw);
+                for (int s = 0; s < segsX; ++s) {
+                    const int sx = s * 256;
+                    const int sw = std::min(256, tw - sx);
+                    segCrcs[static_cast<size_t>(y) * segsX + s] =
+                        sds::lossless::crc32c_rgb24_from_bgra_row(rowPtr + static_cast<size_t>(sx) * 4u, sw);
+                }
+            }
+            QCOMPARE(sds::lossless::crc32c_combine_rows(rCrcs.data(), rCrcs.size(), static_cast<uint64_t>(tw) * 3ULL), expected);
+            QCOMPARE(sds::lossless::crc32c_combine_row_segments(segCrcs.data(), tw, th, 256), expected);
+        }
     }
 
     void blake3KnownVectors()
@@ -341,7 +371,7 @@ private slots:
                         sds::lossless::control_msg_t msg {};
                         if (sds::lossless::parse_control_msg(
                                 reinterpret_cast<const uint8_t*>(rxBuf.constData()),
-                                static_cast<size_t>(rxBuf.size()), msg)) {
+                                sds::lossless::CONTROL_MSG_SIZE, msg)) {
                             if (msg.type == sds::lossless::control_msg_e::request_keyframe) {
                                 sawKeyframeReq = true;
                             }
@@ -609,7 +639,7 @@ private slots:
                         sds::lossless::control_msg_t msg {};
                         if (sds::lossless::parse_control_msg(
                                 reinterpret_cast<const uint8_t*>(rxBuf.constData()),
-                                static_cast<size_t>(rxBuf.size()), msg)) {
+                                sds::lossless::CONTROL_MSG_SIZE, msg)) {
                             if (msg.type == sds::lossless::control_msg_e::request_keyframe) {
                                 ++keyframeRequests;
                                 if (keyframeRequests == 1) {
@@ -808,6 +838,84 @@ private slots:
                              expectedFrames[i]->data(), expectedDims[i].first * 4,
                              expectedDims[i].first, expectedDims[i].second);
         }
+    }
+
+    void clientSendsAckFrameControlMessages()
+    {
+        const TestCert hostCert = TestCerts::makeSelfSigned("host-ack");
+        const TestCert clientCert = TestCerts::makeSelfSigned("client-ack");
+
+        QSslConfiguration srvCfg = QSslConfiguration::defaultConfiguration();
+        srvCfg.setLocalCertificate(hostCert.cert());
+        srvCfg.setPrivateKey(hostCert.key());
+        srvCfg.setPeerVerifyMode(QSslSocket::VerifyNone);
+
+        QSslServer server;
+        server.setSslConfiguration(srvCfg);
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        bool sawUpgrade = false;
+        std::vector<uint32_t> ackedArgs;
+        QByteArray rxBuf;
+
+        QObject::connect(&server, &QSslServer::pendingConnectionAvailable, &server, [&]() {
+            while (QTcpSocket* sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    rxBuf.append(sock->readAll());
+                    if (!sawUpgrade) {
+                        const int end = rxBuf.indexOf("\r\n\r\n");
+                        if (end >= 0) {
+                            rxBuf.remove(0, end + 4);
+                            sawUpgrade = true;
+                            sock->write("HTTP/1.1 101 Switching Protocols\r\n"
+                                        "Upgrade: sds-lossless-v1\r\n"
+                                        "Connection: Upgrade\r\n\r\n");
+                            sock->flush();
+                        }
+                    }
+                    while (sawUpgrade && rxBuf.size() >= static_cast<int>(sds::lossless::CONTROL_MSG_SIZE)) {
+                        sds::lossless::control_msg_t msg {};
+                        if (sds::lossless::parse_control_msg(
+                                reinterpret_cast<const uint8_t*>(rxBuf.constData()),
+                                sds::lossless::CONTROL_MSG_SIZE, msg)) {
+                            if (msg.type == sds::lossless::control_msg_e::ack_frame) {
+                                ackedArgs.push_back(msg.arg);
+                            }
+                        }
+                        rxBuf.remove(0, static_cast<int>(sds::lossless::CONTROL_MSG_SIZE));
+                    }
+                });
+            }
+        });
+
+        SdsLosslessClient::Config cfg;
+        cfg.host = QStringLiteral("127.0.0.1");
+        cfg.httpsPort = server.serverPort();
+        cfg.serverCert = hostCert.cert();
+        cfg.clientCert = clientCert.cert();
+        cfg.clientKey = clientCert.key();
+        cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
+
+        SdsLosslessClient client(cfg);
+        client.start();
+
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && (!sawUpgrade || ackedArgs.empty())) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QVERIFY(sawUpgrade);
+        QVERIFY(!ackedArgs.empty());
+        QCOMPARE(ackedArgs[0], 0u);
+
+        client.ackFrame(42u);
+        while (timer.elapsed() < 5000 && ackedArgs.size() < 2) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        client.stop();
+
+        QVERIFY(ackedArgs.size() >= 2);
+        QCOMPARE(ackedArgs[1], 42u);
     }
 };
 

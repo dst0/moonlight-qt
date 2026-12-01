@@ -2,6 +2,7 @@
 
 #include "streaming/video/lossless_codec.h"
 #include "streaming/video/lossless_hash.h"
+#include "streaming/video/lossless_render_slots.h"
 #include "test_metal_lossless.h"
 
 #define SDS_LOSSLESS_NO_BOOST_LOG 1
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <future>
 #include <vector>
 
 namespace {
@@ -65,7 +67,7 @@ public:
             };
             m_Copy = makePso(@"cs_copy_rects");
             m_Decode = makePso(@"cs_decode_tiles");
-            m_Crc = makePso(@"cs_crc32c_rows");
+            m_Crc = makePso(@"cs_crc32c_segments");
             [lib release];
             if (!m_Copy || !m_Decode || !m_Crc) return false;
 
@@ -143,7 +145,8 @@ public:
             m_Desc = [m_Device newBufferWithLength:descBytes options:MTLResourceStorageModeShared];
             m_CapDesc = descBytes;
         }
-        const std::size_t rowBytes = static_cast<std::size_t>(h) * sizeof(std::uint32_t);
+        const int segsX = (w + 255) / 256;
+        const std::size_t rowBytes = static_cast<std::size_t>(h) * static_cast<std::size_t>(segsX) * sizeof(std::uint32_t);
         if (rowBytes > m_CapRow) {
             [m_RowCrcs release];
             m_RowCrcs = [m_Device newBufferWithLength:rowBytes options:MTLResourceStorageModeShared];
@@ -168,10 +171,13 @@ public:
                                       parsed.copy_rects[i].w, parsed.copy_rects[i].h, 0, 0 };
         }
 
+        const bool useCopyRects = (!isKey && params->copy_rect_count > 0u);
+        id<MTLBuffer> dstBuf = (!isKey && !useCopyRects) ? m_Prev : m_Curr;
+
         @autoreleasepool {
             id<MTLCommandBuffer> cmd = [m_Queue commandBuffer];
             id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
-            if (!isKey) {
+            if (useCopyRects) {
                 [ce setComputePipelineState:m_Copy];
                 [ce setBuffer:m_Prev offset:0 atIndex:0];
                 [ce setBuffer:m_Curr offset:0 atIndex:1];
@@ -185,7 +191,7 @@ public:
                 [ce setComputePipelineState:m_Decode];
                 [ce setBuffer:m_Pkt offset:0 atIndex:0];
                 [ce setBuffer:m_Desc offset:0 atIndex:1];
-                [ce setBuffer:m_Curr offset:0 atIndex:2];
+                [ce setBuffer:dstBuf offset:0 atIndex:2];
                 [ce setBuffer:m_Params offset:0 atIndex:3];
                 [ce setBuffer:m_ErrFlag offset:0 atIndex:4];
                 [ce dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
@@ -193,12 +199,12 @@ public:
             }
             if (outHdr.hash_algo == sds::lossless::hash_algo_e::crc32c) {
                 [ce setComputePipelineState:m_Crc];
-                [ce setBuffer:m_Curr offset:0 atIndex:0];
+                [ce setBuffer:dstBuf offset:0 atIndex:0];
                 [ce setBuffer:m_RowCrcs offset:0 atIndex:1];
                 [ce setBuffer:m_CrcTable offset:0 atIndex:2];
                 [ce setBuffer:m_Params offset:0 atIndex:3];
-                [ce dispatchThreads:MTLSizeMake(outHdr.height, 1, 1)
-               threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [ce dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(segsX), (outHdr.height + 31u) / 32u, 1)
+                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
             [ce endEncoding];
             [cmd commit];
@@ -208,15 +214,12 @@ public:
         }
 
         outBgra.resize(frameBytes);
-        std::memcpy(outBgra.data(), [m_Curr contents], frameBytes);
+        std::memcpy(outBgra.data(), [dstBuf contents], frameBytes);
 
         outHashOk = true;
         if (outHdr.hash_algo == sds::lossless::hash_algo_e::crc32c) {
-            const auto* rowCrcs = static_cast<const std::uint32_t*>([m_RowCrcs contents]);
-            std::uint32_t combined = rowCrcs[0];
-            for (int y = 1; y < h; ++y) {
-                combined = sds::lossless::crc32c_combine(combined, rowCrcs[y], static_cast<std::uint64_t>(w) * 3ULL);
-            }
+            const auto* segCrcs = static_cast<const std::uint32_t*>([m_RowCrcs contents]);
+            const std::uint32_t combined = sds::lossless::crc32c_combine_row_segments(segCrcs, w, h, 256);
             const std::uint32_t expected =
                 static_cast<std::uint32_t>(outHdr.frame_hash[0]) |
                 (static_cast<std::uint32_t>(outHdr.frame_hash[1]) << 8) |
@@ -229,7 +232,9 @@ public:
         }
 
         m_W = w; m_H = h; m_HasPrev = true;
-        std::swap(m_Prev, m_Curr);
+        if (dstBuf == m_Curr) {
+            std::swap(m_Prev, m_Curr);
+        }
         return true;
     }
 
@@ -305,6 +310,41 @@ class MetalLosslessTest : public QObject
 {
     Q_OBJECT
 private slots:
+    void busyTexturesStayOwnedUntilCompletionOrStop()
+    {
+        using namespace std::chrono_literals;
+        for (bool stop : {false, true}) {
+            LosslessRenderSlots tracker;
+            QCOMPARE(tracker.retainPublished(), -1);
+            for (int index = 0; index < LosslessRenderSlots::Count; ++index) {
+                QCOMPARE(tracker.waitForWrite(), index);
+                tracker.publish(index);
+                QCOMPARE(tracker.retainPublished(), index);
+                QCOMPARE(tracker.retainPublished(), index);
+            }
+            tracker.release(0);
+            std::promise<void> started;
+            auto waiter = std::async(std::launch::async, [&] {
+                started.set_value();
+                return tracker.waitForWrite();
+            });
+            started.get_future().wait();
+            const bool stayedBlocked = waiter.wait_for(300ms) == std::future_status::timeout;
+            if (stop) {
+                tracker.stop();
+            } else {
+                tracker.release(0);
+            }
+            const bool woke = waiter.wait_for(2s) == std::future_status::ready;
+            if (!woke) {
+                tracker.stop();
+            }
+            QCOMPARE(waiter.get(), stop ? -1 : 0);
+            QVERIFY(stayedBlocked);
+            QVERIFY(woke);
+        }
+    }
+
     void metalGpuComputeEncodeAndDecodeCrossParity()
     {
         auto gpuEnc = sds::lossless::make_gpu_encoder_backend();
@@ -354,13 +394,24 @@ private slots:
         }
         std::vector<std::uint8_t> extra = makeRichDesktopBgra(w, 48, 9);
         std::memcpy(f4.data(), extra.data(), extra.size());
+        // f5: single-tile dirty patch after scroll (exercises copy_rect_count == 0 in-place path)
+        std::vector<std::uint8_t> f5 = f4;
+        for (int y = 96; y < 120; ++y) {
+            for (int x = 160; x < 184; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4u;
+                f5[idx + 0] ^= 0x33u;
+                f5[idx + 1] ^= 0x55u;
+                f5[idx + 2] ^= 0x77u;
+            }
+        }
 
-        const std::vector<std::vector<std::uint8_t>*> frames = { &f1, &f2, &f3, &f4 };
-        const std::array<sds::lossless::hash_algo_e, 4> algos = {
+        const std::vector<std::vector<std::uint8_t>*> frames = { &f1, &f2, &f3, &f4, &f5 };
+        const std::array<sds::lossless::hash_algo_e, 5> algos = {
             sds::lossless::hash_algo_e::crc32c,
             sds::lossless::hash_algo_e::crc32c,
             sds::lossless::hash_algo_e::crc32c,
-            sds::lossless::hash_algo_e::blake3
+            sds::lossless::hash_algo_e::blake3,
+            sds::lossless::hash_algo_e::crc32c
         };
 
         for (std::size_t fi = 0; fi < frames.size(); ++fi) {

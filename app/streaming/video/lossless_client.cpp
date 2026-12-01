@@ -289,7 +289,8 @@ private slots:
             m_Upgraded = true;
             m_Owner->setConnectedState(true);
 
-            // Sync hash mode & trigger immediate clean keyframe
+            // Enable end-to-end ACK pacing, sync hash mode & trigger immediate clean keyframe
+            sendControlSlot(static_cast<quint8>(sds::lossless::control_msg_e::ack_frame), 0);
             if (m_Cfg.hashAlgo != sds::lossless::hash_algo_e::crc32c) {
                 sendControlSlot(static_cast<quint8>(sds::lossless::control_msg_e::set_hash_algo),
                                 static_cast<quint32>(m_Cfg.hashAlgo));
@@ -453,6 +454,11 @@ void SdsLosslessClient::requestKeyframe()
 void SdsLosslessClient::setHashAlgo(sds::lossless::hash_algo_e algo)
 {
     sendControl(sds::lossless::control_msg_e::set_hash_algo, static_cast<std::uint32_t>(algo));
+}
+
+void SdsLosslessClient::ackFrame(std::uint32_t frameId)
+{
+    sendControl(sds::lossless::control_msg_e::ack_frame, frameId);
 }
 
 void SdsLosslessClient::sendControl(sds::lossless::control_msg_e msg, std::uint32_t arg)

@@ -577,10 +577,8 @@ bool LosslessD3D11Renderer::presentPacket(const std::uint8_t* packet,
         D3D11_MAPPED_SUBRESOURCE rms {};
         if (SUCCEEDED(m_Impl->ctx->Map(m_Impl->rowCrcStaging.Get(), 0, D3D11_MAP_READ, 0, &rms))) {
             const auto* rowCrcs = static_cast<const std::uint32_t*>(rms.pData);
-            std::uint32_t combined = rowCrcs[0];
-            for (int y = 1; y < h; ++y) {
-                combined = sds::lossless::crc32c_combine(combined, rowCrcs[y], static_cast<std::uint64_t>(w) * 3ULL);
-            }
+            const std::uint32_t combined = sds::lossless::crc32c_combine_rows(
+                rowCrcs, static_cast<std::size_t>(h), static_cast<std::uint64_t>(w) * 3ULL);
             m_Impl->ctx->Unmap(m_Impl->rowCrcStaging.Get(), 0);
             const std::uint32_t expected =
                 static_cast<std::uint32_t>(hdr.frame_hash[0]) |

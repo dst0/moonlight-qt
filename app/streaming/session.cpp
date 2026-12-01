@@ -194,27 +194,7 @@ void Session::clConnectionStatusUpdate(int connectionStatus)
                 "Connection status update: %d",
                 connectionStatus);
 
-    if (!s_ActiveSession->m_Preferences->connectionWarnings) {
-        return;
-    }
-
-    if (s_ActiveSession->m_MouseEmulationRefCount > 0) {
-        // Don't display the overlay if mouse emulation is already using it
-        return;
-    }
-
-    switch (connectionStatus)
-    {
-    case CONN_STATUS_POOR:
-        s_ActiveSession->m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate,
-                                                            s_ActiveSession->m_StreamConfig.bitrate > 5000 ?
-                                                                "Slow connection to PC\nReduce your bitrate" : "Poor connection to PC");
-        s_ActiveSession->m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
-        break;
-    case CONN_STATUS_OKAY:
-        s_ActiveSession->m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
-        break;
-    }
+    s_ActiveSession->m_PendingOverlays.setStatus(connectionStatus);
 }
 
 void Session::clSetHdrMode(bool enabled)
@@ -403,6 +383,7 @@ int Session::drSetup(int videoFormat, int width, int height, int frameRate, void
     s_ActiveSession->m_ActiveVideoWidth = width;
     s_ActiveSession->m_ActiveVideoHeight = height;
     s_ActiveSession->m_ActiveVideoFrameRate = frameRate;
+    LiSetPullVideoDecoderReady(false);
 
     // Defer decoder setup until we've started streaming so we
     // don't have to hide and show the SDL window (which seems to
@@ -1884,6 +1865,7 @@ void Session::toggleFullscreen()
     // to deadlock when transitioning out of fullscreen. Destroy the decoder before
     // exiting fullscreen as a workaround. See issue #973.
     SDL_LockMutex(m_DecoderLock);
+    LiSetPullVideoDecoderReady(false);
     delete m_VideoDecoder;
     m_VideoDecoder = nullptr;
     SDL_UnlockMutex(m_DecoderLock);
@@ -2471,6 +2453,19 @@ void Session::exec()
     // because we want to suspend all Qt processing until the stream is over.
     SDL_Event event;
     for (;;) {
+        const auto overlays = m_PendingOverlays.take();
+        if (!overlays.stats.isEmpty() && m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug)) {
+            m_OverlayManager.updateOverlayText(Overlay::OverlayDebug, overlays.stats.constData());
+        }
+        if (overlays.status != -1 && m_Preferences->connectionWarnings && m_MouseEmulationRefCount == 0) {
+            if (overlays.status == CONN_STATUS_POOR) {
+                m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate,
+                                                   "Video frames are being dropped\nCheck client load and network");
+                m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
+            } else if (overlays.status == CONN_STATUS_OKAY) {
+                m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
+            }
+        }
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
         // support to block on events rather than polling on Windows, macOS, X11,
@@ -2726,6 +2721,7 @@ void Session::exec()
             }
 
             SDL_LockMutex(m_DecoderLock);
+            LiSetPullVideoDecoderReady(false);
 
             // Destroy the old decoder
             delete m_VideoDecoder;
@@ -2803,7 +2799,11 @@ void Session::exec()
             }
 
             // Request an IDR frame to complete the reset
-            LiRequestIdrFrame();
+            if (m_VideoCallbacks.capabilities & CAPABILITY_PULL_RENDERER) {
+                LiSetPullVideoDecoderReady(true);
+            } else {
+                LiRequestIdrFrame();
+            }
 
             // Set HDR mode. We may miss the callback if we're in the middle
             // of recreating our decoder at the time the HDR transition happens.
@@ -2914,6 +2914,7 @@ DispatchDeferredCleanup:
     // NB: This must happen before LiStopConnection() for pull-based
     // decoders.
     SDL_LockMutex(m_DecoderLock);
+    LiSetPullVideoDecoderReady(false);
     delete m_VideoDecoder;
     m_VideoDecoder = nullptr;
     SDL_UnlockMutex(m_DecoderLock);

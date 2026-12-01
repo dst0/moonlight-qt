@@ -123,6 +123,7 @@ private:
     int m_FramesOut;
 
     int m_LastFrameNumber;
+    uint64_t m_LastStallLogUs = 0;
     int m_StreamFps;
     int m_OriginalVideoWidth;
     int m_OriginalVideoHeight;

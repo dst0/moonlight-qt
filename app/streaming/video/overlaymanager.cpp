@@ -50,7 +50,7 @@ OverlayManager::~OverlayManager()
 
 bool OverlayManager::isOverlayEnabled(OverlayType type)
 {
-    return m_Overlays[type].enabled;
+    return m_Enabled[type].load();
 }
 
 char* OverlayManager::getOverlayText(OverlayType type)
@@ -85,16 +85,14 @@ void OverlayManager::setOverlayTextUpdated(OverlayType type)
 {
     // Only update the overlay state if it's enabled. If it's not enabled,
     // the renderer has already been notified by setOverlayState().
-    if (m_Overlays[type].enabled) {
+    if (isOverlayEnabled(type)) {
         notifyOverlayUpdated(type);
     }
 }
 
 void OverlayManager::setOverlayState(OverlayType type, bool enabled)
 {
-    bool stateChanged = m_Overlays[type].enabled != enabled;
-
-    m_Overlays[type].enabled = enabled;
+    bool stateChanged = m_Enabled[type].exchange(enabled) != enabled;
 
     if (stateChanged) {
         if (!enabled) {
@@ -150,7 +148,7 @@ void OverlayManager::notifyOverlayUpdated(OverlayType type)
     // Exchange the old surface with the new one
     SDL_Surface* oldSurface = (SDL_Surface*)SDL_AtomicSetPtr(
         (void**)&m_Overlays[type].surface,
-        m_Overlays[type].enabled ?
+        isOverlayEnabled(type) ?
             // The _Wrapped variant is required for line breaks to work
             RenderTextOutlinedWrapped(m_Overlays[type].font,
                                       m_Overlays[type].text,

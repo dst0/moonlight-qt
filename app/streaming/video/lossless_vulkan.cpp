@@ -1534,10 +1534,8 @@ struct LosslessVulkanRenderer::Impl
         outHashOk = true;
         if (verifyHash && hdr.hash_algo == sds::lossless::hash_algo_e::crc32c) {
             const auto* rowCrcs = static_cast<const std::uint32_t*>(rowCrcBuf.mapped);
-            std::uint32_t combined = rowCrcs[0];
-            for (int y = 1; y < h; ++y) {
-                combined = sds::lossless::crc32c_combine(combined, rowCrcs[y], static_cast<std::uint64_t>(w) * 3ULL);
-            }
+            const std::uint32_t combined = sds::lossless::crc32c_combine_rows(
+                rowCrcs, static_cast<std::size_t>(h), static_cast<std::uint64_t>(w) * 3ULL);
             const std::uint32_t expected =
                 static_cast<std::uint32_t>(hdr.frame_hash[0]) |
                 (static_cast<std::uint32_t>(hdr.frame_hash[1]) << 8) |

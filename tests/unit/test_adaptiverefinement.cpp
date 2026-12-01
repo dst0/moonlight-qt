@@ -1,6 +1,7 @@
 #include "settings/streamingpreferences.h"
 #include "streaming/video/adaptiverefinement.h"
 #include "streaming/video/adaptiverefinement_codec.h"
+#include "streaming/pendingoverlays.h"
 #include "tests.h"
 
 #include <QtTest>
@@ -61,6 +62,23 @@ class TestAdaptiveRefinement : public QObject
     Q_OBJECT
 
 private slots:
+    void delayedOverlayConsumerGetsOnlyLatestState()
+    {
+        PendingStreamOverlays pending;
+        for (int index = 0; index < 120; ++index) {
+            pending.setStatus(index % 2);
+            pending.setStats(QByteArray::number(index));
+        }
+        const auto latest = pending.take();
+        QCOMPARE(latest.status, 1);
+        QCOMPARE(latest.stats, QByteArray("119"));
+        QCOMPARE(pending.take().status, -1);
+        pending.setStatus(0);
+        const auto recovered = pending.take();
+        QCOMPARE(recovered.status, 0);
+        QVERIFY(recovered.stats.isEmpty());
+    }
+
     void qoiRoundTripsVariousSizesAndOps()
     {
         struct Case { int w; int h; };

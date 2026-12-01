@@ -46,6 +46,9 @@ LosslessVideoDecoder::LosslessVideoDecoder() = default;
 LosslessVideoDecoder::~LosslessVideoDecoder()
 {
     m_Stopping.store(true, std::memory_order_release);
+    if (m_Renderer) {
+        m_Renderer->stopWaiting();
+    }
     if (m_Client) {
         m_Client->wakeWaiters();
     }
@@ -308,6 +311,9 @@ void LosslessVideoDecoder::runDecodeLoop()
             decodeUs,
             hashUs);
 
+        if (m_Stopping.load(std::memory_order_acquire)) {
+            break;
+        }
         if (!ok && tryGpu && m_Params.losslessDecoderMode == StreamingPreferences::LDM_AUTO) {
             ok = m_Renderer->presentPacket(
                 reinterpret_cast<const std::uint8_t*>(pkt.bytes.constData()),
@@ -331,9 +337,14 @@ void LosslessVideoDecoder::runDecodeLoop()
                         "LosslessVideoDecoder: frame #%llu decode failed, requesting keyframe",
                         static_cast<unsigned long long>(pkt.header.frame_id));
             if (m_Client) {
+                m_Client->ackFrame(static_cast<std::uint32_t>(pkt.header.frame_id));
                 m_Client->requestKeyframe();
             }
             continue;
+        }
+
+        if (m_Client) {
+            m_Client->ackFrame(static_cast<std::uint32_t>(pkt.header.frame_id));
         }
 
         m_DecodedFrames.fetch_add(1, std::memory_order_relaxed);

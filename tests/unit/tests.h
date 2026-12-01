@@ -13,6 +13,7 @@ int runPreferencesTests(int argc, char** argv);
 int runPacked444Tests(int argc, char** argv);
 int runAdaptiveRefinementTests(int argc, char** argv);
 int runLosslessCodecTests(int argc, char** argv);
+int runConnectionFrameStatsTests(int argc, char** argv);
 #ifdef Q_OS_DARWIN
 int runKeychainTests(int argc, char** argv);
 int runMetalYCoCgRTests(int argc, char** argv);

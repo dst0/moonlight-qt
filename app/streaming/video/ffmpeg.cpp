@@ -996,7 +996,7 @@ void FFmpegVideoDecoder::stringifyVideoStats(VIDEO_STATS& stats, char* output, i
 
         ret = snprintf(&output[offset],
                        length - offset,
-                       "Frames dropped by your network connection: %.2f%%\n"
+                       "Frames missing before decode: %.2f%%\n"
                        "Frames dropped due to network jitter: %.2f%%\n"
                        "Average network latency: %s\n"
                        "Average decoding time: %.2f ms\n"
@@ -2204,6 +2204,8 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
 
     SDL_assert(m_CurrentTestMode != TestMode::TestFrameOnly);
 
+    const auto dequeueUs = LiGetMicroseconds();
+
     // If this is the first frame, reject anything that's not an IDR frame
     if (m_FramesIn == 0 && du->frameType != FRAME_TYPE_IDR) {
         return DR_NEED_IDR;
@@ -2230,10 +2232,9 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
             addVideoStats(m_LastWndVideoStats, lastTwoWndStats);
             addVideoStats(m_ActiveWndVideoStats, lastTwoWndStats);
 
-            stringifyVideoStats(lastTwoWndStats,
-                                Session::get()->getOverlayManager().getOverlayText(Overlay::OverlayDebug),
-                                Session::get()->getOverlayManager().getOverlayMaxTextLength());
-            Session::get()->getOverlayManager().setOverlayTextUpdated(Overlay::OverlayDebug);
+            char statsText[1024] {};
+            stringifyVideoStats(lastTwoWndStats, statsText, sizeof(statsText));
+            Session::get()->postVideoStats(statsText);
         }
 
         // Accumulate these values into the global stats
@@ -2287,7 +2288,18 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
 
     m_ActiveWndVideoStats.totalReassemblyTimeUs += (du->enqueueTimeUs - du->receiveTimeUs);
 
+    const auto sendUs = LiGetMicroseconds();
     err = avcodec_send_packet(m_VideoDecoderCtx, m_Pkt);
+    const auto doneUs = LiGetMicroseconds();
+    if (du->enqueueTimeUs && dequeueUs >= du->enqueueTimeUs &&
+            doneUs - du->enqueueTimeUs >= 100000 && doneUs - m_LastStallLogUs >= 1000000) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Video pipeline delay: queue %llu ms, prepare %llu ms, decoder submit %llu ms, pending %d frames",
+                    (unsigned long long)((dequeueUs - du->enqueueTimeUs) / 1000),
+                    (unsigned long long)((sendUs - dequeueUs) / 1000),
+                    (unsigned long long)((doneUs - sendUs) / 1000), LiGetPendingVideoFrames());
+        m_LastStallLogUs = doneUs;
+    }
     if (err < 0) {
         char errorstring[512];
         av_strerror(err, errorstring, sizeof(errorstring));

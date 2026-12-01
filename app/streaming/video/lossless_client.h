@@ -51,6 +51,7 @@ public:
 
     void requestKeyframe();
     void setHashAlgo(sds::lossless::hash_algo_e algo);
+    void ackFrame(std::uint32_t frameId);
     void sendControl(sds::lossless::control_msg_e msg, std::uint32_t arg = 0);
 
     bool popFrame(FramePacket& out, int timeoutMs = 0);

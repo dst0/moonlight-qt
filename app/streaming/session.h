@@ -9,6 +9,7 @@
 #include <opus_multistream.h>
 #include "settings/streamingpreferences.h"
 #include "input/input.h"
+#include "pendingoverlays.h"
 #include "video/decoder.h"
 #include "video/adaptiverefinement.h"
 #include "video/adaptiverefinement_codec.h"
@@ -131,6 +132,7 @@ public:
     }
 
     void flushWindowEvents();
+    void postVideoStats(QByteArray stats) { m_PendingOverlays.setStats(std::move(stats)); }
 
     void setShouldExit(bool quitHostApp = false);
 
@@ -290,6 +292,7 @@ private:
     bool m_UnexpectedTermination;
     SdlInputHandler* m_InputHandler;
     int m_MouseEmulationRefCount;
+    PendingStreamOverlays m_PendingOverlays;
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
