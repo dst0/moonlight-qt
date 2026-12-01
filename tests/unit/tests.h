@@ -19,3 +19,9 @@ int runMetalYCoCgRTests(int argc, char** argv);
 int runMetalRefinementTests(int argc, char** argv);
 int runMetalLosslessTests(int argc, char** argv);
 #endif
+#ifdef Q_OS_LINUX
+int runVulkanLosslessTests(int argc, char** argv);
+#endif
+#ifdef Q_OS_WIN32
+int runD3d11LosslessTests(int argc, char** argv);
+#endif

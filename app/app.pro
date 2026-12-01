@@ -308,7 +308,9 @@ macx {
     HEADERS += streaming/video/lossless_metal.h
 } else:win32:!winrt {
     SOURCES += streaming/video/lossless_d3d11.cpp
-    HEADERS += streaming/video/lossless_d3d11.h
+    HEADERS += \
+        streaming/video/lossless_d3d11.h \
+        streaming/video/lossless_d3d11_hlsl.h
 } else:linux:!android {
     SOURCES += streaming/video/lossless_vulkan.cpp
     HEADERS += streaming/video/lossless_vulkan.h

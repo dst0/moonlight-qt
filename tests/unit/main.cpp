@@ -18,6 +18,12 @@ int main(int argc, char** argv)
     failures += runMetalRefinementTests(argc, argv) != 0;
     failures += runMetalLosslessTests(argc, argv) != 0;
 #endif
+#ifdef Q_OS_LINUX
+    failures += runVulkanLosslessTests(argc, argv) != 0;
+#endif
+#ifdef Q_OS_WIN32
+    failures += runD3d11LosslessTests(argc, argv) != 0;
+#endif
     failures += runNvHttpTests(argc, argv) != 0;
     failures += runBoxArtTests(argc, argv) != 0;
     failures += runPreferencesTests(argc, argv) != 0;
