@@ -382,10 +382,12 @@ void TestFileClipboard::lazyImagePublishesOnlyValidatedMemoryPng()
     const QString pbName = QStringLiteral("SDS-lazy-img-") + QUuid::createUuid().toString();
     auto backend = createPlatformClipboard(pbName);
     QString err;
-    const QString stageDir = backend->createLazyStageDir(&err);
-    QVERIFY2(!stageDir.isEmpty(), qPrintable(err));
+    // Any on-disk file stands in for a staged image (private stages are a capped, global
+    // resource that the previous test case already used up for the next 60 s).
+    QTemporaryDir stageDir;
+    QVERIFY(stageDir.isValid());
     const QByteArray stagedBytes = QByteArray("not a png, but whatever was staged on disk ") + SdsTest::randomBytes(64);
-    const QString stagedFile = stageDir + QStringLiteral("/clipboard.png");
+    const QString stagedFile = stageDir.filePath(QStringLiteral("clipboard.png"));
     {
         QFile sf(stagedFile);
         QVERIFY(sf.open(QIODevice::WriteOnly));
