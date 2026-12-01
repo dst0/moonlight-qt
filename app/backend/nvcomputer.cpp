@@ -7,6 +7,8 @@
 #include <QNetworkProxy>
 #include <QXmlStreamReader>
 
+#include <algorithm>
+
 #define SER_NAME "hostname"
 #define SER_UUID "uuid"
 #define SER_MAC "mac"
@@ -22,6 +24,50 @@
 #define SER_SRVCERT "srvcert"
 #define SER_CUSTOMNAME "customname"
 #define SER_NVIDIASOFTWARE "nvidiasw"
+
+QString NvComputer::sanitizeHostName(const QString& name)
+{
+    QString out;
+    out.reserve(std::min<qsizetype>(name.size(), kMaxHostNameLength));
+    bool pendingSpace = false;
+    for (qsizetype i = 0; i < name.size(); ++i) {
+        const QChar c = name.at(i);
+        if (c == QLatin1Char('<') || c == QLatin1Char('>') || c == QLatin1Char('&')) {
+            continue;
+        }
+        if (c.isSpace()) {
+            pendingSpace = !out.isEmpty();
+            continue;
+        }
+        char32_t cp = c.unicode();
+        qsizetype units = 1;
+        if (c.isHighSurrogate() && i + 1 < name.size() && name.at(i + 1).isLowSurrogate()) {
+            cp = QChar::surrogateToUcs4(c, name.at(i + 1));
+            units = 2;
+        }
+        else if (c.isSurrogate()) {
+            continue; // unpaired surrogate
+        }
+        const QChar::Category cat = QChar::category(cp);
+        if (cat == QChar::Other_Control || cat == QChar::Other_Format ||
+                cat == QChar::Separator_Line || cat == QChar::Separator_Paragraph ||
+                cat == QChar::Other_NotAssigned || cat == QChar::Other_PrivateUse) {
+            i += units - 1;
+            continue;
+        }
+        const qsizetype needed = (pendingSpace ? 1 : 0) + units;
+        if (out.size() + needed > kMaxHostNameLength) {
+            break;
+        }
+        if (pendingSpace) {
+            out.append(QLatin1Char(' '));
+            pendingSpace = false;
+        }
+        out.append(name.mid(i, units));
+        i += units - 1;
+    }
+    return out;
+}
 
 bool NvComputer::isValidUuid(const QString& uuid)
 {
@@ -47,6 +93,13 @@ NvComputer::NvComputer(QSettings& settings)
     const QString rawUuid = settings.value(SER_UUID).toString();
     this->uuid = isValidUuid(rawUuid) ? rawUuid : QString();
     this->hasCustomName = settings.value(SER_CUSTOMNAME).toBool();
+    if (!this->hasCustomName) {
+        // A host-provided name persisted by an older version may still contain markup
+        this->name = sanitizeHostName(this->name);
+        if (this->name.isEmpty()) {
+            this->name = "UNKNOWN";
+        }
+    }
     this->macAddress = settings.value(SER_MAC).toByteArray();
     this->localAddress = NvAddress(settings.value(SER_LOCALADDR).toString(),
                                    settings.value(SER_LOCALPORT, QVariant(DEFAULT_HTTP_PORT)).toUInt());
@@ -164,7 +217,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     this->serverCert = http.serverCert();
 
     this->hasCustomName = false;
-    this->name = NvHTTP::getXmlString(serverInfo, "hostname");
+    this->name = sanitizeHostName(NvHTTP::getXmlString(serverInfo, "hostname"));
     if (this->name.isEmpty()) {
         this->name = "UNKNOWN";
     }

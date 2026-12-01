@@ -199,6 +199,7 @@ SOURCES += \
     streaming/audio/renderers/sdlaud.cpp \
     gui/computermodel.cpp \
     gui/appmodel.cpp \
+    gui/qmlnetworkpolicy.cpp \
     streaming/bandwidth.cpp \
     streaming/streamutils.cpp \
     streaming/video/adaptiverefinement.cpp \
@@ -240,6 +241,7 @@ HEADERS += \
     streaming/audio/renderers/sdl.h \
     gui/computermodel.h \
     gui/appmodel.h \
+    gui/qmlnetworkpolicy.h \
     streaming/video/decoder.h \
     streaming/video/adaptiverefinement.h \
     streaming/video/adaptiverefinement_codec.h \

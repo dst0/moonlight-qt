@@ -51,6 +51,7 @@
 #include "utils.h"
 #include "gui/computermodel.h"
 #include "gui/appmodel.h"
+#include "gui/qmlnetworkpolicy.h"
 #include "backend/computermanager.h"
 #include "backend/systemproperties.h"
 #include "streaming/session.h"
@@ -1033,6 +1034,8 @@ int main(int argc, char *argv[])
     };
 
     QQmlApplicationEngine engine;
+    // No QML Text/Image may ever load http(s) content (host strings are untrusted).
+    QmlNetworkPolicy::install(engine);
     engine.addImageProvider(QStringLiteral("tinted"), new TintedImageProvider());
     QString initialView;
     bool hasGUI = true;

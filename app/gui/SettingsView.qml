@@ -2114,6 +2114,7 @@ Flickable {
                                 id: adaptiveHintTextHelper
                                 visible: false
                                 font: adaptiveHintToolTip.font
+                                textFormat: Text.PlainText
                                 text: adaptiveHintToolTip.text
                             }
 
@@ -2159,6 +2160,7 @@ Flickable {
                         readonly property bool hasWarning: hdrActive || badCodec || badRenderer || packedResTooSmall || packedResExceeds4K
 
                         color: hasWarning ? window.theme.warningText : window.theme.infoText
+                        textFormat: Text.PlainText
                         text: {
                             if (!enableYUV444.checked) {
                                 return ""

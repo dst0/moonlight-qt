@@ -66,6 +66,14 @@ public:
     static bool
     isValidUuid(const QString& uuid);
 
+    // Host names come from the host (serverinfo) and are shown in the UI. Removes markup
+    // characters ('<', '>', '&'), control and invisible format characters (including bidi
+    // overrides), collapses whitespace and caps the length at kMaxHostNameLength.
+    static QString
+    sanitizeHostName(const QString& name);
+
+    static constexpr int kMaxHostNameLength = 64;
+
     void
     setRemoteAddress(QHostAddress);
 
