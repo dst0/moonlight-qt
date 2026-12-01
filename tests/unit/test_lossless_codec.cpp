@@ -536,6 +536,279 @@ private slots:
         QVERIFY(!client.isConnected());
         QVERIFY(!client.lastError().isEmpty());
     }
+
+    void corruptPacketTriggersKeyframeRecovery()
+    {
+        const TestCert hostCert = TestCerts::makeSelfSigned("host-recovery");
+        const TestCert clientCert = TestCerts::makeSelfSigned("cli-recovery");
+
+        QSslConfiguration srvCfg = QSslConfiguration::defaultConfiguration();
+        srvCfg.setLocalCertificate(hostCert.cert());
+        srvCfg.setPrivateKey(hostCert.key());
+        srvCfg.setCaCertificates({clientCert.cert()});
+        srvCfg.setPeerVerifyMode(QSslSocket::VerifyPeer);
+
+        QSslServer server;
+        server.setSslConfiguration(srvCfg);
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        const int w = 128, h = 96;
+        std::vector<uint8_t> f1 = makeSolidBgra(w, h, 30, 90, 180);
+        std::vector<uint8_t> f2 = f1;
+        fillRectBgra(f2, w, 16, 16, 48, 32, 220, 60, 40);
+        std::vector<uint8_t> f3 = makeSolidBgra(w, h, 80, 170, 60);
+        fillRectBgra(f3, w, 32, 32, 48, 32, 250, 210, 40);
+
+        sds::lossless::cpu_encoder_t enc(1);
+        std::vector<uint8_t> pkt1, pkt2, pkt3;
+        QVERIFY(enc.encode_frame(f1.data(), w * 4, w, h, 1, 1000,
+                                 sds::lossless::hash_algo_e::crc32c, true, pkt1));
+        QVERIFY(enc.encode_frame(f2.data(), w * 4, w, h, 2, 2000,
+                                 sds::lossless::hash_algo_e::crc32c, false, pkt2));
+        // Separate encoder for recovery keyframe so it does not depend on tampered f2 state
+        sds::lossless::cpu_encoder_t recEnc(1);
+        QVERIFY(recEnc.encode_frame(f3.data(), w * 4, w, h, 3, 3000,
+                                    sds::lossless::hash_algo_e::crc32c, true, pkt3));
+
+        // Tamper with frame_hash byte of delta packet pkt2 to simulate corruption on the wire
+        std::vector<uint8_t> tamperedPkt2 = pkt2;
+        tamperedPkt2[40] ^= 0x01u;
+
+        bool sawUpgrade = false;
+        int keyframeRequests = 0;
+        QSsl::SslProtocol negotiatedProto = QSsl::UnknownProtocol;
+        QByteArray rxBuf;
+
+        QObject::connect(&server, &QSslServer::pendingConnectionAvailable, &server, [&]() {
+            while (QTcpSocket* sock = server.nextPendingConnection()) {
+                if (auto* sslSock = qobject_cast<QSslSocket*>(sock)) {
+                    if (sslSock->isEncrypted()) {
+                        negotiatedProto = sslSock->sessionProtocol();
+                    } else {
+                        QObject::connect(sslSock, &QSslSocket::encrypted, &server, [&, sslSock]() {
+                            negotiatedProto = sslSock->sessionProtocol();
+                        });
+                    }
+                }
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    rxBuf.append(sock->readAll());
+                    if (!sawUpgrade) {
+                        const int end = rxBuf.indexOf("\r\n\r\n");
+                        if (end >= 0) {
+                            const QByteArray req = rxBuf.left(end);
+                            rxBuf.remove(0, end + 4);
+                            QVERIFY(req.contains("GET /sds/v1/lossless-stream HTTP/1.1"));
+                            sawUpgrade = true;
+                            sock->write("HTTP/1.1 101 Switching Protocols\r\n"
+                                        "Upgrade: sds-lossless-v1\r\n"
+                                        "Connection: Upgrade\r\n\r\n");
+                            sock->flush();
+                        }
+                    }
+                    while (sawUpgrade && rxBuf.size() >= static_cast<int>(sds::lossless::CONTROL_MSG_SIZE)) {
+                        sds::lossless::control_msg_t msg {};
+                        if (sds::lossless::parse_control_msg(
+                                reinterpret_cast<const uint8_t*>(rxBuf.constData()),
+                                static_cast<size_t>(rxBuf.size()), msg)) {
+                            if (msg.type == sds::lossless::control_msg_e::request_keyframe) {
+                                ++keyframeRequests;
+                                if (keyframeRequests == 1) {
+                                    // Initial post-upgrade keyframe + tampered delta packet
+                                    sock->write(reinterpret_cast<const char*>(pkt1.data()), static_cast<qint64>(pkt1.size()));
+                                    sock->write(reinterpret_cast<const char*>(tamperedPkt2.data()), static_cast<qint64>(tamperedPkt2.size()));
+                                    sock->flush();
+                                } else if (keyframeRequests == 2) {
+                                    // Recovery clean keyframe requested after hash mismatch
+                                    sock->write(reinterpret_cast<const char*>(pkt3.data()), static_cast<qint64>(pkt3.size()));
+                                    sock->flush();
+                                }
+                            }
+                        }
+                        rxBuf.remove(0, static_cast<int>(sds::lossless::CONTROL_MSG_SIZE));
+                    }
+                });
+            }
+        });
+
+        SdsLosslessClient::Config cfg;
+        cfg.host = QStringLiteral("127.0.0.1");
+        cfg.httpsPort = server.serverPort();
+        cfg.serverCert = hostCert.cert();
+        cfg.clientCert = clientCert.cert();
+        cfg.clientKey = clientCert.key();
+        cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
+
+        SdsLosslessClient client(cfg);
+        client.start();
+
+        sds::lossless::cpu_decoder_t dec(1);
+        bool gotF1 = false;
+        bool sawMismatch = false;
+        bool gotRecovery = false;
+
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && !gotRecovery) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            SdsLosslessClient::FramePacket out;
+            if (!client.popFrame(out, 10)) {
+                continue;
+            }
+            sds::lossless::frame_header_t hdr {};
+            sds::lossless::decode_stats_t dstats {};
+            const bool ok = dec.decode_frame(
+                reinterpret_cast<const uint8_t*>(out.bytes.constData()),
+                static_cast<size_t>(out.bytes.size()),
+                true, &hdr, &dstats);
+            if (!ok || (dstats.hash_verified && !dstats.hash_matched)) {
+                sawMismatch = true;
+                client.requestKeyframe();
+                continue;
+            }
+            if (hdr.frame_id == 1) {
+                gotF1 = true;
+                QVERIFY(dstats.hash_matched);
+                assertRgb24Equal(dec.current_bgra(), dec.stride(), f1.data(), w * 4, w, h);
+            } else if (hdr.frame_id == 3) {
+                QVERIFY(sawMismatch);
+                QVERIFY(dstats.hash_verified);
+                QVERIFY(dstats.hash_matched);
+                assertRgb24Equal(dec.current_bgra(), dec.stride(), f3.data(), w * 4, w, h);
+                gotRecovery = true;
+            }
+        }
+        client.stop();
+
+        QVERIFY(sawUpgrade);
+        QCOMPARE(negotiatedProto, QSsl::TlsV1_3);
+        QVERIFY(gotF1);
+        QVERIFY(sawMismatch);
+        QCOMPARE(keyframeRequests, 2);
+        QVERIFY(gotRecovery);
+    }
+
+    void midStreamResolutionChangeRoundtrip()
+    {
+        const TestCert hostCert = TestCerts::makeSelfSigned("host-reschange");
+        const TestCert clientCert = TestCerts::makeSelfSigned("cli-reschange");
+
+        QSslConfiguration srvCfg = QSslConfiguration::defaultConfiguration();
+        srvCfg.setLocalCertificate(hostCert.cert());
+        srvCfg.setPrivateKey(hostCert.key());
+        srvCfg.setCaCertificates({clientCert.cert()});
+        srvCfg.setPeerVerifyMode(QSslSocket::VerifyPeer);
+
+        QSslServer server;
+        server.setSslConfiguration(srvCfg);
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        const int w1 = 640, h1 = 360;
+        std::vector<uint8_t> f1 = makeSolidBgra(w1, h1, 20, 110, 200);
+        std::vector<uint8_t> f2 = f1;
+        fillRectBgra(f2, w1, 64, 48, 128, 96, 240, 180, 30);
+
+        const int w2 = 1366, h2 = 768;
+        std::vector<uint8_t> f3 = makeSolidBgra(w2, h2, 45, 55, 75);
+        fillRectBgra(f3, w2, 100, 100, 300, 200, 15, 220, 130);
+        std::vector<uint8_t> f4 = f3;
+        fillRectBgra(f4, w2, 500, 300, 256, 160, 250, 40, 90);
+
+        sds::lossless::cpu_encoder_t enc(2);
+        std::vector<uint8_t> pkt1, pkt2, pkt3, pkt4;
+        QVERIFY(enc.encode_frame(f1.data(), w1 * 4, w1, h1, 1, 1000,
+                                 sds::lossless::hash_algo_e::crc32c, true, pkt1));
+        QVERIFY(enc.encode_frame(f2.data(), w1 * 4, w1, h1, 2, 2000,
+                                 sds::lossless::hash_algo_e::crc32c, false, pkt2));
+        QVERIFY(enc.encode_frame(f3.data(), w2 * 4, w2, h2, 3, 3000,
+                                 sds::lossless::hash_algo_e::blake3, true, pkt3));
+        QVERIFY(enc.encode_frame(f4.data(), w2 * 4, w2, h2, 4, 4000,
+                                 sds::lossless::hash_algo_e::blake3, false, pkt4));
+
+        bool sawUpgrade = false;
+        QSsl::SslProtocol negotiatedProto = QSsl::UnknownProtocol;
+        QByteArray rxBuf;
+
+        QObject::connect(&server, &QSslServer::pendingConnectionAvailable, &server, [&]() {
+            while (QTcpSocket* sock = server.nextPendingConnection()) {
+                if (auto* sslSock = qobject_cast<QSslSocket*>(sock)) {
+                    if (sslSock->isEncrypted()) {
+                        negotiatedProto = sslSock->sessionProtocol();
+                    } else {
+                        QObject::connect(sslSock, &QSslSocket::encrypted, &server, [&, sslSock]() {
+                            negotiatedProto = sslSock->sessionProtocol();
+                        });
+                    }
+                }
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    rxBuf.append(sock->readAll());
+                    if (!sawUpgrade) {
+                        const int end = rxBuf.indexOf("\r\n\r\n");
+                        if (end >= 0) {
+                            rxBuf.remove(0, end + 4);
+                            sawUpgrade = true;
+                            sock->write("HTTP/1.1 101 Switching Protocols\r\n"
+                                        "Upgrade: sds-lossless-v1\r\n"
+                                        "Connection: Upgrade\r\n\r\n");
+                            sock->write(reinterpret_cast<const char*>(pkt1.data()), static_cast<qint64>(pkt1.size()));
+                            sock->write(reinterpret_cast<const char*>(pkt2.data()), static_cast<qint64>(pkt2.size()));
+                            sock->write(reinterpret_cast<const char*>(pkt3.data()), static_cast<qint64>(pkt3.size()));
+                            sock->write(reinterpret_cast<const char*>(pkt4.data()), static_cast<qint64>(pkt4.size()));
+                            sock->flush();
+                        }
+                    }
+                });
+            }
+        });
+
+        SdsLosslessClient::Config cfg;
+        cfg.host = QStringLiteral("127.0.0.1");
+        cfg.httpsPort = server.serverPort();
+        cfg.serverCert = hostCert.cert();
+        cfg.clientCert = clientCert.cert();
+        cfg.clientKey = clientCert.key();
+        cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
+
+        SdsLosslessClient client(cfg);
+        client.start();
+
+        std::vector<SdsLosslessClient::FramePacket> received;
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && received.size() < 4) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            SdsLosslessClient::FramePacket pkt;
+            if (client.popFrame(pkt, 10)) {
+                received.push_back(std::move(pkt));
+            }
+        }
+        client.stop();
+
+        QVERIFY(sawUpgrade);
+        QCOMPARE(negotiatedProto, QSsl::TlsV1_3);
+        QCOMPARE(received.size(), static_cast<size_t>(4));
+
+        const std::vector<const std::vector<uint8_t>*> expectedFrames = { &f1, &f2, &f3, &f4 };
+        const std::vector<std::pair<int, int>> expectedDims = {
+            {w1, h1}, {w1, h1}, {w2, h2}, {w2, h2}
+        };
+
+        sds::lossless::cpu_decoder_t dec(2);
+        for (size_t i = 0; i < 4; ++i) {
+            sds::lossless::frame_header_t hdr {};
+            sds::lossless::decode_stats_t dstats {};
+            QVERIFY(dec.decode_frame(
+                reinterpret_cast<const uint8_t*>(received[i].bytes.constData()),
+                static_cast<size_t>(received[i].bytes.size()),
+                true, &hdr, &dstats));
+            QCOMPARE(static_cast<int>(hdr.width), expectedDims[i].first);
+            QCOMPARE(static_cast<int>(hdr.height), expectedDims[i].second);
+            QVERIFY(dstats.hash_verified);
+            QVERIFY(dstats.hash_matched);
+            assertRgb24Equal(dec.current_bgra(), dec.stride(),
+                             expectedFrames[i]->data(), expectedDims[i].first * 4,
+                             expectedDims[i].first, expectedDims[i].second);
+        }
+    }
 };
 
 int runLosslessCodecTests(int argc, char** argv)

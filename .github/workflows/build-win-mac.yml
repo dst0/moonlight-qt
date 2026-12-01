@@ -73,6 +73,34 @@ jobs:
         env:
           QT_PATH: ${{ runner.workspace }}\Qt\${{ matrix.qt_version }}\msvc2022_64\bin
 
+      - name: Run D3D11 lossless compute parity tests
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set "PATH=%QT_PATH%;%PATH%"
+          call scripts\find-vswhere.bat || exit /b 1
+          for /f "usebackq delims=" %%i in (`%VSWHERE% -latest -property installationPath`) do (
+            call "%%i\VC\Auxiliary\Build\vcvarsall.bat" amd64 || exit /b 1
+          )
+          if exist build\tests-d3d11 rmdir /s /q build\tests-d3d11
+          mkdir build\tests-d3d11
+          pushd build\tests-d3d11
+          qmake.exe ..\..\tests\d3d11-lossless\d3d11-lossless.pro || exit /b 1
+          where /q jom.exe
+          if %ERRORLEVEL% EQU 0 (
+            jom.exe || exit /b 1
+          ) else (
+            nmake.exe || exit /b 1
+          )
+          if exist release\tests-d3d11.exe (
+            release\tests-d3d11.exe -v2 || exit /b 1
+          ) else (
+            tests-d3d11.exe -v2 || exit /b 1
+          )
+          popd
+        env:
+          QT_PATH: ${{ runner.workspace }}\Qt\${{ matrix.qt_version }}\msvc2022_64\bin
+
       - name: Build ARM64 binaries (Windows)
         if: runner.os == 'Windows'
         shell: cmd
