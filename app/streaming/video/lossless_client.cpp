@@ -319,7 +319,9 @@ private slots:
             sendControlSlot(static_cast<quint8>(sds::lossless::control_msg_e::request_keyframe), 0);
         }
 
-        while (m_RxBuffer.size() >= static_cast<int>(sds::lossless::HEADER_SIZE)) {
+        // QSslSocket::flush() in sendControlSlot() can emit readyRead and re-enter this
+        // function; if that call tore the connection down or paused reading, stop here.
+        while (m_Socket && !m_ReadPaused && m_RxBuffer.size() >= static_cast<int>(sds::lossless::HEADER_SIZE)) {
             sds::lossless::frame_header_t hdr {};
             if (!sds::lossless::parse_frame_header(
                     reinterpret_cast<const std::uint8_t*>(m_RxBuffer.constData()),
@@ -385,6 +387,8 @@ private:
             m_Socket = nullptr;
         }
         m_Upgraded = false;
+        // Bytes from a connection that is gone must never be parsed as frames
+        m_RxBuffer.clear();
     }
 
     void abortAndReconnect(const QString& reason)
