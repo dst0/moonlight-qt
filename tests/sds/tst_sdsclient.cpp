@@ -16,6 +16,7 @@
 #include <QJsonDocument>
 #include <QSslServer>
 #include <QSslSocket>
+#include <QStorageInfo>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -152,6 +153,7 @@ private slots:
     void lazyClipboardClientOfferAndChunkedPull();
     void lazyClipboardHostOfferAndDemandFetch();
     void lazyHostImageCappedAndAlwaysValidated();
+    void lazyFetchNeedsFileHashAndFreeSpace();
     void unifiedDropsMultiFileAndFallback();
     void tileRefinementLongPollOverPinnedMtls();
 
@@ -1384,6 +1386,88 @@ void TestSdsClient::lazyHostImageCappedAndAlwaysValidated()
     QVERIFY(okRes->ok);
     QCOMPARE(okRes->png, goodPng);
     QVERIFY(okRes->stagedPaths.isEmpty());
+}
+
+void TestSdsClient::lazyFetchNeedsFileHashAndFreeSpace()
+{
+    // Security review finding 3: lazy host files need the whole-file SHA-256 on the last
+    // chunk, and are not staged when that would leave less than 1 GiB free.
+    m_Host->config(obj({ { QStringLiteral("limits"), obj({ { QStringLiteral("chunk_max"), 1024 },
+                                                           { QStringLiteral("file_max"), static_cast<double>(kClientFileMax) } }) } }));
+    startClient(true, 2, true);
+    QVERIFY(waitReady());
+
+    auto filesOffer = [this](const char* id, const QByteArray& data, qint64 advertisedSize, bool omitSha) {
+        QJsonObject entry = obj({ { QStringLiteral("id"), QStringLiteral("e0") },
+                                  { QStringLiteral("name"), QStringLiteral("payload.bin") },
+                                  { QStringLiteral("data_b64"), QString::fromLatin1(data.toBase64()) } });
+        if (advertisedSize >= 0) {
+            entry.insert(QStringLiteral("size"), static_cast<double>(advertisedSize));
+        }
+        m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("host_lazy_offer") },
+                          { QStringLiteral("offer_id"), QString::fromLatin1(id) },
+                          { QStringLiteral("kind"), QStringLiteral("files") },
+                          { QStringLiteral("omit_file_sha"), omitSha },
+                          { QStringLiteral("entries"), QJsonArray{ entry } } }));
+        LazyClipboardOffer offer;
+        const QString offerId = QString::fromLatin1(id);
+        m_Events.waitFor([offerId](const ClientEvent& ev) {
+            return ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == offerId;
+        });
+        for (const ClientEvent& ev : m_Events.events()) {
+            if (ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == offerId) {
+                offer = ev.lazyOffer;
+            }
+        }
+        return offer;
+    };
+    auto fetch = [this](const LazyClipboardOffer& offer, const QString& stageDir) {
+        auto result = std::make_shared<LazyTransferResult>();
+        m_Sds->fetchLazyClipboardOffer(offer, stageDir, result);
+        const QString offerId = offer.offerId;
+        m_Events.waitFor([offerId](const ClientEvent& ev) {
+            return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == offerId;
+        });
+        return result;
+    };
+    const QString root = QFileInfo(m_Tmp->path()).canonicalFilePath();
+
+    // Missing X-SDS-File-Sha256 on the final chunk: refused, nothing staged.
+    const QByteArray data = SdsTest::randomBytes(2500);
+    const LazyClipboardOffer noSha = filesOffer("h_nosha", data, -1, true);
+    QCOMPARE(noSha.entries.size(), 1);
+    const QString noShaStage = root + QStringLiteral("/nosha-stage");
+    auto noShaRes = fetch(noSha, noShaStage);
+    QVERIFY(noShaRes->finished);
+    QVERIFY(!noShaRes->ok);
+    QVERIFY2(noShaRes->error.contains(QStringLiteral("SHA-256")), qPrintable(noShaRes->error));
+    QVERIFY(noShaRes->stagedPaths.isEmpty());
+    QVERIFY(QDir(noShaStage).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+
+    // The same bytes with the hash present are staged.
+    const LazyClipboardOffer withSha = filesOffer("h_sha", data, -1, false);
+    auto withShaRes = fetch(withSha, root + QStringLiteral("/sha-stage"));
+    QVERIFY(withShaRes->ok);
+    QCOMPARE(withShaRes->stagedPaths.size(), 1);
+    QCOMPARE(readFile(withShaRes->stagedPaths[0]), data);
+
+    // An offer that would leave less than 1 GiB free is refused before any request.
+    const qint64 avail = QStorageInfo(root).bytesAvailable();
+    QVERIFY(avail > 0);
+    const qint64 tooBig = avail - kClientMinFreeSpace + 256LL * 1024 * 1024;
+    if (tooBig <= 0 || tooBig > kClientFileMax) {
+        QSKIP("free space on the test volume is outside the range this check can exercise");
+    }
+    const LazyClipboardOffer big = filesOffer("h_big", SdsTest::randomBytes(16), tooBig, false);
+    QCOMPARE(big.entries.size(), 1);
+    QCOMPARE(big.entries[0].size, tooBig);
+    const QString bigStage = root + QStringLiteral("/big-stage");
+    auto bigRes = fetch(big, bigStage);
+    QVERIFY(bigRes->finished);
+    QVERIFY(!bigRes->ok);
+    QVERIFY2(bigRes->error.contains(QStringLiteral("disk space")), qPrintable(bigRes->error));
+    QVERIFY(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_big/")).isEmpty());
+    QVERIFY(QDir(bigStage).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
 }
 
 void TestSdsClient::unifiedDropsMultiFileAndFallback()

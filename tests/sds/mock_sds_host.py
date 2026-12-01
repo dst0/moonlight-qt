@@ -417,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
             "X-SDS-Chunk-Sha256": hashlib.sha256(chunk).hexdigest(),
             "X-SDS-File-Size": str(len(data_all)),
         }
-        if offset + len(chunk) == len(data_all):
+        if offset + len(chunk) == len(data_all) and not off.get("omit_file_sha"):
             headers["X-SDS-File-Sha256"] = hashlib.sha256(data_all).hexdigest()
         self.send(200, chunk, ctype="application/octet-stream", headers=headers)
 
@@ -727,7 +727,8 @@ def handle_command(state, cmd):
                 size = int(e.get("size", len(raw)))
                 entries[e["id"]] = {"name": e["name"], "size": size, "data": raw}
                 entries_ev.append({"id": e["id"], "name": e["name"], "size": size})
-            state.host_offers[offer_id] = {"kind": kind, "mime": mime, "entries": entries}
+            state.host_offers[offer_id] = {"kind": kind, "mime": mime, "entries": entries,
+                                           "omit_file_sha": bool(cmd.get("omit_file_sha", False))}
             ev = {"type": "clipboard_offer", "offer_id": offer_id, "kind": kind, "entries": entries_ev}
             if mime:
                 ev["mime"] = mime
