@@ -1,11 +1,15 @@
-#include <QCoreApplication>
+#include <QGuiApplication>
 #include <QtGlobal>
 
 #include "tests.h"
 
 int main(int argc, char** argv)
 {
-    QCoreApplication app(argc, argv);
+    // Qt Quick tests (tst_qmlsafety) need a QGuiApplication; never open a window.
+    if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
+    QGuiApplication app(argc, argv);
 
     int failures = 0;
     failures += runLanPolicyTests(argc, argv) != 0;
@@ -27,6 +31,7 @@ int main(int argc, char** argv)
     failures += runNvHttpTests(argc, argv) != 0;
     failures += runBoxArtTests(argc, argv) != 0;
     failures += runPreferencesTests(argc, argv) != 0;
+    failures += runQmlSafetyTests(argc, argv) != 0;
     failures += runPacked444Tests(argc, argv) != 0;
     failures += runAdaptiveRefinementTests(argc, argv) != 0;
     failures += runLosslessCodecTests(argc, argv) != 0;

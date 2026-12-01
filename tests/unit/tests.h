@@ -10,6 +10,7 @@ int runSourcePolicyTests(int argc, char** argv);
 int runNvHttpTests(int argc, char** argv);
 int runBoxArtTests(int argc, char** argv);
 int runPreferencesTests(int argc, char** argv);
+int runQmlSafetyTests(int argc, char** argv);
 int runPacked444Tests(int argc, char** argv);
 int runAdaptiveRefinementTests(int argc, char** argv);
 int runLosslessCodecTests(int argc, char** argv);

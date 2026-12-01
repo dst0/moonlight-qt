@@ -1,7 +1,7 @@
 # Unit tests for the secure-desktop-stream client hardening.
 # Built and run by tools/run-client-tests.sh in the secure-desktop-stream repository.
 
-QT += testlib network gui qml
+QT += testlib network gui qml quick
 CONFIG += console c++17 testcase
 CONFIG -= app_bundle
 TEMPLATE = app
@@ -33,6 +33,7 @@ SOURCES += \
     tst_sourcepolicy.cpp \
     tst_nvhttp.cpp \
     tst_preferences.cpp \
+    tst_qmlsafety.cpp \
     test_adaptiverefinement.cpp \
     test_connectionframestats.cpp \
     test_lossless_codec.cpp \
@@ -45,6 +46,7 @@ SOURCES += \
     $$APP_DIR/backend/certpinning.cpp \
     $$APP_DIR/backend/lanpolicy.cpp \
     $$APP_DIR/backend/identitymanager.cpp \
+    $$APP_DIR/gui/qmlnetworkpolicy.cpp \
     $$APP_DIR/settings/streamingpreferences.cpp \
     $$APP_DIR/path.cpp \
     $$APP_DIR/streaming/input/keymapping.cpp \
@@ -60,6 +62,7 @@ HEADERS += \
     $$APP_DIR/backend/boxartmanager.h \
     $$APP_DIR/backend/nvcomputer.h \
     $$APP_DIR/backend/nvhttp.h \
+    $$APP_DIR/gui/qmlnetworkpolicy.h \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
     $$APP_DIR/streaming/video/adaptiverefinement.h \

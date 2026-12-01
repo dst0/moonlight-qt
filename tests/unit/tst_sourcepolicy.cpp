@@ -226,6 +226,102 @@ QStringList findUnexpectedReadDataFileCalls(const QStringList& files)
     return problems;
 }
 
+
+// Every QML Label/Text whose text is not a static (translated) string literal must set
+// textFormat: Text.PlainText, so host names, app names and host error messages are never
+// interpreted as markup (AutoText would turn "<img src=...>" into a remote image load).
+QStringList findDynamicQmlTextWithoutPlainText(const QStringList& files)
+{
+    static const QRegularExpression elementOpen(QStringLiteral("^\\s*(?:[\\w.]+\\s*:\\s*)?([A-Z]\\w*)\\s*\\{"));
+    static const QRegularExpression textProp(QStringLiteral("(?<![\\w.])text\\s*:(.*)$"));
+    static const QRegularExpression plainText(QStringLiteral("(?<![\\w.])textFormat\\s*:\\s*Text\\.PlainText\\b"));
+    static const QRegularExpression staticExpr(QStringLiteral(
+        "^(?:\\s|\\+|qsTr\\(\\s*\"(?:[^\"\\\\%]|\\\\.)*\"\\s*\\)|\"(?:[^\"\\\\]|\\\\.)*\")+$"));
+    static const QRegularExpression continues(QStringLiteral("(?:[+?:(,]|&&|\\|\\|)\\s*$"));
+
+    struct Element
+    {
+        QString type;
+        int balance = 0;
+        QList<int> lines;
+    };
+
+    QStringList problems;
+    for (const QString& file : files) {
+        if (!file.endsWith(QStringLiteral(".qml"))) {
+            continue;
+        }
+        const QStringList lines = stripComments(readFile(file)).split(QLatin1Char('\n'));
+        QList<Element> stack;
+
+        auto evaluate = [&](const Element& el) {
+            if (el.type != QLatin1String("Label") && el.type != QLatin1String("Text")) {
+                return;
+            }
+            bool hasPlain = false;
+            for (int ln : el.lines) {
+                hasPlain = hasPlain || plainText.match(lines[ln]).hasMatch();
+            }
+            if (hasPlain) {
+                return;
+            }
+            for (int ln : el.lines) {
+                const auto m = textProp.match(lines[ln]);
+                if (!m.hasMatch()) {
+                    continue;
+                }
+                QString expr = m.captured(1).trimmed();
+                for (int next = ln + 1; continues.match(expr).hasMatch() && next < lines.size(); ++next) {
+                    expr += QLatin1Char(' ') + lines[next].trimmed();
+                }
+                while (expr.endsWith(QLatin1Char('}')) || expr.endsWith(QLatin1Char(';'))) {
+                    expr.chop(1);
+                    expr = expr.trimmed();
+                }
+                if (expr.isEmpty() || !staticExpr.match(expr).hasMatch()) {
+                    problems.append(QStringLiteral("%1:%2: %3 text: %4").arg(file).arg(ln + 1).arg(el.type, expr.left(80)));
+                }
+            }
+        };
+
+        for (int i = 0; i < lines.size(); ++i) {
+            const QString& line = lines[i];
+            const auto open = elementOpen.match(line);
+            if (open.hasMatch()) {
+                stack.append(Element{open.captured(1), 0, {}});
+            }
+            if (!stack.isEmpty()) {
+                stack.last().lines.append(i);
+            }
+            QChar quote;
+            for (int c = 0; c < line.size(); ++c) {
+                const QChar ch = line[c];
+                if (!quote.isNull()) {
+                    if (ch == QLatin1Char('\\')) {
+                        ++c;
+                    }
+                    else if (ch == quote) {
+                        quote = QChar();
+                    }
+                    continue;
+                }
+                if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
+                    quote = ch;
+                }
+                else if (ch == QLatin1Char('{') && !stack.isEmpty()) {
+                    ++stack.last().balance;
+                }
+                else if (ch == QLatin1Char('}') && !stack.isEmpty()) {
+                    if (--stack.last().balance <= 0) {
+                        evaluate(stack.takeLast());
+                    }
+                }
+            }
+        }
+    }
+    return problems;
+}
+
 QStringList findUnexpectedUrls(const QStringList& files, bool allowHelpLinksInQml)
 {
     static const QRegularExpression url(QStringLiteral("https?://[^\\s\"'`)<>]*"),
@@ -353,6 +449,47 @@ private slots:
         QVERIFY(!header.isEmpty());
         QVERIFY(!stripComments(header).contains(QStringLiteral("LiFindExternalAddressIP4")));
         QVERIFY(!stripComments(header).contains(QStringLiteral("LiTestClientConnectivity")));
+    }
+
+    void qmlShowsDynamicTextAsPlainText()
+    {
+        // Security review finding 4: host-controlled strings are always rendered as plain text
+        const QStringList qml = appSources().filter(QRegularExpression(QStringLiteral("\\.qml$")));
+        QVERIFY2(qml.size() > 10, qPrintable(QString::number(qml.size())));
+        QStringList problems = findDynamicQmlTextWithoutPlainText(qml);
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+
+        // The engine-wide guard is installed before any QML is loaded
+        const QString mainCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/main.cpp")));
+        const qsizetype install = mainCpp.indexOf(QStringLiteral("QmlNetworkPolicy::install(engine)"));
+        QVERIFY(install > 0);
+        QVERIFY(install < mainCpp.indexOf(QStringLiteral("engine.load(")));
+
+        // Guard against a scanner that silently matches nothing
+        QTemporaryDir dir;
+        const QString bad = dir.filePath(QStringLiteral("Bad.qml"));
+        QFile file(bad);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("Item {\n"
+                   "    Label { text: model.name }\n"
+                   "    Label {\n"
+                   "        text: qsTr(\"Remove %1?\").arg(pcName)\n"
+                   "    }\n"
+                   "    Text {\n"
+                   "        text: qsTr(\"Static\") +\n"
+                   "              hostName\n"
+                   "    }\n"
+                   "    Label { text: hostName; textFormat: Text.PlainText }\n"
+                   "    Label {\n"
+                   "        textFormat: Text.PlainText\n"
+                   "        text: hostName\n"
+                   "    }\n"
+                   "    Label { text: qsTr(\"Static {braces}\") }\n"
+                   "    Button { text: model.name; ToolTip.text: model.name }\n"
+                   "}\n");
+        file.close();
+        problems = findDynamicQmlTextWithoutPlainText({bad});
+        QCOMPARE(problems.size(), 3);
     }
 
     void shadersLoadOnlyFromBuiltinResources()
