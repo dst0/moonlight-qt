@@ -21,6 +21,8 @@ HEADERS += \
     tests.h \
     testcerts.h
 
+RESOURCES += unit_data.qrc
+
 SOURCES += \
     main.cpp \
     testcerts.cpp \

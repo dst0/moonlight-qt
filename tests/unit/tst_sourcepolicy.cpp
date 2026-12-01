@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QRegularExpression>
 
+#include "path.h"
 #include "tests.h"
 
 namespace {
@@ -189,6 +190,42 @@ QStringList findForbiddenReferences(const QStringList& files)
     return problems;
 }
 
+// Path::readDataFile() also looks in the user-writable cache folder and the working directory
+// before the built-in copy. Only these non-executable data files may still be loaded that way;
+// shaders and everything else use Path::readBuiltinDataFile().
+const char* const kAllowedReadDataFileCalls[][2] = {
+    { "/app/settings/mappingmanager.cpp", "Path::readDataFile(\"gamecontrollerdb.txt\")" },
+    { "/app/streaming/video/overlaymanager.cpp", "Path::readDataFile(\"ModeSeven.ttf\")" },
+};
+
+QStringList findUnexpectedReadDataFileCalls(const QStringList& files)
+{
+    static const QRegularExpression call(QStringLiteral("\\breadDataFile\\s*\\([^)]*\\)"));
+    QStringList problems;
+    for (const QString& file : files) {
+        if (file.endsWith(QStringLiteral("/app/path.cpp")) || file.endsWith(QStringLiteral("/app/path.h"))) {
+            continue;
+        }
+        const QString code = stripComments(readFile(file));
+        auto matches = call.globalMatch(code);
+        while (matches.hasNext()) {
+            auto match = matches.next();
+            const qsizetype start = match.capturedStart();
+            const QString expr = code.mid(start >= 6 ? start - 6 : start, match.capturedLength() + (start >= 6 ? 6 : 0));
+            bool allowed = false;
+            for (const auto& entry : kAllowedReadDataFileCalls) {
+                if (file.endsWith(QString::fromLatin1(entry[0])) && expr == QString::fromLatin1(entry[1])) {
+                    allowed = true;
+                }
+            }
+            if (!allowed) {
+                problems.append(QStringLiteral("%1:%2: %3").arg(file).arg(lineOf(code, start)).arg(expr));
+            }
+        }
+    }
+    return problems;
+}
+
 QStringList findUnexpectedUrls(const QStringList& files, bool allowHelpLinksInQml)
 {
     static const QRegularExpression url(QStringLiteral("https?://[^\\s\"'`)<>]*"),
@@ -316,6 +353,59 @@ private slots:
         QVERIFY(!header.isEmpty());
         QVERIFY(!stripComments(header).contains(QStringLiteral("LiFindExternalAddressIP4")));
         QVERIFY(!stripComments(header).contains(QStringLiteral("LiTestClientConnectivity")));
+    }
+
+    void shadersLoadOnlyFromBuiltinResources()
+    {
+        // Security review finding 5: a shader planted in the user-writable cache folder or the
+        // working directory must never be compiled into the hardened process.
+        QStringList problems = findUnexpectedReadDataFileCalls(appSources());
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+
+        // Guard against a scanner that silently matches nothing
+        QTemporaryDir dir;
+        const QString bad = dir.filePath(QStringLiteral("shader.mm"));
+        QFile file(bad);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("QByteArray src = Path::readDataFile(\"sds_lossless.metal\");\n"
+                   "// Path::readDataFile(\"commented.metal\")\n");
+        file.close();
+        QCOMPARE(findUnexpectedReadDataFileCalls({bad}).size(), 1);
+    }
+
+    void builtinDataFileIgnoresPlantedCopies()
+    {
+        Path::initialize(false);
+        const QString name = QStringLiteral("sds_builtin_probe.txt");
+        const QString plantedOnly = QStringLiteral("sds_planted_only_probe.metal");
+        const QString cacheDir = Path::getCacheFileInfo(name).absolutePath();
+        QVERIFY(QDir().mkpath(cacheDir));
+        const QStringList planted = {
+            QDir(cacheDir).absoluteFilePath(name),
+            QDir(cacheDir).absoluteFilePath(plantedOnly),
+            QDir::current().absoluteFilePath(name),
+            QDir::current().absoluteFilePath(plantedOnly),
+        };
+        for (const QString& path : planted) {
+            QFile f(path);
+            QVERIFY2(f.open(QIODevice::WriteOnly | QIODevice::Truncate), qPrintable(path));
+            f.write("planted-by-another-app\n");
+        }
+
+        // The generic lookup prefers the planted copy (that is why shaders must not use it)
+        const QByteArray generic = Path::readDataFile(name);
+        const QByteArray builtin = Path::readBuiltinDataFile(name);
+        const QByteArray plantedRead = Path::readBuiltinDataFile(plantedOnly);
+        const QByteArray traversal = Path::readBuiltinDataFile(QStringLiteral("../") + name);
+        for (const QString& path : planted) {
+            QFile::remove(path);
+        }
+
+        QCOMPARE(generic, QByteArray("planted-by-another-app\n"));
+        QCOMPARE(builtin, QByteArray("builtin-probe-embedded\n"));
+        QVERIFY(plantedRead.isEmpty());
+        QVERIFY(traversal.isEmpty());
+        QVERIFY(Path::readBuiltinDataFile(QString()).isEmpty());
     }
 
     void appProjectOmitsRemovedComponents()
