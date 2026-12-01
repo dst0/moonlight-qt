@@ -190,37 +190,20 @@ QStringList findForbiddenReferences(const QStringList& files)
     return problems;
 }
 
-// Path::readDataFile() also looks in the user-writable cache folder and the working directory
-// before the built-in copy. Only these non-executable data files may still be loaded that way;
-// shaders and everything else use Path::readBuiltinDataFile().
-const char* const kAllowedReadDataFileCalls[][2] = {
-    { "/app/settings/mappingmanager.cpp", "Path::readDataFile(\"gamecontrollerdb.txt\")" },
-    { "/app/streaming/video/overlaymanager.cpp", "Path::readDataFile(\"ModeSeven.ttf\")" },
-};
-
+// Upstream's Path::readDataFile()/getDataFilePath() looked in the user-writable cache folder
+// and the working directory before the built-in copy. Shaders, the overlay font and the
+// gamepad mapping database must only come from Path::readBuiltinDataFile(), so any use of the
+// old lookup is a violation.
 QStringList findUnexpectedReadDataFileCalls(const QStringList& files)
 {
-    static const QRegularExpression call(QStringLiteral("\\breadDataFile\\s*\\([^)]*\\)"));
+    static const QRegularExpression call(QStringLiteral("\\b(?:readDataFile|getDataFilePath)\\s*\\([^)]*\\)"));
     QStringList problems;
     for (const QString& file : files) {
-        if (file.endsWith(QStringLiteral("/app/path.cpp")) || file.endsWith(QStringLiteral("/app/path.h"))) {
-            continue;
-        }
         const QString code = stripComments(readFile(file));
         auto matches = call.globalMatch(code);
         while (matches.hasNext()) {
             auto match = matches.next();
-            const qsizetype start = match.capturedStart();
-            const QString expr = code.mid(start >= 6 ? start - 6 : start, match.capturedLength() + (start >= 6 ? 6 : 0));
-            bool allowed = false;
-            for (const auto& entry : kAllowedReadDataFileCalls) {
-                if (file.endsWith(QString::fromLatin1(entry[0])) && expr == QString::fromLatin1(entry[1])) {
-                    allowed = true;
-                }
-            }
-            if (!allowed) {
-                problems.append(QStringLiteral("%1:%2: %3").arg(file).arg(lineOf(code, start)).arg(expr));
-            }
+            problems.append(QStringLiteral("%1:%2: %3").arg(file).arg(lineOf(code, match.capturedStart())).arg(match.captured()));
         }
     }
     return problems;
@@ -494,8 +477,9 @@ private slots:
 
     void shadersLoadOnlyFromBuiltinResources()
     {
-        // Security review finding 5: a shader planted in the user-writable cache folder or the
-        // working directory must never be compiled into the hardened process.
+        // Security review finding 5 and re-review: a shader, the overlay font or the gamepad
+        // mapping database planted in the user-writable cache folder or the working directory
+        // must never be loaded by the hardened process.
         QStringList problems = findUnexpectedReadDataFileCalls(appSources());
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
 
@@ -505,9 +489,12 @@ private slots:
         QFile file(bad);
         QVERIFY(file.open(QIODevice::WriteOnly));
         file.write("QByteArray src = Path::readDataFile(\"sds_lossless.metal\");\n"
+                   "m_FontData(Path::readDataFile(\"ModeSeven.ttf\"));\n"
+                   "QFile f(Path::getDataFilePath(\"gamecontrollerdb.txt\"));\n"
+                   "QByteArray ok = Path::readBuiltinDataFile(QStringLiteral(\"ModeSeven.ttf\"));\n"
                    "// Path::readDataFile(\"commented.metal\")\n");
         file.close();
-        QCOMPARE(findUnexpectedReadDataFileCalls({bad}).size(), 1);
+        QCOMPARE(findUnexpectedReadDataFileCalls({bad}).size(), 3);
     }
 
     void builtinDataFileIgnoresPlantedCopies()
@@ -529,8 +516,6 @@ private slots:
             f.write("planted-by-another-app\n");
         }
 
-        // The generic lookup prefers the planted copy (that is why shaders must not use it)
-        const QByteArray generic = Path::readDataFile(name);
         const QByteArray builtin = Path::readBuiltinDataFile(name);
         const QByteArray plantedRead = Path::readBuiltinDataFile(plantedOnly);
         const QByteArray traversal = Path::readBuiltinDataFile(QStringLiteral("../") + name);
@@ -538,7 +523,6 @@ private slots:
             QFile::remove(path);
         }
 
-        QCOMPARE(generic, QByteArray("planted-by-another-app\n"));
         QCOMPARE(builtin, QByteArray("builtin-probe-embedded\n"));
         QVERIFY(plantedRead.isEmpty());
         QVERIFY(traversal.isEmpty());
