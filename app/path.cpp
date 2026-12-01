@@ -2,6 +2,7 @@
 
 #include <QtDebug>
 #include <QDir>
+#include <QFile>
 #include <QStandardPaths>
 #include <QSettings>
 #include <QCoreApplication>
@@ -27,15 +28,6 @@ QString Path::getQmlCacheDir()
 {
     Q_ASSERT(!s_QmlCacheDir.isEmpty());
     return s_QmlCacheDir;
-}
-
-QByteArray Path::readDataFile(QString fileName)
-{
-    QFile dataFile(getDataFilePath(fileName));
-    if (!dataFile.open(QIODevice::ReadOnly)) {
-        return {};
-    }
-    return dataFile.readAll();
 }
 
 QByteArray Path::readBuiltinDataFile(const QString& fileName)
@@ -74,44 +66,6 @@ void Path::deleteCacheFile(QString fileName)
 QFileInfo Path::getCacheFileInfo(QString fileName)
 {
     return QFileInfo(QDir(s_CacheDir), fileName);
-}
-
-QString Path::getDataFilePath(QString fileName)
-{
-    QString candidatePath;
-
-    // Check the cache location first (used by Path::writeDataFile())
-    candidatePath = QDir(s_CacheDir).absoluteFilePath(fileName);
-    if (QFile::exists(candidatePath)) {
-        qInfo() << "Found" << fileName << "at" << candidatePath;
-        return candidatePath;
-    }
-
-    // Check the current directory
-    candidatePath = QDir(QDir::currentPath()).absoluteFilePath(fileName);
-    if (QFile::exists(candidatePath)) {
-        qInfo() << "Found" << fileName << "at" << candidatePath;
-        return candidatePath;
-    }
-
-    // Now check the data directories (for Linux, in particular)
-    candidatePath = QStandardPaths::locate(QStandardPaths::AppDataLocation, fileName);
-    if (!candidatePath.isEmpty() && QFile::exists(candidatePath)) {
-        qInfo() << "Found" << fileName << "at" << candidatePath;
-        return candidatePath;
-    }
-
-    // Now try the directory of our app installation (for Windows, if current dir doesn't find it)
-    candidatePath = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(fileName);
-    if (QFile::exists(candidatePath)) {
-        qInfo() << "Found" << fileName << "at" << candidatePath;
-        return candidatePath;
-    }
-
-    // Return the QRC embedded copy
-    candidatePath = ":/data/" + fileName;
-    qInfo() << "Found" << fileName << "at" << candidatePath;
-    return QString(candidatePath);
 }
 
 void Path::initialize(bool portable)
