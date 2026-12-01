@@ -34,6 +34,7 @@ private slots:
     void sourceSnapshot();
     void nativeFileUrls();
     void tmpCanonicalParentAndLazyProvider();
+    void lazyImagePublishesOnlyValidatedMemoryPng();
 };
 
 void TestFileClipboard::codecRoundTrip()
@@ -370,6 +371,99 @@ void TestFileClipboard::tmpCanonicalParentAndLazyProvider()
     QCOMPARE(sdsTestPasteboardFiles(pbTimeoutName), QStringList{stagedFile2});
     backend2->retireFiles();
     QVERIFY(sdsTestPasteboardFiles(pbTimeoutName).isEmpty());
+#endif
+}
+
+void TestFileClipboard::lazyImagePublishesOnlyValidatedMemoryPng()
+{
+#ifdef Q_OS_DARWIN
+    // Security review finding 1: the pasteboard provider and the concrete fallback never read
+    // a staged file into memory, and never publish bytes that fail the PNG header check.
+    const QString pbName = QStringLiteral("SDS-lazy-img-") + QUuid::createUuid().toString();
+    auto backend = createPlatformClipboard(pbName);
+    QString err;
+    const QString stageDir = backend->createLazyStageDir(&err);
+    QVERIFY2(!stageDir.isEmpty(), qPrintable(err));
+    const QByteArray stagedBytes = QByteArray("not a png, but whatever was staged on disk ") + SdsTest::randomBytes(64);
+    const QString stagedFile = stageDir + QStringLiteral("/clipboard.png");
+    {
+        QFile sf(stagedFile);
+        QVERIFY(sf.open(QIODevice::WriteOnly));
+        QCOMPARE(sf.write(stagedBytes), qint64(stagedBytes.size()));
+    }
+
+    auto offerFor = [](const QString& id, qint64 size) {
+        LazyClipboardOffer offer;
+        offer.offerId = id;
+        offer.kind = QStringLiteral("image");
+        offer.mime = QStringLiteral("image/png");
+        offer.fromHost = true;
+        offer.entries.append({QStringLiteral("img0"), QStringLiteral("clipboard.png"), size, QString()});
+        return offer;
+    };
+
+    // Image offers above the client image cap are refused outright.
+    auto hugeTransfer = std::make_shared<LazyTransferResult>();
+    QCOMPARE(backend->writeLazyOffer(offerFor(QStringLiteral("img_huge"), kClientImageMax + 1), hugeTransfer,
+                                     [](const QString&) {}, &err), qint64(-1));
+
+    // Provider path: a finished transfer that only names a staged file publishes nothing.
+    auto stagedOnly = std::make_shared<LazyTransferResult>();
+    QVERIFY(backend->writeLazyOffer(offerFor(QStringLiteral("img_staged"), stagedBytes.size()), stagedOnly,
+                                    [&](const QString&) {
+        {
+            std::lock_guard<std::mutex> lock(stagedOnly->mutex);
+            stagedOnly->ok = true;
+            stagedOnly->stagedPaths = QStringList{stagedFile};
+            stagedOnly->finished = true;
+        }
+        stagedOnly->cv.notify_all();
+    }, &err) >= 0);
+    QVERIFY(sdsTestReadPng(pbName).isEmpty());
+
+    // Provider path: in-memory bytes that are not a valid PNG are not published either.
+    QByteArray badPng = SdsTest::makePngHeader(4, 4, 8, 6, true); // IHDR CRC mismatch
+    auto badTransfer = std::make_shared<LazyTransferResult>();
+    QVERIFY(backend->writeLazyOffer(offerFor(QStringLiteral("img_bad"), badPng.size()), badTransfer,
+                                    [&](const QString&) {
+        {
+            std::lock_guard<std::mutex> lock(badTransfer->mutex);
+            badTransfer->ok = true;
+            badTransfer->png = badPng;
+            badTransfer->finished = true;
+        }
+        badTransfer->cv.notify_all();
+    }, &err) >= 0);
+    QVERIFY(sdsTestReadPng(pbName).isEmpty());
+
+    // Concrete fallback (completeLazyOffer after a demand the provider could not satisfy):
+    // a staged path without validated bytes is ignored, validated bytes are published.
+    auto late = std::make_shared<LazyTransferResult>();
+    const QString lateId = QStringLiteral("img_late");
+    QVERIFY(backend->writeLazyOffer(offerFor(lateId, stagedBytes.size()), late, [&](const QString&) {
+        {
+            std::lock_guard<std::mutex> lock(late->mutex);
+            late->ok = false; // provider gives up without data; the demand stays recorded
+            late->finished = true;
+        }
+        late->cv.notify_all();
+    }, &err) >= 0);
+    QVERIFY(sdsTestReadPng(pbName).isEmpty());
+    qint64 cc = -1;
+    bool repaste = false;
+    QVERIFY(backend->completeLazyOffer(lateId, true, {stagedFile}, {}, {}, &cc, &repaste));
+    QCOMPARE(cc, qint64(-1));
+    QVERIFY(!repaste);
+    QVERIFY(sdsTestReadPng(pbName).isEmpty());
+
+    const QByteArray goodPng = SdsTest::makePng(6, 6);
+    QVERIFY(backend->completeLazyOffer(lateId, true, {}, goodPng, {}, &cc, &repaste));
+    QVERIFY(cc >= 0);
+    QVERIFY(repaste);
+    QCOMPARE(sdsTestReadPng(pbName), goodPng);
+    backend->retireFiles();
+#else
+    QSKIP("macOS named pasteboard only");
 #endif
 }
 

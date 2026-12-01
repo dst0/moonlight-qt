@@ -151,6 +151,7 @@ private slots:
     void uploadRejectsSymlinkAndFifo();
     void lazyClipboardClientOfferAndChunkedPull();
     void lazyClipboardHostOfferAndDemandFetch();
+    void lazyHostImageCappedAndAlwaysValidated();
     void unifiedDropsMultiFileAndFallback();
     void tileRefinementLongPollOverPinnedMtls();
 
@@ -1275,6 +1276,114 @@ void TestSdsClient::lazyClipboardHostOfferAndDemandFetch()
     }));
     QVERIFY(pngRes->ok);
     QCOMPARE(pngRes->png, png);
+}
+
+void TestSdsClient::lazyHostImageCappedAndAlwaysValidated()
+{
+    // Security review finding 1: a lazy host image offer may not exceed the clipboard image
+    // cap (min(host clipboard_image_max, 64 MiB)), is never staged to disk, and is PNG-checked
+    // whatever its size.
+    m_Host->config(obj({ { QStringLiteral("limits"), obj({ { QStringLiteral("chunk_max"), 1024 },
+                                                           { QStringLiteral("clipboard_image_max"), 2048 } }) } }));
+    startClient(true, 2, true);
+    QVERIFY(waitReady());
+
+    auto offerEvent = [](const char* id) {
+        return [id](const ClientEvent& ev) {
+            return ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == QLatin1String(id);
+        };
+    };
+    auto hostImageOffer = [this](const char* id, const QByteArray& data, qint64 advertisedSize) {
+        QJsonObject entry = obj({ { QStringLiteral("id"), QStringLiteral("img0") },
+                                  { QStringLiteral("name"), QStringLiteral("clipboard.png") },
+                                  { QStringLiteral("data_b64"), QString::fromLatin1(data.toBase64()) } });
+        if (advertisedSize >= 0) {
+            entry.insert(QStringLiteral("size"), static_cast<double>(advertisedSize));
+        }
+        m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("host_lazy_offer") },
+                          { QStringLiteral("offer_id"), QString::fromLatin1(id) },
+                          { QStringLiteral("kind"), QStringLiteral("image") },
+                          { QStringLiteral("mime"), QStringLiteral("image/png") },
+                          { QStringLiteral("entries"), QJsonArray{ entry } } }));
+    };
+
+    // 1) A valid PNG one byte over the host's clipboard_image_max is refused at offer time.
+    QByteArray overCap = SdsTest::makePng(4, 4);
+    overCap.append(SdsTest::randomBytes(2049 - overCap.size()));
+    hostImageOffer("h_img_over", overCap, -1);
+    QVERIFY(m_Events.waitFor(EventCollector::noticeContaining(QStringLiteral("clipboard image limit"))));
+
+    // 2) An image advertised far above the image cap (but below file_max) is refused too,
+    //    instead of being streamed to a file and handed to the pasteboard unvalidated.
+    m_Events.clear();
+    hostImageOffer("h_img_huge", SdsTest::makePng(4, 4), 3LL * 1024 * 1024 * 1024);
+    QVERIFY(m_Events.waitFor(EventCollector::noticeContaining(QStringLiteral("clipboard image limit"))));
+
+    // 3) A within-cap offer still arrives (proves the events above were processed in order).
+    const QByteArray goodPng = SdsTest::makePng(8, 8);
+    hostImageOffer("h_img_ok", goodPng, -1);
+    QVERIFY(m_Events.waitFor(offerEvent("h_img_ok")));
+    QCOMPARE(m_Events.count(offerEvent("h_img_over")), 0);
+    QCOMPARE(m_Events.count(offerEvent("h_img_huge")), 0);
+    LazyClipboardOffer okOffer;
+    for (const ClientEvent& ev : m_Events.events()) {
+        if (offerEvent("h_img_ok")(ev)) {
+            okOffer = ev.lazyOffer;
+        }
+    }
+    QCOMPARE(okOffer.entries.size(), 1);
+
+    // 4) Even if an oversized image offer reaches fetchLazyClipboardOffer with a stage
+    //    directory, nothing is fetched or staged.
+    const QString stageDir = QFileInfo(m_Tmp->path()).canonicalFilePath() + QStringLiteral("/img-stage");
+    LazyClipboardOffer forged;
+    forged.offerId = QStringLiteral("h_img_huge");
+    forged.kind = QStringLiteral("image");
+    forged.mime = QStringLiteral("image/png");
+    forged.fromHost = true;
+    forged.entries.append({QStringLiteral("img0"), QStringLiteral("clipboard.png"), 3LL * 1024 * 1024 * 1024, QString()});
+    auto forgedRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(forged, stageDir, forgedRes);
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == QLatin1String("h_img_huge");
+    }));
+    QVERIFY(forgedRes->finished);
+    QVERIFY(!forgedRes->ok);
+    QVERIFY(forgedRes->stagedPaths.isEmpty());
+    QVERIFY(forgedRes->png.isEmpty());
+    QVERIFY(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_img_huge/")).isEmpty());
+    QVERIFY(QDir(stageDir).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+
+    // 5) Within the cap, bytes that are not a PNG are rejected after the fetch.
+    m_Events.clear();
+    QByteArray notPng = SdsTest::randomBytes(1500);
+    notPng[0] = 'X';
+    hostImageOffer("h_img_bad", notPng, -1);
+    QVERIFY(m_Events.waitFor(offerEvent("h_img_bad")));
+    LazyClipboardOffer badOffer;
+    for (const ClientEvent& ev : m_Events.events()) {
+        if (offerEvent("h_img_bad")(ev)) {
+            badOffer = ev.lazyOffer;
+        }
+    }
+    auto badRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(badOffer, stageDir, badRes);
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == QLatin1String("h_img_bad");
+    }));
+    QVERIFY(!badRes->ok);
+    QVERIFY(badRes->png.isEmpty());
+    QVERIFY(badRes->stagedPaths.isEmpty());
+
+    // 6) The valid offer is fetched into memory and returned as validated PNG bytes.
+    auto okRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(okOffer, stageDir, okRes);
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == QLatin1String("h_img_ok");
+    }));
+    QVERIFY(okRes->ok);
+    QCOMPARE(okRes->png, goodPng);
+    QVERIFY(okRes->stagedPaths.isEmpty());
 }
 
 void TestSdsClient::unifiedDropsMultiFileAndFallback()
