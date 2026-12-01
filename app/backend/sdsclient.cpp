@@ -591,6 +591,14 @@ public:
                 completeFail(err.isEmpty() ? QStringLiteral("Cannot open clipboard stage") : err);
                 return;
             }
+            // Same floor as outbox downloads: never stage files that would leave less than
+            // 1 GiB free on the client's disk.
+            QStorageInfo storage(fetch->dir->path());
+            if (!storage.isValid() || storage.bytesAvailable() < 0 ||
+                    storage.bytesAvailable() - fetch->totalBytes < kClientMinFreeSpace) {
+                completeFail(QStringLiteral("Not enough disk space to paste the host clipboard files"));
+                return;
+            }
         }
 
         m_LazyFetch = std::move(fetch);
@@ -2535,13 +2543,13 @@ private:
                 }
 
                 if (f->offset >= entry.size) {
+                    // The whole-file SHA-256 is mandatory on the final chunk (DESIGN 6.6):
+                    // an unverifiable item is never published.
                     const QByteArray expectedFileSha = r.header("x-sds-file-sha256").trimmed().toLower();
-                    if (!expectedFileSha.isEmpty()) {
-                        if (!isLowerHex(QString::fromLatin1(expectedFileSha), 64) ||
-                                f->fileSha.result().toHex() != expectedFileSha) {
-                            abortLazyFetchLocked(QStringLiteral("Clipboard item failed SHA-256 verification"));
-                            return;
-                        }
+                    if (!isLowerHex(QString::fromLatin1(expectedFileSha), 64) ||
+                            f->fileSha.result().toHex() != expectedFileSha) {
+                        abortLazyFetchLocked(QStringLiteral("Clipboard item failed SHA-256 verification"));
+                        return;
                     }
                     if (f->dir) {
                         QString finalName;
