@@ -356,7 +356,8 @@ struct LosslessMetalRenderer::Impl
     {
         @autoreleasepool {
             sds::lossless::parsed_frame_t parsed;
-            if (!sds::lossless::parse_frame_packet(packet, len, parsed)) {
+            if (!sds::lossless::parse_frame_packet(packet, len, parsed) ||
+                parsed.header.width != hdr.width || parsed.header.height != hdr.height) {
                 outHashOk = false;
                 return false;
             }
@@ -535,6 +536,7 @@ bool LosslessMetalRenderer::initialize(SDL_Window* window,
     m_StreamHeight = height;
     m_EnableVsync = enableVsync;
     m_OverlayManager = overlayManager;
+    m_CpuDecoder.set_expected_size(width, height);
 
     m_Impl = new Impl();
     if (!m_Impl->init(false, window, enableVsync)) {
@@ -556,7 +558,8 @@ bool LosslessMetalRenderer::presentPacket(const std::uint8_t* packet,
                                           std::uint64_t& outDecodeUs,
                                           std::uint64_t& outHashUs)
 {
-    if (!m_Impl) {
+    if (!m_Impl || !matchesStreamSize(hdr, m_StreamWidth, m_StreamHeight)) {
+        outHashOk = false;
         return false;
     }
 

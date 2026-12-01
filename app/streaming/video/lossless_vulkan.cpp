@@ -1919,6 +1919,9 @@ bool LosslessVulkanRenderer::initialize(SDL_Window* window,
                                         bool preferGpuCompute)
 {
     m_OverlayManager = overlayManager;
+    m_StreamWidth = width;
+    m_StreamHeight = height;
+    m_CpuDecoder.set_expected_size(width, height);
     m_SwapchainActive = false;
     m_GpuReady = false;
     m_UsingGpuCompute = false;
@@ -1964,6 +1967,10 @@ bool LosslessVulkanRenderer::presentPacket(const std::uint8_t* packet,
                                            std::uint64_t& outDecodeUs,
                                            std::uint64_t& outHashUs)
 {
+    if (!matchesStreamSize(hdr, m_StreamWidth, m_StreamHeight)) {
+        outHashOk = false;
+        return false;
+    }
 #if SDS_HAS_VULKAN_HEADERS
     if (m_SwapchainActive && m_Impl) {
         if (useGpuCompute && m_GpuReady) {

@@ -10,8 +10,14 @@
 #include <SDL.h>
 
 #include <cstdio>
+#include <exception>
+#include <new>
 
 namespace {
+
+// Wrong-size frames are tolerated this long (e.g. while the host switches its display mode)
+// before the session ends with an explanation instead of a frozen picture.
+constexpr int kSizeMismatchGraceMs = 3000;
 
 sds::lossless::hash_algo_e toCodecHashAlgo(StreamingPreferences::LosslessHashMode mode)
 {
@@ -139,6 +145,8 @@ bool LosslessVideoDecoder::initialize(PDECODER_PARAMETERS params)
     cfg.clientCert = params->losslessClientCert;
     cfg.clientKey = params->losslessClientKey;
     cfg.hashAlgo = toCodecHashAlgo(params->losslessHashMode);
+    cfg.expectedWidth = params->width;
+    cfg.expectedHeight = params->height;
 
     m_Client = std::make_unique<SdsLosslessClient>(cfg);
     m_Client->start();
@@ -254,7 +262,55 @@ void LosslessVideoDecoder::runDecodeLoop()
         }
     };
 
+    auto presentGuarded = [this](const SdsLosslessClient::FramePacket& pkt, bool tryGpu, bool verifyHash,
+                                 bool& hashOk, std::uint64_t& decodeUs, std::uint64_t& hashUs) -> bool {
+        // The renderers reject frames whose size differs from the negotiated stream size;
+        // an allocation failure (or any other exception) drops the frame instead of
+        // terminating the process.
+        try {
+            return m_Renderer->presentPacket(
+                reinterpret_cast<const std::uint8_t*>(pkt.bytes.constData()),
+                static_cast<std::size_t>(pkt.bytes.size()),
+                pkt.header,
+                tryGpu,
+                verifyHash,
+                hashOk,
+                decodeUs,
+                hashUs);
+        } catch (const std::bad_alloc&) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "LosslessVideoDecoder: out of memory decoding frame #%llu; dropping it",
+                         static_cast<unsigned long long>(pkt.header.frame_id));
+        } catch (const std::exception& e) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "LosslessVideoDecoder: exception decoding frame #%llu: %s",
+                         static_cast<unsigned long long>(pkt.header.frame_id), e.what());
+        }
+        hashOk = false;
+        return false;
+    };
+
+    auto terminateOnPersistentSizeMismatch = [this]() -> bool {
+        int w = 0;
+        int h = 0;
+        if (!m_Client || !m_Client->persistentSizeMismatch(kSizeMismatchGraceMs, &w, &h)) {
+            return false;
+        }
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "LosslessVideoDecoder: host keeps sending %dx%d frames, negotiated %dx%d",
+                     w, h, m_Params.width, m_Params.height);
+        if (Session* s = Session::get()) {
+            s->terminateWithError(QObject::tr("The host sent %1x%2 lossless video, but this stream was set up for %3x%4. "
+                                              "Enable \"Match host resolution while streaming\" for this PC or choose the host's resolution.")
+                                      .arg(w).arg(h).arg(m_Params.width).arg(m_Params.height));
+        }
+        return true;
+    };
+
     while (!m_Stopping.load(std::memory_order_acquire)) {
+        if (terminateOnPersistentSizeMismatch()) {
+            break;
+        }
         if (m_Client && m_Client->hadPinFailure()) {
             const QString err = m_Client->lastError();
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -290,6 +346,11 @@ void LosslessVideoDecoder::runDecodeLoop()
         if (m_Stopping.load(std::memory_order_acquire)) {
             break;
         }
+        if (static_cast<int>(pkt.header.width) != m_Params.width ||
+            static_cast<int>(pkt.header.height) != m_Params.height) {
+            // SdsLosslessClient never queues such a frame; refuse it here as well.
+            continue;
+        }
 
         m_ReceivedFrames.fetch_add(1, std::memory_order_relaxed);
         m_TotalBytes.fetch_add(static_cast<std::uint64_t>(pkt.bytes.size()), std::memory_order_relaxed);
@@ -301,29 +362,13 @@ void LosslessVideoDecoder::runDecodeLoop()
         std::uint64_t decodeUs = 0;
         std::uint64_t hashUs = 0;
         const bool tryGpu = m_RuntimeUseGpu.load(std::memory_order_acquire);
-        bool ok = m_Renderer->presentPacket(
-            reinterpret_cast<const std::uint8_t*>(pkt.bytes.constData()),
-            static_cast<std::size_t>(pkt.bytes.size()),
-            pkt.header,
-            tryGpu,
-            verifyHash,
-            hashOk,
-            decodeUs,
-            hashUs);
+        bool ok = presentGuarded(pkt, tryGpu, verifyHash, hashOk, decodeUs, hashUs);
 
         if (m_Stopping.load(std::memory_order_acquire)) {
             break;
         }
         if (!ok && tryGpu && m_Params.losslessDecoderMode == StreamingPreferences::LDM_AUTO) {
-            ok = m_Renderer->presentPacket(
-                reinterpret_cast<const std::uint8_t*>(pkt.bytes.constData()),
-                static_cast<std::size_t>(pkt.bytes.size()),
-                pkt.header,
-                false,
-                verifyHash,
-                hashOk,
-                decodeUs,
-                hashUs);
+            ok = presentGuarded(pkt, false, verifyHash, hashOk, decodeUs, hashUs);
             if (ok) {
                 SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                             "LosslessVideoDecoder: GPU decode failed on frame #%llu; falling back to CPU-SIMD under LDM_AUTO",

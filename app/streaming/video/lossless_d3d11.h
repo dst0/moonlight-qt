@@ -45,6 +45,8 @@ private:
 
     SDL_Window* m_Window = nullptr;
     Overlay::OverlayManager* m_OverlayManager = nullptr;
+    int m_StreamWidth = 0;
+    int m_StreamHeight = 0;
     bool m_GpuReady = false;
     bool m_UsingGpuCompute = false;
     sds::lossless::cpu_decoder_t m_CpuDecoder;

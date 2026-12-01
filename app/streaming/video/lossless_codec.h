@@ -304,6 +304,13 @@ namespace sds::lossless {
 
     void reset();
 
+    // Client hardening: when set (> 0), decode_frame() rejects every frame whose
+    // dimensions differ from the negotiated stream size before allocating anything.
+    void set_expected_size(int width, int height) {
+      expected_width_ = width;
+      expected_height_ = height;
+    }
+
     bool decode_frame(
       const std::uint8_t *packet,
       std::size_t packet_len,
@@ -328,6 +335,8 @@ namespace sds::lossless {
     int requested_threads_ = 0;
     int width_ = 0;
     int height_ = 0;
+    int expected_width_ = 0;
+    int expected_height_ = 0;
     bool has_prev_ = false;
     std::vector<std::uint8_t> prev_bgra_;
     std::vector<std::uint8_t> curr_bgra_;

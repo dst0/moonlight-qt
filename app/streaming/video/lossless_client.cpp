@@ -14,6 +14,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace {
@@ -32,6 +33,19 @@ std::uint64_t maxPlausiblePayloadBytes(std::uint32_t width, std::uint32_t height
     const std::uint64_t copyRectBytes = sds::lossless::MAX_COPY_RECTS * 16u;
     // Allow minor slack beyond worst-case raw tiles + per-tile 8B header
     return copyRectBytes + skipBytes + numTiles * (8u + sds::lossless::MAX_TILE_PAYLOAD) + 4096u;
+}
+
+constexpr qint64 kSocketReadBufferBytes = 4 * 1024 * 1024;
+
+qint64 monotonicMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool validStreamDimension(int v)
+{
+    return v > 0 && v <= sds::lossless::MAX_FRAME_DIM;
 }
 
 } // namespace
@@ -83,6 +97,13 @@ public slots:
             m_Owner->setPinFailure(QStringLiteral("Missing paired TLS certificates or port for lossless stream"));
             return;
         }
+        if (!validStreamDimension(m_Cfg.expectedWidth) || !validStreamDimension(m_Cfg.expectedHeight)) {
+            m_Owner->setPinFailure(QStringLiteral("Lossless stream size was not negotiated"));
+            return;
+        }
+        // One frame of the negotiated size plus what QSslSocket may hand over in one read.
+        m_MaxPacketBytes = SdsLosslessClient::maxPacketBytes(m_Cfg.expectedWidth, m_Cfg.expectedHeight);
+        m_RxCap = static_cast<qint64>(m_MaxPacketBytes) + kSocketReadBufferBytes + 64 * 1024 + 8192;
 
         m_RetryDelayMs = std::max(25, m_Cfg.retryBaseMs);
         connectOnce();
@@ -143,7 +164,7 @@ private slots:
         m_Socket = new QSslSocket(this);
         m_Socket->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
         m_Socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
-        m_Socket->setReadBufferSize(4 * 1024 * 1024);
+        m_Socket->setReadBufferSize(kSocketReadBufferBytes);
 
         QSslConfiguration sslCfg = CertPinning::restrictToPinned(QSslConfiguration::defaultConfiguration(), m_Cfg.serverCert);
         sslCfg.setLocalCertificate(m_Cfg.clientCert);
@@ -226,7 +247,7 @@ private slots:
         }
 
         if (m_Socket->bytesAvailable() > 0) {
-            if (m_RxBuffer.size() + m_Socket->bytesAvailable() > static_cast<qint64>(sds::lossless::MAX_PAYLOAD_BYTES + sds::lossless::HEADER_SIZE + 8192)) {
+            if (m_RxBuffer.size() + m_Socket->bytesAvailable() > m_RxCap) {
                 abortAndReconnect(QStringLiteral("Oversized SDLL receive buffer"));
                 return;
             }
@@ -308,9 +329,18 @@ private slots:
                 return;
             }
 
-            const std::uint64_t maxPayload = std::min<std::uint64_t>(
-                maxPlausiblePayloadBytes(hdr.width, hdr.height),
-                sds::lossless::MAX_PAYLOAD_BYTES);
+            // A frame must have exactly the negotiated stream size (the decoders size every
+            // buffer and texture from it); anything else is rejected before its payload is
+            // buffered or queued.
+            if (hdr.width != m_Cfg.expectedWidth || hdr.height != m_Cfg.expectedHeight) {
+                m_Owner->noteSizeMismatch(hdr.width, hdr.height);
+                abortAndReconnect(QStringLiteral("SDLL frame size %1x%2 does not match the negotiated stream size %3x%4")
+                                      .arg(hdr.width).arg(hdr.height)
+                                      .arg(m_Cfg.expectedWidth).arg(m_Cfg.expectedHeight));
+                return;
+            }
+
+            const std::uint64_t maxPayload = m_MaxPacketBytes - sds::lossless::HEADER_SIZE;
             if (hdr.payload_len > maxPayload) {
                 abortAndReconnect(QStringLiteral("Implausible SDLL payload length"));
                 return;
@@ -382,6 +412,8 @@ private:
     QTimer* m_RetryTimer = nullptr;
     QTimer* m_HandshakeTimer = nullptr;
     QByteArray m_RxBuffer;
+    qint64 m_RxCap = 0;
+    std::uint64_t m_MaxPacketBytes = 0;
     std::atomic_bool m_Stopped {false};
     bool m_Upgraded = false;
     bool m_ReadPaused = false;
@@ -429,6 +461,7 @@ void SdsLosslessClient::stop()
         }
         m_Stopped = true;
         m_Queue.clear();
+        m_QueuedBytes = 0;
         m_FrameCond.wakeAll();
     }
     if (m_Worker) {
@@ -475,13 +508,32 @@ void SdsLosslessClient::sendControl(sds::lossless::control_msg_e msg, std::uint3
     );
 }
 
+std::uint64_t SdsLosslessClient::maxPacketBytes(int width, int height)
+{
+    if (!validStreamDimension(width) || !validStreamDimension(height)) {
+        return sds::lossless::HEADER_SIZE;
+    }
+    return sds::lossless::HEADER_SIZE +
+           std::min<std::uint64_t>(maxPlausiblePayloadBytes(static_cast<std::uint32_t>(width),
+                                                            static_cast<std::uint32_t>(height)),
+                                   sds::lossless::MAX_PAYLOAD_BYTES);
+}
+
 bool SdsLosslessClient::tryPushFrame(FramePacket&& packet)
 {
     {
         QMutexLocker lk(&m_StateMutex);
-        if (m_Stopped || m_Queue.size() >= kMaxQueuedFrames) {
+        if (m_Stopped) {
             return false;
         }
+        const std::size_t bytes = static_cast<std::size_t>(packet.bytes.size());
+        if (m_Queue.size() >= kMaxQueuedFrames ||
+            (!m_Queue.empty() && m_QueuedBytes + bytes > kMaxQueuedBytes)) {
+            m_PushRefused = true;
+            return false;
+        }
+        m_QueuedBytes += bytes;
+        m_FirstMismatchMs = 0;
         m_Queue.push_back(std::move(packet));
         m_FrameCond.wakeOne();
     }
@@ -502,9 +554,11 @@ bool SdsLosslessClient::popFrame(FramePacket& out, int timeoutMs)
         if (m_Queue.empty()) {
             return false;
         }
-        shouldResume = (m_Queue.size() >= kMaxQueuedFrames);
+        shouldResume = m_PushRefused;
+        m_PushRefused = false;
         out = std::move(m_Queue.front());
         m_Queue.pop_front();
+        m_QueuedBytes -= std::min<std::size_t>(m_QueuedBytes, static_cast<std::size_t>(out.bytes.size()));
     }
     if (shouldResume && m_Thread.isRunning() && m_Worker) {
         QMetaObject::invokeMethod(m_Worker, "resumeReading", Qt::QueuedConnection);
@@ -516,6 +570,40 @@ std::size_t SdsLosslessClient::queuedFrameCount() const
 {
     QMutexLocker lk(&m_StateMutex);
     return m_Queue.size();
+}
+
+std::size_t SdsLosslessClient::queuedBytes() const
+{
+    QMutexLocker lk(&m_StateMutex);
+    return m_QueuedBytes;
+}
+
+std::uint64_t SdsLosslessClient::sizeMismatchCount() const
+{
+    QMutexLocker lk(&m_StateMutex);
+    return m_SizeMismatches;
+}
+
+bool SdsLosslessClient::persistentSizeMismatch(int graceMs, int* width, int* height) const
+{
+    QMutexLocker lk(&m_StateMutex);
+    if (m_FirstMismatchMs == 0 || monotonicMs() - m_FirstMismatchMs < graceMs) {
+        return false;
+    }
+    if (width) *width = m_MismatchWidth;
+    if (height) *height = m_MismatchHeight;
+    return true;
+}
+
+void SdsLosslessClient::noteSizeMismatch(int width, int height)
+{
+    QMutexLocker lk(&m_StateMutex);
+    ++m_SizeMismatches;
+    if (m_FirstMismatchMs == 0) {
+        m_FirstMismatchMs = std::max<qint64>(1, monotonicMs());
+    }
+    m_MismatchWidth = width;
+    m_MismatchHeight = height;
 }
 
 bool SdsLosslessClient::isConnected() const

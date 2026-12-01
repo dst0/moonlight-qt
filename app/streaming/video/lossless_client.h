@@ -30,6 +30,10 @@ public:
         sds::lossless::hash_algo_e hashAlgo = sds::lossless::hash_algo_e::crc32c;
         int retryBaseMs = 50;
         int retryMaxMs = 2000;
+        // Negotiated stream size. Every SDLL frame must have exactly these dimensions; any
+        // other frame is rejected before it is buffered or queued. Required (1..16384).
+        int expectedWidth = 0;
+        int expectedHeight = 0;
     };
 
     struct FramePacket
@@ -56,14 +60,30 @@ public:
 
     bool popFrame(FramePacket& out, int timeoutMs = 0);
     std::size_t queuedFrameCount() const;
+    std::size_t queuedBytes() const;
     bool isConnected() const;
     bool hadPinFailure() const;
     QString lastError() const;
+
+    // Frames rejected because their size differed from the negotiated stream size.
+    std::uint64_t sizeMismatchCount() const;
+    // True when frames of the wrong size kept arriving for at least graceMs without any
+    // accepted frame in between; reports the last rejected size.
+    bool persistentSizeMismatch(int graceMs, int* width, int* height) const;
+
+    // Upper bound for one queued/buffered SDLL packet (header + payload) at this size.
+    static std::uint64_t maxPacketBytes(int width, int height);
+
+    static constexpr std::size_t kMaxQueuedFrames = 4;
+    // Byte budget for queued frames. A single frame is always accepted into an empty queue,
+    // so the queue holds at most max(kMaxQueuedBytes, one maxPacketBytes()) bytes.
+    static constexpr std::size_t kMaxQueuedBytes = 64u * 1024u * 1024u;
 
 private:
     friend class SdsLosslessWorker;
 
     bool tryPushFrame(FramePacket&& packet);
+    void noteSizeMismatch(int width, int height);
     void setConnectedState(bool connected);
     void setPinFailure(const QString& reason);
 
@@ -74,11 +94,15 @@ private:
     mutable QMutex m_StateMutex;
     QWaitCondition m_FrameCond;
     std::deque<FramePacket> m_Queue;
+    std::size_t m_QueuedBytes = 0;
+    bool m_PushRefused = false;
     bool m_Started = false;
     bool m_Stopped = false;
     bool m_Connected = false;
     bool m_PinFailure = false;
     QString m_LastError;
-
-    static constexpr std::size_t kMaxQueuedFrames = 4;
+    std::uint64_t m_SizeMismatches = 0;
+    qint64 m_FirstMismatchMs = 0;
+    int m_MismatchWidth = 0;
+    int m_MismatchHeight = 0;
 };
