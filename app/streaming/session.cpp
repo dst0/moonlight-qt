@@ -2038,6 +2038,9 @@ bool Session::startConnectionAsync()
         m_LosslessServerCert = serverCert;
     }
 
+    const int tileRefinementThreshold = StreamingPreferences::adaptiveRefinementThresholdFromPercent(
+                m_Preferences->adaptiveRefinementToleranceForHost(fingerprint));
+
     try {
         NvHTTP http(activeAddress, activeHttpsPort, serverCert, !isNvidiaServerSoftware);
         http.startApp(currentGameId != 0 ? "resume" : "launch",
@@ -2053,7 +2056,8 @@ bool Session::startConnectionAsync()
                       m_AdaptiveRefinementActive,
                       m_LosslessModeActive,
                       m_LosslessModeActive ? StreamingPreferences::losslessHashQueryValue(m_Preferences->losslessHashMode) : QString(),
-                      m_LosslessModeActive ? StreamingPreferences::losslessHostEncoderQueryValue(m_Preferences->losslessHostEncoderMode) : QString());
+                      m_LosslessModeActive ? StreamingPreferences::losslessHostEncoderQueryValue(m_Preferences->losslessHostEncoderMode) : QString(),
+                      tileRefinementThreshold);
     } catch (const GfeHttpResponseException& e) {
         clearStreamSecrets();
         emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));

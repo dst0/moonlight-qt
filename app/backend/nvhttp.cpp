@@ -217,7 +217,8 @@ NvHTTP::startApp(QString verb,
                  bool sdsTileRefinement,
                  bool sdsLosslessMode,
                  const QString& sdsLosslessHash,
-                 const QString& sdsLosslessEncoder)
+                 const QString& sdsLosslessEncoder,
+                 int sdsTileRefinementThreshold)
 {
     int riKeyId;
 
@@ -240,6 +241,8 @@ NvHTTP::startApp(QString verb,
         }
     }
 
+    const int clampedTileRefinementThreshold = qBound(0, sdsTileRefinementThreshold, 32);
+
     QString response =
             openConnectionToString(m_BaseUrlHttps,
                                    verb,
@@ -260,7 +263,9 @@ NvHTTP::startApp(QString verb,
                                    (!sdsChromaMode.isEmpty() && !sdsLosslessMode ?
                                        "&sdsChromaMode=" + QString::fromUtf8(QUrl::toPercentEncoding(sdsChromaMode)) :
                                         "")+
-                                   (sdsTileRefinement && !sdsLosslessMode ? "&sdsTileRefinement=1" : "")+
+                                   (sdsTileRefinement && !sdsLosslessMode
+                                       ? QStringLiteral("&sdsTileRefinement=1&sdsTileRefinementThreshold=") + QString::number(clampedTileRefinementThreshold)
+                                       : QString())+
                                    losslessParams+
                                    "&localAudioPlayMode="+QString::number(localAudio ? 1 : 0)+
                                    "&surroundAudioInfo="+QString::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(streamConfig->audioConfiguration))+

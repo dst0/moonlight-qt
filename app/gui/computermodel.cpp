@@ -276,6 +276,7 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
     result.insert(QStringLiteral("capabilitiesKnown"), capabilitiesKnown);
     result.insert(QStringLiteral("supportsAdaptiveTileRefinement"), supportsAdaptive);
     result.insert(QStringLiteral("adaptiveTileRefinement"), prefs->adaptiveRefinementForHost(fp));
+    result.insert(QStringLiteral("adaptiveTileRefinementTolerance"), prefs->adaptiveRefinementToleranceForHost(fp));
     result.insert(QStringLiteral("supportsLosslessVideo"), supportsLosslessVideo);
     result.insert(QStringLiteral("losslessBackends"), sdsLosslessBackends);
     result.insert(QStringLiteral("losslessModeOverride"), prefs->losslessModeOverrideState(fp));
@@ -320,6 +321,9 @@ bool ComputerModel::setPcSettings(int computerIndex, const QString& expectedFing
     auto prefs = StreamingPreferences::get();
     if (settings.contains(QStringLiteral("adaptiveTileRefinement"))) {
         prefs->setAdaptiveRefinementForHost(fingerprint, settings.value(QStringLiteral("adaptiveTileRefinement")).toBool());
+    }
+    if (settings.contains(QStringLiteral("adaptiveTileRefinementTolerance"))) {
+        prefs->setAdaptiveRefinementToleranceForHost(fingerprint, settings.value(QStringLiteral("adaptiveTileRefinementTolerance")).toInt());
     }
     if (settings.contains(QStringLiteral("hostEncoderConfig"))) {
         prefs->setHostEncoderForHost(

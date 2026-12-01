@@ -210,6 +210,7 @@ public:
     Q_PROPERTY(QVariantMap hostAdapterOverrides MEMBER hostAdapterOverrides NOTIFY hostAdapterOverridesChanged)
     Q_PROPERTY(QVariantMap hostCaptureAdapterOverrides MEMBER hostCaptureAdapterOverrides NOTIFY hostCaptureAdapterOverridesChanged)
     Q_PROPERTY(QVariantMap hostAdaptiveRefinement MEMBER hostAdaptiveRefinement NOTIFY hostAdaptiveRefinementChanged)
+    Q_PROPERTY(QVariantMap hostAdaptiveRefinementTolerance MEMBER hostAdaptiveRefinementTolerance NOTIFY hostAdaptiveRefinementToleranceChanged)
     Q_PROPERTY(QVariantMap hostMatchResolutionOverrides MEMBER hostMatchResolutionOverrides NOTIFY hostMatchResolutionOverridesChanged)
     Q_PROPERTY(QVariantMap hostRevertResolutionOverrides MEMBER hostRevertResolutionOverrides NOTIFY hostRevertResolutionOverridesChanged)
     Q_PROPERTY(QVariantMap hostGameOptimizationsOverrides MEMBER hostGameOptimizationsOverrides NOTIFY hostGameOptimizationsOverridesChanged)
@@ -234,6 +235,9 @@ public:
     Q_INVOKABLE void setHostCaptureAdapterOverride(const QString& fingerprint, const QString& adapterId);
     Q_INVOKABLE bool adaptiveRefinementForHost(const QString& fingerprint) const;
     Q_INVOKABLE void setAdaptiveRefinementForHost(const QString& fingerprint, bool enabled);
+    Q_INVOKABLE int adaptiveRefinementToleranceForHost(const QString& fingerprint) const;
+    Q_INVOKABLE void setAdaptiveRefinementToleranceForHost(const QString& fingerprint, int percent);
+    Q_INVOKABLE static int adaptiveRefinementThresholdFromPercent(int percent);
     // Per-PC bool override states: -1 = Global Default, 0 = Disabled, 1 = Enabled
     Q_INVOKABLE int matchHostResolutionOverrideState(const QString& fingerprint) const;
     Q_INVOKABLE void setMatchHostResolutionOverride(const QString& fingerprint, int state);
@@ -356,6 +360,7 @@ public:
     QVariantMap hostAdapterOverrides;
     QVariantMap hostCaptureAdapterOverrides;
     QVariantMap hostAdaptiveRefinement;
+    QVariantMap hostAdaptiveRefinementTolerance;
     QVariantMap hostMatchResolutionOverrides;
     QVariantMap hostRevertResolutionOverrides;
     QVariantMap hostGameOptimizationsOverrides;
@@ -423,6 +428,7 @@ signals:
     void hostAdapterOverridesChanged();
     void hostCaptureAdapterOverridesChanged();
     void hostAdaptiveRefinementChanged();
+    void hostAdaptiveRefinementToleranceChanged();
     void hostMatchResolutionOverridesChanged();
     void hostRevertResolutionOverridesChanged();
     void hostGameOptimizationsOverridesChanged();

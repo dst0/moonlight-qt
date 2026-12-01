@@ -430,6 +430,7 @@ CenteredGridView {
         property bool capabilitiesKnown: true
         property bool supportsAdaptiveRefinement: false
         property bool adaptiveRefinementEnabled: false
+        property int adaptiveRefinementTolerance: 4
         property bool supportsHostEncoder: true
         property int hostEncoderConfig: StreamingPreferences.HEC_AUTO
         property bool hasMultipleAdapters: false
@@ -449,6 +450,11 @@ CenteredGridView {
         readonly property bool effectiveMatchHostRes: matchHostResolutionOverride < 0
                                                       ? StreamingPreferences.matchHostResolution
                                                       : (matchHostResolutionOverride > 0)
+
+        readonly property bool effectiveLosslessMode: (supportsLosslessVideo || !capabilitiesKnown) &&
+                                                      (losslessModeOverride < 0
+                                                       ? StreamingPreferences.enableLosslessMode
+                                                       : (losslessModeOverride > 0))
 
         readonly property bool adaptiveRefinementWillActivate: adaptiveRefinementEnabled &&
                                                                SystemProperties.isDarwin &&
@@ -484,6 +490,8 @@ CenteredGridView {
             supportsAdaptiveRefinement = !!cfg.supportsAdaptiveTileRefinement
             adaptiveRefinementEnabled = !!cfg.adaptiveTileRefinement
             adaptiveRefinementCheck.checked = adaptiveRefinementEnabled
+            adaptiveRefinementTolerance = cfg.adaptiveTileRefinementTolerance !== undefined ? cfg.adaptiveTileRefinementTolerance : 4
+            adaptiveToleranceSlider.value = adaptiveRefinementTolerance
             supportsHostEncoder = cfg.supportsHostEncoder === undefined ? true : !!cfg.supportsHostEncoder
             hostEncoderConfig = cfg.hostEncoderConfig !== undefined ? cfg.hostEncoderConfig : StreamingPreferences.HEC_AUTO
             hasMultipleAdapters = !!cfg.hasMultipleAdapters
@@ -631,6 +639,7 @@ CenteredGridView {
             if (pcIndex >= 0 && pcFingerprint.length > 0) {
                 var payload = {
                     "adaptiveTileRefinement": adaptiveRefinementEnabled,
+                    "adaptiveTileRefinementTolerance": adaptiveRefinementTolerance,
                     "hostEncoderConfig": hostEncoderConfig,
                     "matchHostResolutionOverride": matchHostResolutionOverride,
                     "revertHostResolutionOverride": revertHostResolutionOverride,
@@ -814,6 +823,86 @@ CenteredGridView {
                                 return qsTr("Note: Global YUV 4:4:4 is suppressed for this PC so motion uses fast 4:2:0 while static 64x64 text/UI tiles stay lossless RGB.")
                             }
                             return qsTr("Active: Streams native 4:2:0 with mTLS lossless QOI-RGB24 refinement on settled 64x64 text/UI tiles.")
+                        }
+                    }
+
+                    ColumnLayout {
+                        id: adaptiveToleranceGroup
+                        Layout.fillWidth: true
+                        Layout.leftMargin: adaptiveRefinementCheck.indicator ? (adaptiveRefinementCheck.leftPadding + adaptiveRefinementCheck.indicator.width + adaptiveRefinementCheck.spacing) : 32
+                        spacing: 4
+                        visible: pcSettingsDialog.adaptiveRefinementEnabled
+                        enabled: !pcSettingsDialog.effectiveLosslessMode
+                        opacity: enabled ? 1.0 : 0.45
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Allowed color loss tolerance")
+                                color: window.theme.textPrimary
+                                wrapMode: Text.Wrap
+                            }
+
+                            Rectangle {
+                                radius: 4
+                                color: window.theme.accentHoverBg
+                                border.width: 1
+                                border.color: window.theme.border
+                                implicitWidth: adaptiveToleranceBadgeLabel.implicitWidth + 12
+                                implicitHeight: adaptiveToleranceBadgeLabel.implicitHeight + 4
+
+                                Label {
+                                    id: adaptiveToleranceBadgeLabel
+                                    anchors.centerIn: parent
+                                    text: pcSettingsDialog.adaptiveRefinementTolerance + "%"
+                                    font.bold: true
+                                    font.pointSize: 10
+                                    color: window.theme.accent
+                                }
+                            }
+                        }
+
+                        Slider {
+                            id: adaptiveToleranceSlider
+                            Layout.fillWidth: true
+                            from: 0
+                            to: 10
+                            stepSize: 1
+                            snapMode: Slider.SnapAlways
+                            value: pcSettingsDialog.adaptiveRefinementTolerance
+                            onValueChanged: {
+                                var rounded = Math.round(value)
+                                if (pcSettingsDialog.adaptiveRefinementTolerance !== rounded) {
+                                    pcSettingsDialog.adaptiveRefinementTolerance = rounded
+                                }
+                            }
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            font.pointSize: 10
+                            color: window.theme.textSecondary
+                            text: {
+                                var pct = pcSettingsDialog.adaptiveRefinementTolerance
+                                var thresh = StreamingPreferences.adaptiveRefinementThresholdFromPercent(pct)
+                                if (pcSettingsDialog.effectiveLosslessMode) {
+                                    return qsTr("Overridden by Bit-exact lossless mode (RGB24) — full-frame lossless streaming is active.")
+                                }
+                                if (pct === 0) {
+                                    return qsTr("0% (0/255) — Strict static lossless: refines every settled tile to bit-exact RGB24 (highest bandwidth).")
+                                }
+                                if (pct <= 3) {
+                                    return qsTr("%1% (%2/255) — High precision: refines subtle gradients and anti-aliased edges.").arg(pct).arg(thresh)
+                                }
+                                if (pct === 4) {
+                                    return qsTr("4% (10/255) — Balanced default: refines sharp colored text and UI while skipping smooth backgrounds.")
+                                }
+                                return qsTr("%1% (%2/255) — Bandwidth saver: refines only high-contrast colored text and UI edges.").arg(pct).arg(thresh)
+                            }
                         }
                     }
 
