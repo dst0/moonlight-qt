@@ -27,6 +27,8 @@ constexpr qint64 kClientChunkMax = 16LL * 1024 * 1024;
 constexpr qint64 kClientFileMax = 64LL * 1024 * 1024 * 1024;
 // PNG header sanity check: width * height * 4 must not exceed this (DESIGN 5.1).
 constexpr qint64 kPngMaxDecodedBytes = 256LL * 1024 * 1024;
+// Signature (8) + IHDR chunk (25): nothing shorter can be a valid PNG.
+constexpr qint64 kMinClipboardPngBytes = 33;
 // Upper bound for JSON responses (capabilities, events, outbox listing).
 constexpr qint64 kMaxJsonResponse = 1024 * 1024;
 // Free space the client keeps on its own disk when downloading outbox files.

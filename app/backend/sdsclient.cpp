@@ -555,7 +555,8 @@ public:
             completeFail(QStringLiteral("Lazy clipboard is not available"));
             return;
         }
-        if (!isSafeSdsToken(offer.offerId) || offer.entries.isEmpty()) {
+        if (!isSafeSdsToken(offer.offerId) || offer.entries.isEmpty() ||
+                (offer.kind != QLatin1String("files") && offer.kind != QLatin1String("image"))) {
             completeFail(QStringLiteral("Invalid clipboard offer"));
             return;
         }
@@ -570,9 +571,15 @@ public:
             fetch->totalBytes += entry.size;
         }
 
-        const qint64 maxMemImage = std::min(m_Caps.limits.clipboardImageMax, kClientImageMax);
-        const bool needsStageFiles = (offer.kind == QLatin1String("files")) ||
-                                     (offer.kind == QLatin1String("image") && fetch->totalBytes > maxMemImage);
+        // Images are never staged to disk: they are fetched into a buffer bounded by the
+        // clipboard image cap and PNG-validated before anything publishes them.
+        if (offer.kind == QLatin1String("image") &&
+                (offer.entries.size() != 1 || fetch->totalBytes < kMinClipboardPngBytes ||
+                 fetch->totalBytes > lazyImageMax())) {
+            completeFail(QStringLiteral("Host clipboard image exceeds the clipboard image limit"));
+            return;
+        }
+        const bool needsStageFiles = offer.kind == QLatin1String("files");
         if (needsStageFiles) {
             if (stageDir.isEmpty()) {
                 completeFail(QStringLiteral("Missing clipboard staging directory"));
@@ -1178,6 +1185,12 @@ private:
         // Unknown event types are ignored (forward compatibility)
     }
 
+    // Largest lazy host image the client accepts: min(host clipboard_image_max, 64 MiB).
+    qint64 lazyImageMax() const
+    {
+        return std::min(m_Caps.limits.clipboardImageMax, kClientImageMax);
+    }
+
     bool lazyClipboardUsable() const
     {
         return canRun() && m_HaveCaps && m_Caps.streamActive &&
@@ -1238,6 +1251,13 @@ private:
             seenNames.insert(key);
             if (size > m_Caps.limits.fileMax - total) {
                 notice(QStringLiteral("Host clipboard item exceeds maximum transfer size"));
+                return;
+            }
+            // A lazy image is always fetched into memory and PNG-validated before it reaches
+            // the pasteboard, so it is bounded by the clipboard image cap, never by file_max.
+            if (kind == QLatin1String("image") &&
+                    (size < kMinClipboardPngBytes || size > lazyImageMax())) {
+                notice(QStringLiteral("Host clipboard image exceeds the clipboard image limit"));
                 return;
             }
             total += size;
@@ -2437,7 +2457,8 @@ private:
             }
         }
         else {
-            f->imageBuf.reserve(static_cast<qsizetype>(std::min<qint64>(entry.size, kClientImageMax)));
+            // doFetchLazyClipboardOffer() bounded entry.size by lazyImageMax() (<= 64 MiB)
+            f->imageBuf.reserve(static_cast<qsizetype>(std::min<qint64>(entry.size, lazyImageMax())));
         }
         fetchLazyNextChunk();
     }
@@ -2559,9 +2580,10 @@ private:
         }
         QByteArray validatedPng;
         QStringList staged = f->stagedPaths;
-        if (f->offer.kind == QLatin1String("image") && !f->imageBuf.isEmpty()) {
-            const qint64 limit = std::min(m_Caps.limits.clipboardImageMax, kClientImageMax);
-            if (validateClipboardPng(f->imageBuf, limit) != ClipboardCheck::Ok) {
+        if (f->offer.kind == QLatin1String("image")) {
+            // Every host image passes the PNG signature/IHDR/dimension check here, whatever its
+            // size; a staged image path is never handed to the pasteboard.
+            if (!staged.isEmpty() || validateClipboardPng(f->imageBuf, lazyImageMax()) != ClipboardCheck::Ok) {
                 if (f->result) {
                     {
                         std::lock_guard<std::mutex> lock(f->result->mutex);
