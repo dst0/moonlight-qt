@@ -2311,12 +2311,19 @@ void Session::exec()
     std::string windowName = QString(m_Computer->name + " - Moonlight").toStdString();
 #endif
 
+    Uint32 windowFlags = defaultWindowFlags | StreamUtils::getPlatformWindowFlags();
+#if defined(Q_OS_LINUX) && SDL_VERSION_ATLEAST(2, 0, 6)
+    if (m_LosslessModeActive) {
+        windowFlags |= SDL_WINDOW_VULKAN;
+    }
+#endif
+
     m_Window = SDL_CreateWindow(windowName.c_str(),
                                 x,
                                 y,
                                 width,
                                 height,
-                                defaultWindowFlags | StreamUtils::getPlatformWindowFlags());
+                                windowFlags);
     if (!m_Window) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                     "SDL_CreateWindow() failed with platform flags: %s",

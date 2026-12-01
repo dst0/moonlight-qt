@@ -5,6 +5,8 @@
 
 #ifdef Q_OS_LINUX
 
+#include <atomic>
+
 class LosslessVulkanRenderer final : public ILosslessRenderer
 {
 public:
@@ -33,7 +35,10 @@ public:
 
     const char* backendName() const override
     {
-        return m_UsingGpuCompute ? "Vulkan-GPU-Compute" : "Vulkan-CPU-SIMD";
+        if (m_SwapchainActive) {
+            return m_UsingGpuCompute ? "Vulkan-GPU-Swapchain" : "Vulkan-CPU-Swapchain";
+        }
+        return m_UsingGpuCompute ? "Vulkan-GPU-SDL" : "Vulkan-CPU-SIMD";
     }
     bool isGpuComputeActive() const override { return m_UsingGpuCompute; }
     bool supportsGpuCompute() const override { return m_GpuReady; }
@@ -42,6 +47,10 @@ private:
     struct Impl;
     Impl* m_Impl = nullptr;
     LosslessSdlRenderer m_Presenter;
+    sds::lossless::cpu_decoder_t m_CpuDecoder;
+    Overlay::OverlayManager* m_OverlayManager = nullptr;
+    std::atomic<bool> m_OverlayDirty[Overlay::OverlayMax] {};
+    bool m_SwapchainActive = false;
     bool m_GpuReady = false;
     bool m_UsingGpuCompute = false;
 };
