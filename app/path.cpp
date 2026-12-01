@@ -38,6 +38,18 @@ QByteArray Path::readDataFile(QString fileName)
     return dataFile.readAll();
 }
 
+QByteArray Path::readBuiltinDataFile(const QString& fileName)
+{
+    if (fileName.isEmpty() || fileName.contains(QLatin1Char('/')) || fileName.contains(QLatin1Char('\\'))) {
+        return {};
+    }
+    QFile dataFile(QStringLiteral(":/data/") + fileName);
+    if (!dataFile.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    return dataFile.readAll();
+}
+
 void Path::writeCacheFile(QString fileName, QByteArray data)
 {
     QDir cacheDir(s_CacheDir);

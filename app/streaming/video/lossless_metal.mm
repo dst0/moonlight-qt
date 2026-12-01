@@ -61,13 +61,10 @@ struct alignas(16) MetalDirtyTileDesc
 
 QByteArray loadMetalShaderSource()
 {
-    QByteArray src = Path::readDataFile("sds_lossless.metal");
+    // Built-in copy only: a shader planted in a user-writable folder must never run.
+    QByteArray src = Path::readBuiltinDataFile(QStringLiteral("sds_lossless.metal"));
     if (!src.isEmpty()) {
         return src;
-    }
-    QFile resFile(QStringLiteral(":/data/sds_lossless.metal"));
-    if (resFile.open(QIODevice::ReadOnly)) {
-        return resFile.readAll();
     }
 #ifdef QT_TESTCASE_BUILDDIR
     QFile diskFile(QStringLiteral(QT_TESTCASE_BUILDDIR) + QStringLiteral("/../../moonlight-qt/app/shaders/sds_lossless.metal"));

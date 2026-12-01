@@ -287,13 +287,8 @@ struct LosslessVulkanRenderer::Impl
 
     static bool loadSpirv(const char* name, std::vector<std::uint32_t>& outSpv)
     {
-        QByteArray bytes = Path::readDataFile(QString::fromLatin1(name));
-        if (bytes.isEmpty()) {
-            QFile rf(QStringLiteral(":/data/") + QString::fromLatin1(name));
-            if (rf.open(QIODevice::ReadOnly)) {
-                bytes = rf.readAll();
-            }
-        }
+        // Built-in copy only: SPIR-V planted in a user-writable folder must never run.
+        QByteArray bytes = Path::readBuiltinDataFile(QString::fromLatin1(name));
         if (bytes.size() < 20 || (bytes.size() % 4) != 0) {
             return false;
         }
