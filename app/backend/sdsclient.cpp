@@ -566,7 +566,9 @@ public:
         auto fetch = std::make_unique<LazyFetch>();
         fetch->offer = offer;
         fetch->stageDir = stageDir;
-        fetch->result = std::move(result);
+        // Copied, not moved: completeFail() below must still be able to finish the result,
+        // or a pasteboard provider waiting on it would block until its timeout.
+        fetch->result = result;
         for (const ClipboardEntryMeta& entry : offer.entries) {
             fetch->totalBytes += entry.size;
         }
