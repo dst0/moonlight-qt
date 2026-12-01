@@ -497,7 +497,7 @@ private slots:
             f2[i] ^= 0x5Au;
         }
 
-        // f3: scroll up by 64 rows + new bottom strip + 1 noise tile tweaked by +1 to exercise temporal_rice
+        // f3: scroll up by 64 rows + new bottom strip
         std::vector<std::uint8_t> f3 = f1;
         for (int y = 0; y < h - 64; ++y) {
             std::memcpy(f3.data() + static_cast<std::size_t>(y) * stride,
@@ -512,12 +512,6 @@ private slots:
                 f3[idx + 3] = 255;
             }
         }
-        for (int y = 576; y < 608; ++y) {
-            for (int x = 0; x < 32; ++x) {
-                const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4u;
-                f3[idx + 0] = static_cast<std::uint8_t>((f3[idx + 0] + 1u) & 0xFFu);
-            }
-        }
 
         // f4: scroll down by 48 rows + BLAKE3 hash
         std::vector<std::uint8_t> f4 = f3;
@@ -528,12 +522,22 @@ private slots:
         std::vector<std::uint8_t> extra = makeRichDesktopBgra(w, 48, 9);
         std::memcpy(f4.data(), extra.data(), extra.size());
 
-        const std::vector<std::vector<std::uint8_t>*> frames = { &f1, &f2, &f3, &f4 };
-        const std::array<sds::lossless::hash_algo_e, 4> algos = {
+        // f5: non-scrolled subtle +1 delta on a high-entropy noise tile to exercise ycocgr_temporal_rice
+        std::vector<std::uint8_t> f5 = f4;
+        for (int y = 640; y < 672; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4u;
+                f5[idx + 0] = static_cast<std::uint8_t>((f5[idx + 0] + 1u) & 0xFFu);
+            }
+        }
+
+        const std::vector<std::vector<std::uint8_t>*> frames = { &f1, &f2, &f3, &f4, &f5 };
+        const std::array<sds::lossless::hash_algo_e, 5> algos = {
             sds::lossless::hash_algo_e::crc32c,
             sds::lossless::hash_algo_e::crc32c,
             sds::lossless::hash_algo_e::crc32c,
-            sds::lossless::hash_algo_e::blake3
+            sds::lossless::hash_algo_e::blake3,
+            sds::lossless::hash_algo_e::crc32c
         };
 
         bool sawSolid = false;
