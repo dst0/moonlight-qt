@@ -333,10 +333,13 @@ private slots:
             // buffer and texture from it); anything else is rejected before its payload is
             // buffered or queued.
             if (hdr.width != m_Cfg.expectedWidth || hdr.height != m_Cfg.expectedHeight) {
-                m_Owner->noteSizeMismatch(hdr.width, hdr.height);
+                const int badWidth = hdr.width;
+                const int badHeight = hdr.height;
                 abortAndReconnect(QStringLiteral("SDLL frame size %1x%2 does not match the negotiated stream size %3x%4")
-                                      .arg(hdr.width).arg(hdr.height)
+                                      .arg(badWidth).arg(badHeight)
                                       .arg(m_Cfg.expectedWidth).arg(m_Cfg.expectedHeight));
+                // Counted after lastError() describes it
+                m_Owner->noteSizeMismatch(badWidth, badHeight);
                 return;
             }
 
