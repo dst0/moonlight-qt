@@ -111,9 +111,11 @@ struct LosslessMetalRenderer::Impl
         id<MTLBuffer> paramsBuf = nil;
         id<MTLBuffer> errFlagBuf = nil;
         id<MTLBuffer> segCrcBuf = nil;
+        id<MTLBuffer> dirtyRowsBuf = nil;
         std::size_t capPacketBytes = 0;
         std::size_t capTileDescBytes = 0;
         std::size_t capRowCrcBytes = 0;
+        std::size_t capDirtyRowsBytes = 0;
 
         void releaseAll()
         {
@@ -122,9 +124,11 @@ struct LosslessMetalRenderer::Impl
             [paramsBuf release]; paramsBuf = nil;
             [errFlagBuf release]; errFlagBuf = nil;
             [segCrcBuf release]; segCrcBuf = nil;
+            [dirtyRowsBuf release]; dirtyRowsBuf = nil;
             capPacketBytes = 0;
             capTileDescBytes = 0;
             capRowCrcBytes = 0;
+            capDirtyRowsBytes = 0;
         }
     };
 
@@ -151,6 +155,7 @@ struct LosslessMetalRenderer::Impl
     // asynchronously may stay visible for one refresh before keyframe recovery replaces it.
     id<MTLBuffer> prevBgra = nil;
     id<MTLBuffer> currBgra = nil;
+    id<MTLBuffer> segCrcStateBuf = nil;
     id<MTLBuffer> crcTableBuf = nil;
     id<MTLBuffer> quadVertsBuf = nil;
 
@@ -163,9 +168,11 @@ struct LosslessMetalRenderer::Impl
     SDL_Rect overlayRect[Overlay::OverlayMax] {};
 
     std::size_t capFrameBytes = 0;
+    std::size_t capSegStateBytes = 0;
     int curWidth = 0;
     int curHeight = 0;
     bool hasPrev = false;
+    bool crcStateValid = false;
     bool unifiedMem = false;
 
     std::atomic_bool stopFlag {false};
@@ -192,6 +199,7 @@ struct LosslessMetalRenderer::Impl
         }
         [prevBgra release];
         [currBgra release];
+        [segCrcStateBuf release];
         [crcTableBuf release];
         [quadVertsBuf release];
         [psoOverlay release];
@@ -370,9 +378,27 @@ struct LosslessMetalRenderer::Impl
             if (!prevBgra || !currBgra) {
                 capFrameBytes = 0;
                 hasPrev = false;
+                crcStateValid = false;
                 return false;
             }
             capFrameBytes = frameBytes;
+        }
+        return true;
+    }
+
+    bool ensureSegCrcState(int height, int segsX)
+    {
+        const std::size_t segBytes = static_cast<std::size_t>(height) * static_cast<std::size_t>(std::max(segsX, 1)) * sizeof(std::uint32_t);
+        if (segBytes > capSegStateBytes) {
+            [segCrcStateBuf release];
+            segCrcStateBuf = [device newBufferWithLength:segBytes options:MTLResourceStorageModeShared];
+            if (!segCrcStateBuf) {
+                capSegStateBytes = 0;
+                crcStateValid = false;
+                return false;
+            }
+            capSegStateBytes = segBytes;
+            crcStateValid = false;
         }
         return true;
     }
@@ -407,6 +433,16 @@ struct LosslessMetalRenderer::Impl
                 return false;
             }
             res.capRowCrcBytes = rowBytes;
+        }
+        const std::size_t neededDirtyRows = static_cast<std::size_t>(std::max(height, 1));
+        if (neededDirtyRows > res.capDirtyRowsBytes) {
+            [res.dirtyRowsBuf release];
+            res.dirtyRowsBuf = [device newBufferWithLength:neededDirtyRows options:MTLResourceStorageModeShared];
+            if (!res.dirtyRowsBuf) {
+                res.capDirtyRowsBytes = 0;
+                return false;
+            }
+            res.capDirtyRowsBytes = neededDirtyRows;
         }
         return true;
     }
@@ -479,6 +515,7 @@ struct LosslessMetalRenderer::Impl
             if (curFaultGen != observedFaultGen) {
                 observedFaultGen = curFaultGen;
                 hasPrev = false;
+                crcStateValid = false;
             }
 
             sds::lossless::parsed_frame_t parsed;
@@ -534,7 +571,8 @@ struct LosslessMetalRenderer::Impl
             ++ringIdx;
             FrameRes& res = ring[slotIdx];
 
-            if (frameBytes > capFrameBytes) {
+            const std::size_t segBytes = static_cast<std::size_t>(h) * static_cast<std::size_t>(std::max(segsX, 1)) * sizeof(std::uint32_t);
+            if (frameBytes > capFrameBytes || segBytes > capSegStateBytes) {
                 int extraAcquired = 0;
                 while (extraAcquired < kInFlight - 1) {
                     if (stopFlag.load(std::memory_order_acquire)) {
@@ -553,7 +591,7 @@ struct LosslessMetalRenderer::Impl
                     [lastCmd release];
                     lastCmd = nil;
                 }
-                const bool fbOk = ensureFrameBuffersOnly(w, h);
+                const bool fbOk = ensureFrameBuffersOnly(w, h) && ensureSegCrcState(h, segsX);
                 for (int k = 0; k < extraAcquired; ++k) {
                     dispatch_semaphore_signal(inflightSem);
                 }
@@ -561,6 +599,7 @@ struct LosslessMetalRenderer::Impl
                     dispatch_semaphore_signal(inflightSem);
                     outHashOk = false;
                     hasPrev = false;
+                    crcStateValid = false;
                     return false;
                 }
             }
@@ -569,6 +608,7 @@ struct LosslessMetalRenderer::Impl
                 dispatch_semaphore_signal(inflightSem);
                 outHashOk = false;
                 hasPrev = false;
+                crcStateValid = false;
                 return false;
             }
 
@@ -597,44 +637,115 @@ struct LosslessMetalRenderer::Impl
             const bool useCopyRects = (!isKeyframe && params->copy_rect_count > 0u);
             id<MTLBuffer> dstBuf = (!isKeyframe && !useCopyRects) ? prevBgra : currBgra;
 
+            const bool needCrc = (verifyHash && hdr.hash_algo == sds::lossless::hash_algo_e::crc32c);
+            bool anyRowDirty = false;
+            if (needCrc) {
+                auto* dirtyRows = static_cast<std::uint8_t*>([res.dirtyRowsBuf contents]);
+                const bool allDirty = isKeyframe || dimsChanged || !crcStateValid;
+                if (allDirty) {
+                    std::memset(dirtyRows, 1, static_cast<std::size_t>(h));
+                    anyRowDirty = (h > 0);
+                } else {
+                    std::memset(dirtyRows, 0, static_cast<std::size_t>(h));
+                    for (std::uint32_t i = 0; i < params->copy_rect_count; ++i) {
+                        const auto& r = params->copy_rects[i];
+                        const int y0 = std::min<int>(static_cast<int>(r.dst_y), h);
+                        const int y1 = std::min<int>(static_cast<int>(r.dst_y + r.h), h);
+                        if (y1 > y0) {
+                            std::memset(dirtyRows + y0, 1, static_cast<std::size_t>(y1 - y0));
+                            anyRowDirty = true;
+                        }
+                    }
+                    for (const auto& d : descs) {
+                        const int y0 = std::min<int>(static_cast<int>(d.tile_y), h);
+                        const int y1 = std::min<int>(static_cast<int>(d.tile_y + d.tile_h), h);
+                        if (y1 > y0) {
+                            std::memset(dirtyRows + y0, 1, static_cast<std::size_t>(y1 - y0));
+                            anyRowDirty = true;
+                        }
+                    }
+                }
+            }
+
             id<MTLCommandBuffer> cmd = [queue commandBuffer];
             if (!cmd) {
                 dispatch_semaphore_signal(inflightSem);
                 hasPrev = false;
+                crcStateValid = false;
                 outHashOk = false;
                 return false;
             }
-            id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
             if (useCopyRects) {
-                [ce setComputePipelineState:psoCopyRects];
-                [ce setBuffer:prevBgra offset:0 atIndex:0];
-                [ce setBuffer:currBgra offset:0 atIndex:1];
-                [ce setBuffer:res.paramsBuf offset:0 atIndex:2];
-                [ce dispatchThreads:MTLSizeMake(hdr.width, hdr.height, 1)
-              threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                id<MTLBlitCommandEncoder> copyBlit = [cmd blitCommandEncoder];
+                [copyBlit copyFromBuffer:prevBgra
+                            sourceOffset:0
+                                toBuffer:currBgra
+                       destinationOffset:0
+                                    size:frameBytes];
+                [copyBlit endEncoding];
             }
-            if (!descs.empty()) {
-                const NSUInteger gx = std::min<NSUInteger>(descs.size(), 256u);
-                const NSUInteger gy = (descs.size() + 255u) / 256u;
-                [ce setComputePipelineState:psoDecodeTiles];
-                [ce setBuffer:res.packetBuf offset:0 atIndex:0];
-                [ce setBuffer:res.tileDescBuf offset:0 atIndex:1];
-                [ce setBuffer:dstBuf offset:0 atIndex:2];
-                [ce setBuffer:res.paramsBuf offset:0 atIndex:3];
-                [ce setBuffer:res.errFlagBuf offset:0 atIndex:4];
-                [ce dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
-                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (useCopyRects || !descs.empty() || (needCrc && anyRowDirty)) {
+                id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+                if (useCopyRects) {
+                    [ce setComputePipelineState:psoCopyRects];
+                    [ce setBuffer:prevBgra offset:0 atIndex:0];
+                    [ce setBuffer:currBgra offset:0 atIndex:1];
+                    [ce setBuffer:res.paramsBuf offset:0 atIndex:2];
+                    for (std::uint32_t i = 0; i < params->copy_rect_count; ++i) {
+                        const auto& r = params->copy_rects[i];
+                        if (r.w == 0u || r.h == 0u) {
+                            continue;
+                        }
+                        if (i > 0u) {
+                            [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        }
+                        [ce setBytes:&i length:sizeof(i) atIndex:3];
+                        [ce dispatchThreads:MTLSizeMake(r.w, r.h, 1)
+                      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                    }
+                }
+                if (!descs.empty()) {
+                    if (useCopyRects) {
+                        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                    const NSUInteger gx = std::min<NSUInteger>(descs.size(), 256u);
+                    const NSUInteger gy = (descs.size() + 255u) / 256u;
+                    [ce setComputePipelineState:psoDecodeTiles];
+                    [ce setBuffer:res.packetBuf offset:0 atIndex:0];
+                    [ce setBuffer:res.tileDescBuf offset:0 atIndex:1];
+                    [ce setBuffer:dstBuf offset:0 atIndex:2];
+                    [ce setBuffer:res.paramsBuf offset:0 atIndex:3];
+                    [ce setBuffer:res.errFlagBuf offset:0 atIndex:4];
+                    [ce dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+                       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                if (needCrc && anyRowDirty) {
+                    if (useCopyRects || !descs.empty()) {
+                        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    }
+                    [ce setComputePipelineState:psoCrc32c];
+                    [ce setBuffer:dstBuf offset:0 atIndex:0];
+                    [ce setBuffer:segCrcStateBuf offset:0 atIndex:1];
+                    [ce setBuffer:crcTableBuf offset:0 atIndex:2];
+                    [ce setBuffer:res.paramsBuf offset:0 atIndex:3];
+                    [ce setBuffer:res.dirtyRowsBuf offset:0 atIndex:4];
+                    [ce dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(segsX), (hdr.height + 31u) / 32u, 1)
+                       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                [ce endEncoding];
             }
-            if (verifyHash && hdr.hash_algo == sds::lossless::hash_algo_e::crc32c) {
-                [ce setComputePipelineState:psoCrc32c];
-                [ce setBuffer:dstBuf offset:0 atIndex:0];
-                [ce setBuffer:res.segCrcBuf offset:0 atIndex:1];
-                [ce setBuffer:crcTableBuf offset:0 atIndex:2];
-                [ce setBuffer:res.paramsBuf offset:0 atIndex:3];
-                [ce dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(segsX), (hdr.height + 31u) / 32u, 1)
-                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (needCrc) {
+                id<MTLBlitCommandEncoder> crcBlit = [cmd blitCommandEncoder];
+                [crcBlit copyFromBuffer:segCrcStateBuf
+                           sourceOffset:0
+                               toBuffer:res.segCrcBuf
+                      destinationOffset:0
+                                   size:segBytes];
+                [crcBlit endEncoding];
+                crcStateValid = true;
+            } else {
+                crcStateValid = false;
             }
-            [ce endEncoding];
 
             curWidth = w;
             curHeight = h;
@@ -660,7 +771,12 @@ struct LosslessMetalRenderer::Impl
                 if (!cmdOk) {
                     outHashOk = false;
                     hasPrev = false;
+                    crcStateValid = false;
                     return false;
+                }
+                if (!hashOk) {
+                    hasPrev = false;
+                    crcStateValid = false;
                 }
                 outHashOk = hashOk;
                 return true;
@@ -695,6 +811,40 @@ struct LosslessMetalRenderer::Impl
             outHashUs = lastHashUsAtomic.load(std::memory_order_relaxed);
             return true;
         }
+    }
+
+    bool decodeHeadlessFrame(const std::vector<std::uint8_t>* pkt,
+                             bool synchronous,
+                             std::uint32_t* outCrc,
+                             bool& outHashOk,
+                             sds::lossless::hash_algo_e& outAlgo)
+    {
+        if (!pkt || pkt->size() < sds::lossless::HEADER_SIZE) {
+            return false;
+        }
+        sds::lossless::frame_header_t hdr {};
+        if (!sds::lossless::parse_frame_header(pkt->data(), pkt->size(), hdr)) {
+            return false;
+        }
+        outAlgo = hdr.hash_algo;
+        std::uint64_t hashUs = 0;
+        return gpuDecodeFrame(pkt->data(), pkt->size(), hdr, true, synchronous, outHashOk, outCrc, hashUs);
+    }
+
+    bool copyFinalHeadlessBgra(std::vector<std::uint8_t>& outFinalBgra,
+                               int& outWidth,
+                               int& outHeight) const
+    {
+        if (!hasPrev || !prevBgra || curWidth <= 0 || curHeight <= 0) {
+            return false;
+        }
+        outWidth = curWidth;
+        outHeight = curHeight;
+        const std::size_t bytes = static_cast<std::size_t>(outWidth) * static_cast<std::size_t>(outHeight) * 4u;
+        outFinalBgra.resize(bytes);
+        // Note: gpuDecodeFrame swapped currBgra into prevBgra at the end of the last non-in-place frame.
+        std::memcpy(outFinalBgra.data(), [prevBgra contents], bytes);
+        return true;
     }
 };
 
@@ -790,11 +940,13 @@ bool LosslessMetalRenderer::presentPacket(const std::uint8_t* packet,
     }
 
     m_Impl->drainInFlight();
+    m_Impl->crcStateValid = false;
 
     sds::lossless::decode_stats_t stats {};
     if (!m_CpuDecoder.decode_frame(packet, len, verifyHash, nullptr, &stats)) {
         m_UsingGpuCompute.store(false, std::memory_order_release);
         m_Impl->hasPrev = false;
+        m_Impl->crcStateValid = false;
         outHashOk = false;
         outDecodeUs = static_cast<std::uint64_t>(timer.nsecsElapsed() / 1000);
         outHashUs = 0;
@@ -809,6 +961,7 @@ bool LosslessMetalRenderer::presentPacket(const std::uint8_t* packet,
     m_UsingGpuCompute.store(false, std::memory_order_release);
     if (!m_Impl->ensureFrameBuffersOnly(w, h)) {
         m_Impl->hasPrev = false;
+        m_Impl->crcStateValid = false;
         return false;
     }
     const std::size_t frameBytes = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u;
@@ -816,6 +969,7 @@ bool LosslessMetalRenderer::presentPacket(const std::uint8_t* packet,
     m_Impl->curWidth = w;
     m_Impl->curHeight = h;
     m_Impl->hasPrev = true;
+    m_Impl->crcStateValid = false;
     const std::uint64_t seq = ++m_Impl->frameSeq;
     publishFrame(m_Impl->prevBgra, w, h, seq);
     return true;
@@ -1051,32 +1205,69 @@ bool LosslessMetalRenderer::runHeadlessGpuDecodeSelfTest(const std::vector<const
     }
     outCrc32cPerFrame.clear();
     for (const auto* pkt : packets) {
-        if (!pkt || pkt->size() < sds::lossless::HEADER_SIZE) {
-            return false;
-        }
-        sds::lossless::frame_header_t hdr {};
-        if (!sds::lossless::parse_frame_header(pkt->data(), pkt->size(), hdr)) {
-            return false;
-        }
         bool hashOk = false;
         std::uint32_t crc = 0;
-        std::uint64_t hashUs = 0;
-        if (!impl.gpuDecodeFrame(pkt->data(), pkt->size(), hdr, true, true, hashOk, &crc, hashUs)) {
+        sds::lossless::hash_algo_e algo = sds::lossless::hash_algo_e::none;
+        if (!impl.decodeHeadlessFrame(pkt, true, &crc, hashOk, algo)) {
             return false;
         }
-        if (hdr.hash_algo != sds::lossless::hash_algo_e::none && !hashOk) {
+        if (algo != sds::lossless::hash_algo_e::none && !hashOk) {
             return false;
         }
         outCrc32cPerFrame.push_back(crc);
     }
-    if (!impl.hasPrev || !impl.prevBgra || impl.curWidth <= 0 || impl.curHeight <= 0) {
+    return impl.copyFinalHeadlessBgra(outFinalBgra, outWidth, outHeight);
+}
+
+bool LosslessMetalRenderer::runHeadlessGpuFaultRecoverySelfTest(const std::vector<const std::vector<std::uint8_t>*>& preFaultPackets,
+                                                                const std::vector<std::uint8_t>& corruptPacket,
+                                                                const std::vector<std::uint8_t>* postFaultDelta,
+                                                                const std::vector<const std::vector<std::uint8_t>*>& recoveryPackets,
+                                                                std::uint32_t& outAsyncFaults,
+                                                                bool& outPostFaultDeltaRejected,
+                                                                std::vector<std::uint8_t>& outFinalBgra,
+                                                                int& outWidth,
+                                                                int& outHeight)
+{
+    outAsyncFaults = 0;
+    outPostFaultDeltaRejected = false;
+    Impl impl;
+    if (!impl.init(true, nullptr, false)) {
         return false;
     }
-    outWidth = impl.curWidth;
-    outHeight = impl.curHeight;
-    const std::size_t bytes = static_cast<std::size_t>(outWidth) * static_cast<std::size_t>(outHeight) * 4u;
-    outFinalBgra.resize(bytes);
-    // Note: gpuDecodeFrame swapped currBgra into prevBgra at the end of the last frame!
-    std::memcpy(outFinalBgra.data(), [impl.prevBgra contents], bytes);
-    return true;
+    for (const auto* pkt : preFaultPackets) {
+        bool hashOk = false;
+        sds::lossless::hash_algo_e algo = sds::lossless::hash_algo_e::none;
+        if (!impl.decodeHeadlessFrame(pkt, false, nullptr, hashOk, algo)) {
+            return false;
+        }
+    }
+    {
+        bool hashOk = false;
+        sds::lossless::hash_algo_e algo = sds::lossless::hash_algo_e::none;
+        if (!impl.decodeHeadlessFrame(&corruptPacket, false, nullptr, hashOk, algo)) {
+            return false;
+        }
+    }
+    impl.drainInFlight();
+    outAsyncFaults = impl.asyncFaults.exchange(0, std::memory_order_acq_rel);
+
+    if (postFaultDelta) {
+        bool hashOk = false;
+        sds::lossless::hash_algo_e algo = sds::lossless::hash_algo_e::none;
+        outPostFaultDeltaRejected = !impl.decodeHeadlessFrame(postFaultDelta, false, nullptr, hashOk, algo);
+    }
+
+    for (const auto* pkt : recoveryPackets) {
+        bool hashOk = false;
+        sds::lossless::hash_algo_e algo = sds::lossless::hash_algo_e::none;
+        if (!impl.decodeHeadlessFrame(pkt, false, nullptr, hashOk, algo)) {
+            return false;
+        }
+    }
+    impl.drainInFlight();
+    if (impl.asyncFaults.load(std::memory_order_acquire) != 0u) {
+        return false;
+    }
+    return impl.copyFinalHeadlessBgra(outFinalBgra, outWidth, outHeight);
 }

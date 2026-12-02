@@ -182,21 +182,18 @@ kernel void cs_copy_rects(
     device const uint* prev_bgra [[buffer(0)]],
     device uint* curr_bgra [[buffer(1)]],
     constant DecodeParams& params [[buffer(2)]],
+    constant uint& rect_idx [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    if (gid.x >= params.width || gid.y >= params.height) return;
-    uint sx = gid.x;
-    uint sy = gid.y;
-    for (uint i = 0u; i < params.copy_rect_count && i < 4u; ++i) {
-        CopyRectParam r = params.copy_rects[i];
-        if (gid.x >= r.dst_x && gid.x < r.dst_x + r.w &&
-            gid.y >= r.dst_y && gid.y < r.dst_y + r.h) {
-            sx = r.src_x + (gid.x - r.dst_x);
-            sy = r.src_y + (gid.y - r.dst_y);
-        }
-    }
+    if (rect_idx >= params.copy_rect_count || rect_idx >= 4u) return;
+    CopyRectParam r = params.copy_rects[rect_idx];
+    if (gid.x >= r.w || gid.y >= r.h) return;
     uint stride_u32 = params.stride >> 2;
-    curr_bgra[ulong(gid.y) * ulong(stride_u32) + ulong(gid.x)] =
+    uint sx = r.src_x + gid.x;
+    uint sy = r.src_y + gid.y;
+    uint dx = r.dst_x + gid.x;
+    uint dy = r.dst_y + gid.y;
+    curr_bgra[ulong(dy) * ulong(stride_u32) + ulong(dx)] =
         prev_bgra[ulong(sy) * ulong(stride_u32) + ulong(sx)] | 0xFF000000u;
 }
 
@@ -400,9 +397,29 @@ kernel void cs_crc32c_segments(
     device uint* seg_crcs [[buffer(1)]],
     constant uint* crc_table [[buffer(2)]],
     constant DecodeParams& params [[buffer(3)]],
+    device const uchar* dirty_rows [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]])
 {
+    uint y_base = tgid.y * 32u;
+    uint y = y_base + lid;
+    bool row_dirty = (y < params.height) && (dirty_rows[y] != 0u);
+
+    threadgroup atomic_uint tg_any_dirty;
+    threadgroup uchar tg_row_dirty[32];
+    if (lid == 0u) {
+        atomic_store_explicit(&tg_any_dirty, 0u, memory_order_relaxed);
+    }
+    tg_row_dirty[lid] = row_dirty ? uchar(1) : uchar(0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row_dirty) {
+        atomic_store_explicit(&tg_any_dirty, 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&tg_any_dirty, memory_order_relaxed) == 0u) {
+        return;
+    }
+
     threadgroup uint sh_tbl[256];
     threadgroup uint sh_tile[32u * 33u];
 
@@ -411,11 +428,8 @@ kernel void cs_crc32c_segments(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint y_base = tgid.y * 32u;
     uint seg_x = tgid.x * 256u;
     uint seg_end = min(seg_x + 256u, params.width);
-    uint y = y_base + lid;
-    bool row_valid = (y < params.height);
     uint crc = 0xFFFFFFFFu;
     device const uint* bgra_u32 = reinterpret_cast<device const uint*>(bgra);
     uint stride_u32 = params.stride >> 2;
@@ -424,14 +438,16 @@ kernel void cs_crc32c_segments(
         uint gx = x0 + lid;
         bool x_valid = (gx < seg_end);
         for (uint r = 0u; r < 32u; ++r) {
-            uint gy = y_base + r;
-            sh_tile[r * 33u + lid] = (x_valid && gy < params.height)
-                ? bgra_u32[ulong(gy) * ulong(stride_u32) + ulong(gx)]
-                : 0u;
+            if (tg_row_dirty[r] != 0u) {
+                uint gy = y_base + r;
+                sh_tile[r * 33u + lid] = x_valid
+                    ? bgra_u32[ulong(gy) * ulong(stride_u32) + ulong(gx)]
+                    : 0u;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (row_valid) {
+        if (row_dirty) {
             uint n = min(32u, seg_end - x0);
             uint row_off = lid * 33u;
             for (uint k = 0u; k < n; ++k) {
@@ -447,7 +463,7 @@ kernel void cs_crc32c_segments(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (row_valid) {
+    if (row_dirty) {
         uint segs_x = (params.width + 255u) >> 8;
         seg_crcs[ulong(y) * ulong(segs_x) + ulong(tgid.x)] = crc ^ 0xFFFFFFFFu;
     }
@@ -458,9 +474,10 @@ kernel void cs_crc32c_rows(
     device uint* row_crcs [[buffer(1)]],
     constant uint* crc_table [[buffer(2)]],
     constant DecodeParams& params [[buffer(3)]],
+    device const uchar* dirty_rows [[buffer(4)]],
     uint y [[thread_position_in_grid]])
 {
-    if (y >= params.height) return;
+    if (y >= params.height || dirty_rows[y] == 0u) return;
     device const uchar* row = bgra + ulong(y) * ulong(params.stride);
     uint crc = 0xFFFFFFFFu;
     for (uint x = 0u; x < params.width; ++x) {

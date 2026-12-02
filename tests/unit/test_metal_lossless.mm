@@ -95,6 +95,7 @@ public:
         [m_Pkt release];
         [m_Desc release];
         [m_RowCrcs release];
+        [m_DirtyRows release];
         [m_CrcTable release];
         [m_Params release];
         [m_ErrFlag release];
@@ -116,7 +117,8 @@ public:
 
         const bool isKey = (outHdr.flags & sds::lossless::FLAG_KEYFRAME) != 0;
         const int w = outHdr.width, h = outHdr.height, stride = w * 4;
-        if (!isKey && (!m_HasPrev || w != m_W || h != m_H)) return false;
+        const bool dimsChanged = (w != m_W || h != m_H);
+        if (!isKey && (!m_HasPrev || dimsChanged)) return false;
 
         const int tilesX = (w + sds::lossless::TILE_SIZE - 1) / sds::lossless::TILE_SIZE;
         const int tilesY = (h + sds::lossless::TILE_SIZE - 1) / sds::lossless::TILE_SIZE;
@@ -155,6 +157,13 @@ public:
             [m_RowCrcs release];
             m_RowCrcs = [m_Device newBufferWithLength:rowBytes options:MTLResourceStorageModeShared];
             m_CapRow = rowBytes;
+            m_CrcValid = false;
+        }
+        const std::size_t dirtyRowBytes = static_cast<std::size_t>(std::max(h, 1));
+        if (dirtyRowBytes > m_CapDirtyRows) {
+            [m_DirtyRows release];
+            m_DirtyRows = [m_Device newBufferWithLength:dirtyRowBytes options:MTLResourceStorageModeShared];
+            m_CapDirtyRows = dirtyRowBytes;
         }
 
         std::memcpy([m_Pkt contents], packet.data(), packet.size());
@@ -178,44 +187,93 @@ public:
         const bool useCopyRects = (!isKey && params->copy_rect_count > 0u);
         id<MTLBuffer> dstBuf = (!isKey && !useCopyRects) ? m_Prev : m_Curr;
 
+        const bool needCrc = (outHdr.hash_algo == sds::lossless::hash_algo_e::crc32c);
+        bool anyRowDirty = false;
+        if (needCrc) {
+            auto* dirtyRows = static_cast<std::uint8_t*>([m_DirtyRows contents]);
+            if (isKey || dimsChanged || !m_CrcValid) {
+                std::memset(dirtyRows, 1, static_cast<std::size_t>(h));
+                anyRowDirty = (h > 0);
+            } else {
+                std::memset(dirtyRows, 0, static_cast<std::size_t>(h));
+                for (std::uint32_t i = 0; i < params->copy_rect_count; ++i) {
+                    const auto& r = params->copy_rects[i];
+                    const int y0 = std::min<int>(static_cast<int>(r.dst_y), h);
+                    const int y1 = std::min<int>(static_cast<int>(r.dst_y + r.h), h);
+                    if (y1 > y0) {
+                        std::memset(dirtyRows + y0, 1, static_cast<std::size_t>(y1 - y0));
+                        anyRowDirty = true;
+                    }
+                }
+                for (const auto& d : descs) {
+                    const int y0 = std::min<int>(static_cast<int>(d.tile_y), h);
+                    const int y1 = std::min<int>(static_cast<int>(d.tile_y + d.tile_h), h);
+                    if (y1 > y0) {
+                        std::memset(dirtyRows + y0, 1, static_cast<std::size_t>(y1 - y0));
+                        anyRowDirty = true;
+                    }
+                }
+            }
+        }
+
         @autoreleasepool {
             id<MTLCommandBuffer> cmd = [m_Queue commandBuffer];
-            id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
             if (useCopyRects) {
-                [ce setComputePipelineState:m_Copy];
-                [ce setBuffer:m_Prev offset:0 atIndex:0];
-                [ce setBuffer:m_Curr offset:0 atIndex:1];
-                [ce setBuffer:m_Params offset:0 atIndex:2];
-                [ce dispatchThreads:MTLSizeMake(outHdr.width, outHdr.height, 1)
-               threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+                [blit copyFromBuffer:m_Prev sourceOffset:0 toBuffer:m_Curr destinationOffset:0 size:frameBytes];
+                [blit endEncoding];
             }
-            if (!descs.empty()) {
-                const NSUInteger gx = std::min<NSUInteger>(descs.size(), 256u);
-                const NSUInteger gy = (descs.size() + 255u) / 256u;
-                [ce setComputePipelineState:m_Decode];
-                [ce setBuffer:m_Pkt offset:0 atIndex:0];
-                [ce setBuffer:m_Desc offset:0 atIndex:1];
-                [ce setBuffer:dstBuf offset:0 atIndex:2];
-                [ce setBuffer:m_Params offset:0 atIndex:3];
-                [ce setBuffer:m_ErrFlag offset:0 atIndex:4];
-                [ce dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
-                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (useCopyRects || !descs.empty() || (needCrc && anyRowDirty)) {
+                id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
+                if (useCopyRects) {
+                    [ce setComputePipelineState:m_Copy];
+                    [ce setBuffer:m_Prev offset:0 atIndex:0];
+                    [ce setBuffer:m_Curr offset:0 atIndex:1];
+                    [ce setBuffer:m_Params offset:0 atIndex:2];
+                    for (std::uint32_t i = 0; i < params->copy_rect_count; ++i) {
+                        const auto& r = params->copy_rects[i];
+                        if (r.w == 0u || r.h == 0u) continue;
+                        if (i > 0u) [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        [ce setBytes:&i length:sizeof(i) atIndex:3];
+                        [ce dispatchThreads:MTLSizeMake(r.w, r.h, 1)
+                      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                    }
+                }
+                if (!descs.empty()) {
+                    if (useCopyRects) [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    const NSUInteger gx = std::min<NSUInteger>(descs.size(), 256u);
+                    const NSUInteger gy = (descs.size() + 255u) / 256u;
+                    [ce setComputePipelineState:m_Decode];
+                    [ce setBuffer:m_Pkt offset:0 atIndex:0];
+                    [ce setBuffer:m_Desc offset:0 atIndex:1];
+                    [ce setBuffer:dstBuf offset:0 atIndex:2];
+                    [ce setBuffer:m_Params offset:0 atIndex:3];
+                    [ce setBuffer:m_ErrFlag offset:0 atIndex:4];
+                    [ce dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+                       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                if (needCrc && anyRowDirty) {
+                    if (useCopyRects || !descs.empty()) [ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [ce setComputePipelineState:m_Crc];
+                    [ce setBuffer:dstBuf offset:0 atIndex:0];
+                    [ce setBuffer:m_RowCrcs offset:0 atIndex:1];
+                    [ce setBuffer:m_CrcTable offset:0 atIndex:2];
+                    [ce setBuffer:m_Params offset:0 atIndex:3];
+                    [ce setBuffer:m_DirtyRows offset:0 atIndex:4];
+                    [ce dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(segsX), (outHdr.height + 31u) / 32u, 1)
+                       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                [ce endEncoding];
             }
-            if (outHdr.hash_algo == sds::lossless::hash_algo_e::crc32c) {
-                [ce setComputePipelineState:m_Crc];
-                [ce setBuffer:dstBuf offset:0 atIndex:0];
-                [ce setBuffer:m_RowCrcs offset:0 atIndex:1];
-                [ce setBuffer:m_CrcTable offset:0 atIndex:2];
-                [ce setBuffer:m_Params offset:0 atIndex:3];
-                [ce dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(segsX), (outHdr.height + 31u) / 32u, 1)
-                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            }
-            [ce endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             if ([cmd status] != MTLCommandBufferStatusCompleted ||
-                *static_cast<const std::uint32_t*>([m_ErrFlag contents]) != 0u) return false;
+                *static_cast<const std::uint32_t*>([m_ErrFlag contents]) != 0u) {
+                m_CrcValid = false;
+                return false;
+            }
         }
+        m_CrcValid = needCrc;
 
         outBgra.resize(frameBytes);
         std::memcpy(outBgra.data(), [dstBuf contents], frameBytes);
@@ -246,10 +304,11 @@ private:
     id<MTLDevice> m_Device = nil;
     id<MTLCommandQueue> m_Queue = nil;
     id<MTLComputePipelineState> m_Copy = nil, m_Decode = nil, m_Crc = nil;
-    id<MTLBuffer> m_Prev = nil, m_Curr = nil, m_Pkt = nil, m_Desc = nil, m_RowCrcs = nil, m_CrcTable = nil, m_Params = nil, m_ErrFlag = nil;
-    std::size_t m_CapFrame = 0, m_CapPkt = 0, m_CapDesc = 0, m_CapRow = 0;
+    id<MTLBuffer> m_Prev = nil, m_Curr = nil, m_Pkt = nil, m_Desc = nil, m_RowCrcs = nil, m_DirtyRows = nil, m_CrcTable = nil, m_Params = nil, m_ErrFlag = nil;
+    std::size_t m_CapFrame = 0, m_CapPkt = 0, m_CapDesc = 0, m_CapRow = 0, m_CapDirtyRows = 0;
     int m_W = 0, m_H = 0;
     bool m_HasPrev = false;
+    bool m_CrcValid = false;
 };
 
 std::vector<std::uint8_t> makeRichDesktopBgra(int w, int h, int seed)
@@ -705,6 +764,266 @@ private slots:
         for (std::size_t i = 0; i < expectedCrcs.size(); ++i) {
             QCOMPARE(gpuCrcs[i], expectedCrcs[i]);
         }
+
+        std::vector<std::uint8_t> cpuOut(cpuDec.current_bgra(),
+                                         cpuDec.current_bgra() + static_cast<std::size_t>(cpuDec.stride()) * h);
+        assertRgb24Match(gpuOut, w * 4, cpuOut, cpuDec.stride(), w, h);
+    }
+
+    void metalIncrementalCrcOddDimsStaticAndMultiCopyRect()
+    {
+        auto buildCopyRectOnlyPacket = [](const std::vector<std::uint8_t>& prevBgra,
+                                          int w,
+                                          int h,
+                                          std::uint64_t frameId,
+                                          const std::vector<sds::lossless::copy_rect_t>& rects,
+                                          std::vector<std::uint8_t>& outNextBgra) {
+            const int stride = w * 4;
+            outNextBgra.resize(static_cast<std::size_t>(stride) * static_cast<std::size_t>(h));
+            sds::lossless::apply_copy_rects_bgra(prevBgra.data(), stride, outNextBgra.data(), stride, w, h, rects);
+
+            const int tilesX = (w + sds::lossless::TILE_SIZE - 1) / sds::lossless::TILE_SIZE;
+            const int tilesY = (h + sds::lossless::TILE_SIZE - 1) / sds::lossless::TILE_SIZE;
+            const std::size_t totalTiles = static_cast<std::size_t>(tilesX) * static_cast<std::size_t>(tilesY);
+            const std::size_t bitmapBytes = (totalTiles + 7u) / 8u;
+            const std::size_t copyBytes = rects.size() * sds::lossless::COPY_RECT_WIRE_SIZE;
+
+            sds::lossless::frame_header_t hdr {};
+            hdr.version = sds::lossless::PROTOCOL_VERSION;
+            hdr.flags = 0;
+            hdr.frame_id = frameId;
+            hdr.capture_ts_us = frameId * 16666u;
+            hdr.width = static_cast<std::uint16_t>(w);
+            hdr.height = static_cast<std::uint16_t>(h);
+            hdr.tile_size = sds::lossless::TILE_SIZE;
+            hdr.hash_algo = sds::lossless::hash_algo_e::crc32c;
+            hdr.copy_rect_count = static_cast<std::uint8_t>(rects.size());
+            hdr.dirty_tile_count = 0;
+            hdr.payload_len = static_cast<std::uint32_t>(copyBytes + bitmapBytes);
+            hdr.frame_hash = sds::lossless::compute_frame_hash_bgra(
+                sds::lossless::hash_algo_e::crc32c, outNextBgra.data(), stride, w, h);
+
+            std::vector<std::uint8_t> pkt(sds::lossless::HEADER_SIZE + hdr.payload_len, 0u);
+            sds::lossless::write_frame_header(pkt.data(), hdr);
+            std::uint8_t* p = pkt.data() + sds::lossless::HEADER_SIZE;
+            auto writeU16 = [](std::uint8_t* dst, std::uint16_t v) {
+                dst[0] = static_cast<std::uint8_t>(v & 0xFFu);
+                dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+            };
+            for (const auto& r : rects) {
+                writeU16(p + 0, r.src_x);
+                writeU16(p + 2, r.src_y);
+                writeU16(p + 4, r.dst_x);
+                writeU16(p + 6, r.dst_y);
+                writeU16(p + 8, r.w);
+                writeU16(p + 10, r.h);
+                p += sds::lossless::COPY_RECT_WIRE_SIZE;
+            }
+            return pkt;
+        };
+
+        struct OddCase {
+            int w;
+            int h;
+            int seed;
+            std::vector<sds::lossless::copy_rect_t> rects;
+        };
+        const std::vector<OddCase> cases {
+            {
+                63, 47, 19,
+                {
+                    {0, 0, 15, 10, 30, 20},
+                    {20, 15, 25, 18, 25, 19},
+                }
+            },
+            {
+                333, 199, 53,
+                {
+                    {10, 5, 40, 20, 80, 50},
+                    {100, 60, 60, 35, 90, 60},
+                    {0, 120, 180, 100, 120, 70},
+                }
+            },
+        };
+
+        for (const auto& tc : cases) {
+            const int w = tc.w;
+            const int h = tc.h;
+            const int stride = w * 4;
+            sds::lossless::cpu_encoder_t enc(2);
+            sds::lossless::cpu_decoder_t cpuDec(2);
+
+            std::vector<std::uint8_t> f0 = makeRichDesktopBgra(w, h, tc.seed);
+            // f1: identical RGB -> 0 dirty tiles, 0 copy rects (static frame)
+            std::vector<std::uint8_t> f1 = f0;
+            // f2: sparse bottom-right edge partial tile patch
+            std::vector<std::uint8_t> f2 = f1;
+            for (int y = std::max(0, h - 7); y < h; ++y) {
+                for (int x = std::max(0, w - 9); x < w; ++x) {
+                    const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+                    f2[off + 0] ^= 0x41u;
+                    f2[off + 1] ^= 0x22u;
+                    f2[off + 2] ^= 0x17u;
+                }
+            }
+            // f3: BLAKE3 delta (invalidates incremental CRC state)
+            std::vector<std::uint8_t> f3 = f2;
+            f3[0] ^= 0x5Au;
+            f3[1] ^= 0x3Cu;
+            // f4: CRC32C sparse delta after BLAKE3 (forces full row-CRC recompute)
+            std::vector<std::uint8_t> f4 = f3;
+            const std::size_t midOff = (static_cast<std::size_t>(h / 2) * w + (w / 2)) * 4u;
+            f4[midOff + 0] ^= 0x77u;
+            f4[midOff + 2] ^= 0x99u;
+
+            std::vector<std::vector<std::uint8_t>> packets(7);
+            QVERIFY(enc.encode_frame(f0.data(), stride, w, h, 1, 1000, sds::lossless::hash_algo_e::crc32c, true, packets[0]));
+            QVERIFY(enc.encode_frame(f1.data(), stride, w, h, 2, 2000, sds::lossless::hash_algo_e::crc32c, false, packets[1]));
+            QVERIFY(enc.encode_frame(f2.data(), stride, w, h, 3, 3000, sds::lossless::hash_algo_e::crc32c, false, packets[2]));
+            QVERIFY(enc.encode_frame(f3.data(), stride, w, h, 4, 4000, sds::lossless::hash_algo_e::blake3, false, packets[3]));
+            QVERIFY(enc.encode_frame(f4.data(), stride, w, h, 5, 5000, sds::lossless::hash_algo_e::crc32c, false, packets[4]));
+
+            // f5: multi-CopyRect (including overlapping dst rects) built explicitly
+            std::vector<std::uint8_t> f5;
+            packets[5] = buildCopyRectOnlyPacket(f4, w, h, 6, tc.rects, f5);
+            QVERIFY(enc.load_reference(f5.data(), stride, w, h));
+            // f6: static frame immediately following multi-CopyRect
+            packets[6].clear();
+            QVERIFY(enc.encode_frame(f5.data(), stride, w, h, 7, 7000, sds::lossless::hash_algo_e::crc32c, false, packets[6]));
+
+            std::vector<std::uint32_t> expectedCrcs(packets.size(), 0u);
+            std::vector<sds::lossless::hash_algo_e> algos(packets.size());
+            for (std::size_t i = 0; i < packets.size(); ++i) {
+                sds::lossless::decode_stats_t dstats {};
+                QVERIFY(cpuDec.decode_frame(packets[i].data(), packets[i].size(), true, nullptr, &dstats));
+                QVERIFY(dstats.hash_verified);
+                QVERIFY(dstats.hash_matched);
+                sds::lossless::frame_header_t hdr {};
+                QVERIFY(sds::lossless::parse_frame_header(packets[i].data(), packets[i].size(), hdr));
+                algos[i] = hdr.hash_algo;
+                if (hdr.hash_algo == sds::lossless::hash_algo_e::crc32c) {
+                    expectedCrcs[i] =
+                        static_cast<std::uint32_t>(hdr.frame_hash[0]) |
+                        (static_cast<std::uint32_t>(hdr.frame_hash[1]) << 8) |
+                        (static_cast<std::uint32_t>(hdr.frame_hash[2]) << 16) |
+                        (static_cast<std::uint32_t>(hdr.frame_hash[3]) << 24);
+                }
+            }
+
+            std::vector<const std::vector<std::uint8_t>*> ptrs;
+            for (const auto& p : packets) {
+                ptrs.push_back(&p);
+            }
+            std::vector<std::uint8_t> gpuOut;
+            int outW = 0, outH = 0;
+            std::vector<std::uint32_t> gpuCrcs;
+            QVERIFY(LosslessMetalRenderer::runHeadlessGpuDecodeSelfTest(ptrs, gpuOut, outW, outH, gpuCrcs));
+            QCOMPARE(outW, w);
+            QCOMPARE(outH, h);
+            QCOMPARE(gpuCrcs.size(), expectedCrcs.size());
+            for (std::size_t i = 0; i < expectedCrcs.size(); ++i) {
+                if (algos[i] == sds::lossless::hash_algo_e::crc32c) {
+                    QCOMPARE(gpuCrcs[i], expectedCrcs[i]);
+                }
+            }
+            std::vector<std::uint8_t> cpuOut(cpuDec.current_bgra(),
+                                             cpuDec.current_bgra() + static_cast<std::size_t>(cpuDec.stride()) * h);
+            assertRgb24Match(gpuOut, w * 4, cpuOut, cpuDec.stride(), w, h);
+        }
+    }
+
+    void metalAsyncRingFaultRecoveryAndCrcReset()
+    {
+        const int w = 320;
+        const int h = 180;
+        const int stride = w * 4;
+        sds::lossless::cpu_encoder_t enc(2);
+        sds::lossless::cpu_decoder_t cpuDec(2);
+
+        std::vector<std::uint8_t> f0 = makeRichDesktopBgra(w, h, 11);
+        std::vector<std::uint8_t> f1 = f0;
+        for (int y = 40; y < 56; ++y) {
+            for (int x = 64; x < 80; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+                f1[off + 0] ^= 0x2Au;
+                f1[off + 2] ^= 0x55u;
+            }
+        }
+        std::vector<std::uint8_t> f2 = f1;
+        for (int y = 0; y < h - 32; ++y) {
+            std::memcpy(f2.data() + static_cast<std::size_t>(y) * stride,
+                        f1.data() + static_cast<std::size_t>(y + 32) * stride,
+                        static_cast<std::size_t>(stride));
+        }
+        auto strip = makeRichDesktopBgra(w, 32, 88);
+        std::memcpy(f2.data() + static_cast<std::size_t>(h - 32) * stride, strip.data(), strip.size());
+
+        // Corrupt delta packet (f3): flip 1 bit in frame_hash so GPU CRC32C mismatches asynchronously
+        std::vector<std::uint8_t> f3 = f2;
+        f3[10] ^= 0x11u;
+        std::vector<std::uint8_t> f4 = f3;
+        f4[100] ^= 0x33u;
+
+        std::vector<std::uint8_t> p0, p1, p2, p3Corrupt, p4PostFaultDelta;
+        QVERIFY(enc.encode_frame(f0.data(), stride, w, h, 1, 1000, sds::lossless::hash_algo_e::crc32c, true, p0));
+        QVERIFY(enc.encode_frame(f1.data(), stride, w, h, 2, 2000, sds::lossless::hash_algo_e::crc32c, false, p1));
+        QVERIFY(enc.encode_frame(f2.data(), stride, w, h, 3, 3000, sds::lossless::hash_algo_e::crc32c, false, p2));
+        QVERIFY(enc.encode_frame(f3.data(), stride, w, h, 4, 4000, sds::lossless::hash_algo_e::crc32c, false, p3Corrupt));
+        QVERIFY(enc.encode_frame(f4.data(), stride, w, h, 5, 5000, sds::lossless::hash_algo_e::crc32c, false, p4PostFaultDelta));
+        // Corrupt CRC32C byte in header (bytes 40..71 hold frame_hash in 72-byte SDLL header)
+        QVERIFY(p3Corrupt.size() >= sds::lossless::HEADER_SIZE);
+        p3Corrupt[40] ^= 0xFFu;
+
+        // Recovery sequence starting from a fresh keyframe, followed by sparse delta + scroll + static frame
+        std::vector<std::uint8_t> r0 = makeRichDesktopBgra(w, h, 202);
+        std::vector<std::uint8_t> r1 = r0;
+        for (int y = 96; y < 120; ++y) {
+            for (int x = 128; x < 152; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+                r1[off + 1] ^= 0x7Eu;
+            }
+        }
+        std::vector<std::uint8_t> r2 = r1;
+        for (int y = h - 1; y >= 24; --y) {
+            std::memcpy(r2.data() + static_cast<std::size_t>(y) * stride,
+                        r1.data() + static_cast<std::size_t>(y - 24) * stride,
+                        static_cast<std::size_t>(stride));
+        }
+        auto rStrip = makeRichDesktopBgra(w, 24, 303);
+        std::memcpy(r2.data(), rStrip.data(), rStrip.size());
+        std::vector<std::uint8_t> r3 = r2;
+
+        std::vector<std::uint8_t> rp0, rp1, rp2, rp3;
+        QVERIFY(enc.encode_frame(r0.data(), stride, w, h, 6, 6000, sds::lossless::hash_algo_e::crc32c, true, rp0));
+        QVERIFY(enc.encode_frame(r1.data(), stride, w, h, 7, 7000, sds::lossless::hash_algo_e::crc32c, false, rp1));
+        QVERIFY(enc.encode_frame(r2.data(), stride, w, h, 8, 8000, sds::lossless::hash_algo_e::crc32c, false, rp2));
+        QVERIFY(enc.encode_frame(r3.data(), stride, w, h, 9, 9000, sds::lossless::hash_algo_e::crc32c, false, rp3));
+
+        for (const auto* rp : { &rp0, &rp1, &rp2, &rp3 }) {
+            sds::lossless::decode_stats_t dstats {};
+            QVERIFY(cpuDec.decode_frame(rp->data(), rp->size(), true, nullptr, &dstats));
+            QVERIFY(dstats.hash_verified);
+            QVERIFY(dstats.hash_matched);
+        }
+
+        std::uint32_t asyncFaults = 0;
+        bool postFaultDeltaRejected = false;
+        std::vector<std::uint8_t> gpuOut;
+        int outW = 0, outH = 0;
+        QVERIFY(LosslessMetalRenderer::runHeadlessGpuFaultRecoverySelfTest(
+            { &p0, &p1, &p2 },
+            p3Corrupt,
+            &p4PostFaultDelta,
+            { &rp0, &rp1, &rp2, &rp3 },
+            asyncFaults,
+            postFaultDeltaRejected,
+            gpuOut,
+            outW,
+            outH));
+        QVERIFY(asyncFaults >= 1u);
+        QVERIFY(postFaultDeltaRejected);
+        QCOMPARE(outW, w);
+        QCOMPARE(outH, h);
 
         std::vector<std::uint8_t> cpuOut(cpuDec.current_bgra(),
                                          cpuDec.current_bgra() + static_cast<std::size_t>(cpuDec.stride()) * h);

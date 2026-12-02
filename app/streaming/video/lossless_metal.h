@@ -56,6 +56,17 @@ public:
                                              int& outHeight,
                                              std::vector<std::uint32_t>& outCrc32cPerFrame);
 
+    // Headless Metal GPU async 3-ring fault-recovery and incremental CRC reset self-test
+    static bool runHeadlessGpuFaultRecoverySelfTest(const std::vector<const std::vector<std::uint8_t>*>& preFaultPackets,
+                                                   const std::vector<std::uint8_t>& corruptPacket,
+                                                   const std::vector<std::uint8_t>* postFaultDelta,
+                                                   const std::vector<const std::vector<std::uint8_t>*>& recoveryPackets,
+                                                   std::uint32_t& outAsyncFaults,
+                                                   bool& outPostFaultDeltaRejected,
+                                                   std::vector<std::uint8_t>& outFinalBgra,
+                                                   int& outWidth,
+                                                   int& outHeight);
+
 private:
     void publishFrame(void* mtlBufferPtr, int w, int h, std::uint64_t seq);
     void renderThreadLoop();
