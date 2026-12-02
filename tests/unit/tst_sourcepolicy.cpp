@@ -774,6 +774,51 @@ private slots:
         QVERIFY(sessionCpp.contains(QStringLiteral("SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES")));
         QVERIFY(sessionCpp.contains(QStringLiteral("\"SDL_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY\"")));
     }
+
+    void receivedFileBytesAreWrittenOnEveryPlatform()
+    {
+        // d371cfd1 made the Windows download folder work, but every write of received bytes
+        // still sat inside `#ifdef Q_OS_UNIX` while the file hash was computed over the bytes in
+        // memory, so Windows saved empty files that passed the X-SDS-File-Sha256 check.
+        const QString src = stripComments(readFile(sourceRoot() + QStringLiteral("/app/backend/sdsclient.cpp")));
+        QVERIFY(!src.isEmpty());
+        QStringList conditions;
+        QStringList problems;
+        int uses = 0;
+        const QStringList lines = src.split(QLatin1Char('\n'));
+        for (int i = 0; i < lines.size(); ++i) {
+            const QString line = lines.at(i).trimmed();
+            if (line.startsWith(QLatin1String("#if"))) {
+                conditions.append(line);
+                continue;
+            }
+            if (line.startsWith(QLatin1String("#elif")) || line.startsWith(QLatin1String("#else"))) {
+                if (!conditions.isEmpty()) {
+                    conditions.last() = line;
+                }
+                continue;
+            }
+            if (line.startsWith(QLatin1String("#endif"))) {
+                if (!conditions.isEmpty()) {
+                    conditions.removeLast();
+                }
+                continue;
+            }
+            if (!line.contains(QLatin1String("writeAll("))) {
+                continue;
+            }
+            ++uses;
+            for (const QString& condition : std::as_const(conditions)) {
+                if (condition.contains(QLatin1String("Q_OS_UNIX")) || condition.contains(QLatin1String("Q_OS_DARWIN")) ||
+                    condition.contains(QLatin1String("Q_OS_MAC"))) {
+                    problems.append(QStringLiteral("line %1 (%2) under %3").arg(i + 1).arg(line, condition));
+                }
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QLatin1Char('\n'))));
+        // The definition, the outbox download and the lazy clipboard staging
+        QVERIFY(uses >= 3);
+    }
 };
 
 int runSourcePolicyTests(int argc, char** argv)

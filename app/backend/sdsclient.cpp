@@ -30,14 +30,18 @@
 #include <QUrlQuery>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <vector>
 
+#ifdef Q_OS_WIN
+#include <io.h>
+#endif
+
 #ifdef Q_OS_UNIX
-#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -172,15 +176,29 @@ bool parseCapabilities(const QJsonObject& o, Capabilities& caps)
     return caps.version == 1;
 }
 
-#ifdef Q_OS_UNIX
+// Writes every byte or fails. Used for every received file on every platform: the file
+// hash is computed over the same bytes, so a skipped write would let an empty file pass.
 bool writeAll(int fd, const char* data, qint64 len)
 {
     while (len > 0) {
-        ssize_t n = ::write(fd, data, static_cast<size_t>(len));
+#if defined(Q_OS_WIN)
+        const int n = ::_write(fd, data, static_cast<unsigned int>(std::min<qint64>(len, 1 << 30)));
+#elif defined(Q_OS_UNIX)
+        const ssize_t n = ::write(fd, data, static_cast<size_t>(len));
+#else
+        (void)fd;
+        (void)data;
+        const int n = -1;
+        errno = ENOSYS;
+#endif
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            return false;
+        }
+        if (n == 0) {
+            errno = EIO;
             return false;
         }
         data += n;
@@ -188,7 +206,6 @@ bool writeAll(int fd, const char* data, qint64 len)
     }
     return true;
 }
-#endif
 
 struct HttpResult
 {
@@ -2166,12 +2183,10 @@ private:
             d->failure = QStringLiteral("Not enough disk space to download %1").arg(elide(d->sanitized));
             return false;
         }
-#ifdef Q_OS_UNIX
         if (!writeAll(d->fd, d->rangeData.constData(), d->rangeData.size())) {
             d->failure = QStringLiteral("Cannot write %1: %2").arg(elide(d->sanitized), QString::fromLocal8Bit(strerror(errno)));
             return false;
         }
-#endif
         d->hash.addData(d->rangeData);
         d->offset += d->rangeData.size();
         d->rangeData.clear();
@@ -2542,12 +2557,10 @@ private:
                         abortLazyFetchLocked(QStringLiteral("Not enough disk space to paste the host clipboard files"));
                         return;
                     }
-#ifdef Q_OS_UNIX
                     if (!writeAll(f->fd, r.body.constData(), r.body.size())) {
                         abortLazyFetchLocked(QStringLiteral("Cannot write staged clipboard file"));
                         return;
                     }
-#endif
                 }
                 else {
                     f->imageBuf.append(r.body);
@@ -2671,7 +2684,8 @@ private:
             for (int i = 0; i < req.paths.size(); ++i) {
                 QString name;
                 qint64 size = 0;
-#ifdef Q_OS_UNIX
+                // Same descriptor-based verification as uploads on every platform (no
+                // symlinks/reparse points, regular files only, sanitized name).
                 QString err;
                 int fd = openVerifiedSourceFile(req.paths[i], &name, &size, false, &err);
                 if (fd < 0) {
@@ -2679,22 +2693,7 @@ private:
                     invalid = true;
                     break;
                 }
-                ::close(fd);
-#else
-                const QFileInfo fi(req.paths[i]);
-                if (!fi.exists() || !fi.isFile()) {
-                    notice(QStringLiteral("Cannot drop non-regular file"));
-                    invalid = true;
-                    break;
-                }
-                name = sanitizeFileName(fi.fileName().normalized(QString::NormalizationForm_C));
-                if (name.isEmpty()) {
-                    notice(QStringLiteral("%1 has an unsupported file name").arg(fi.fileName()));
-                    invalid = true;
-                    break;
-                }
-                size = fi.size();
-#endif
+                closeSourceFileDescriptor(fd);
                 QString finalName = name;
                 for (int n = 1; n <= kMaxCollisionIndex &&
                         seenNames.contains(finalName.normalized(QString::NormalizationForm_C).toCaseFolded()); ++n) {
@@ -2741,7 +2740,6 @@ private:
             const ClipboardEntryMeta& meta = metas.at(i);
             qint64 size = 0;
             auto entry = std::make_unique<BatchEntry>();
-#ifdef Q_OS_UNIX
             QString name;
             QString err;
             int fd = openVerifiedSourceFile(meta.sourcePath, &name, &size, isClipboardOffer, &err);
@@ -2753,32 +2751,13 @@ private:
                 return;
             }
             if (!entry->file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
-                ::close(fd);
+                closeSourceFileDescriptor(fd);
                 notice(QStringLiteral("Cannot read %1").arg(elide(meta.name)));
                 if (isClipboardOffer && !existingRemoteId.isEmpty()) {
                     doCancelLazyClipboardOffer(existingRemoteId);
                 }
                 return;
             }
-#else
-            const QFileInfo fi(meta.sourcePath);
-            if (!fi.isFile()) {
-                notice(QStringLiteral("Cannot read %1").arg(elide(meta.name)));
-                if (isClipboardOffer && !existingRemoteId.isEmpty()) {
-                    doCancelLazyClipboardOffer(existingRemoteId);
-                }
-                return;
-            }
-            entry->file.setFileName(meta.sourcePath);
-            if (!entry->file.open(QIODevice::ReadOnly)) {
-                notice(QStringLiteral("Cannot read %1").arg(elide(meta.name)));
-                if (isClipboardOffer && !existingRemoteId.isEmpty()) {
-                    doCancelLazyClipboardOffer(existingRemoteId);
-                }
-                return;
-            }
-            size = entry->file.size();
-#endif
             if (isClipboardOffer && size != meta.size) {
                 notice(QStringLiteral("%1 changed before transfer").arg(elide(meta.name)));
                 doCancelLazyClipboardOffer(existingRemoteId);

@@ -699,7 +699,8 @@ void Session::finishSdsFilePicker()
 
 void Session::sendFilesToHost(const QList<QUrl>& fileUrls)
 {
-    if (m_Sds == nullptr) {
+    // Only files the user just picked in the dialog opened by the local key combo
+    if (m_Sds == nullptr || !m_SdsFilePickerActive) {
         return;
     }
 
