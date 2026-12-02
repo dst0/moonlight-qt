@@ -9,14 +9,28 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #elif defined(Q_OS_LINUX)
+#include <arpa/inet.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
+// Linux values (kernel 3.4+); older C library headers may not define them
+#ifndef IP_UNICAST_IF
+#define IP_UNICAST_IF 50
+#endif
+#ifndef IPV6_UNICAST_IF
+#define IPV6_UNICAST_IF 76
+#endif
 #elif defined(Q_OS_WIN)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "iphlpapi.lib")
+#endif
 #endif
 
 namespace {
@@ -32,6 +46,17 @@ const char* const kVirtualPrefixes[] = {
     "bridge", "br-", "virbr", "docker", "veth", "vmnet", "vmenet", "vboxnet", "vnic",
     "ap", "anpi",
 };
+
+// Second check on Windows: adapter descriptions/aliases of virtual adapters that may still
+// claim hardware Ethernet.
+const QRegularExpression& windowsVirtualAdapterNames()
+{
+    static const QRegularExpression re(
+        QStringLiteral("\\b(tap|wintun|wireguard|zerotier|hyper-v|vethernet|vmware|virtualbox|vbox|npcap|"
+                       "virtual|tunnel|vpn|openvpn|tailscale|bluetooth|loopback)\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    return re;
+}
 
 bool isIpv4(const QHostAddress& a)
 {
@@ -150,39 +175,96 @@ WakePlan::Os WakePlan::currentOs()
 #endif
 }
 
-bool WakePlan::isPhysicalLanInterface(const Nic& nic, Os os)
+bool WakePlan::windowsRowQualifies(const WindowsIfRow& row)
 {
-    if (!nic.up || nic.loopback || nic.pointToPoint || !nic.canBroadcast || nic.name.isEmpty()) {
+    if (!row.present || !row.hardwareInterface || !row.connectorPresent || row.tunnelType != kTunnelTypeNone) {
         return false;
     }
-    if (nic.kind != Kind::Ethernet && nic.kind != Kind::Wifi) {
+    if (row.type != kIfTypeEthernetCsmacd && row.type != kIfTypeIeee80211) {
         return false;
+    }
+    return !windowsVirtualAdapterNames().match(row.description).hasMatch() &&
+           !windowsVirtualAdapterNames().match(row.alias).hasMatch();
+}
+
+QString WakePlan::rejectionReason(const Nic& nic, Os os)
+{
+    if (nic.name.isEmpty()) {
+        return QStringLiteral("no name");
+    }
+    if (!nic.up) {
+        return QStringLiteral("down or not running");
+    }
+    if (nic.loopback) {
+        return QStringLiteral("loopback");
+    }
+    if (nic.pointToPoint) {
+        return QStringLiteral("point-to-point");
+    }
+    if (!nic.canBroadcast) {
+        return QStringLiteral("no broadcast");
+    }
+    if (nic.kind != Kind::Ethernet && nic.kind != Kind::Wifi) {
+        return QStringLiteral("not Ethernet or Wi-Fi");
     }
     const QString name = nic.name.toLower();
     switch (os) {
     case Os::MacOS: {
         static const QRegularExpression macLan(QStringLiteral("^en[0-9]+$"));
         if (!macLan.match(name).hasMatch()) {
-            return false;
+            return QStringLiteral("name is not en<n>");
         }
         break;
     }
     case Os::Linux:
+        // Bridges (br*) and bonds (bond*) are excluded on purpose (fail closed)
         if (!name.startsWith(QLatin1String("eth")) && !name.startsWith(QLatin1String("en")) &&
                 !name.startsWith(QLatin1String("wl"))) {
-            return false;
+            return QStringLiteral("name is not eth*, en* or wl* (bridges and bonds are not used)");
         }
         break;
-    case Os::Windows:
-    case Os::Other:
+    case Os::Windows: {
+        static const QRegularExpression winLan(QStringLiteral("^(ethernet|wireless)_[0-9]+$"));
+        if (!winLan.match(name).hasMatch()) {
+            return QStringLiteral("name is not ethernet_<n> or wireless_<n>");
+        }
+        if (!nic.windows.present) {
+            return QStringLiteral("no GetIfEntry2 row for interface index %1").arg(nic.index);
+        }
+        if (!windowsRowQualifies(nic.windows)) {
+            return QStringLiteral("not a physical adapter (hardware=%1 connector=%2 type=%3 tunnel=%4 \"%5\")")
+                .arg(nic.windows.hardwareInterface)
+                .arg(nic.windows.connectorPresent)
+                .arg(nic.windows.type)
+                .arg(nic.windows.tunnelType)
+                .arg(nic.windows.description);
+        }
         break;
+    }
+    case Os::Other:
+        return QStringLiteral("unsupported platform (Wake-on-LAN fails closed)");
     }
     for (const char* prefix : kVirtualPrefixes) {
         if (name.startsWith(QLatin1String(prefix))) {
-            return false;
+            return QStringLiteral("virtual or tunnel interface name");
         }
     }
-    return true;
+    return QString();
+}
+
+bool WakePlan::isPhysicalLanInterface(const Nic& nic, Os os)
+{
+    return rejectionReason(nic, os).isEmpty();
+}
+
+QStringList WakePlan::explainInterfaces(const QList<Nic>& nics, Os os)
+{
+    QStringList lines;
+    for (const Nic& nic : nics) {
+        const QString reason = rejectionReason(nic, os);
+        lines.append(QStringLiteral("%1: %2").arg(nic.name, reason.isEmpty() ? QStringLiteral("LAN interface") : reason));
+    }
+    return lines;
 }
 
 QList<WakePlan::Target> WakePlan::planTargets(const QList<Nic>& nics, const QList<HostAddress>& hostAddresses, Os os)
@@ -297,12 +379,46 @@ WakePlan::Nic WakePlan::toNic(const QString& name,
     return nic;
 }
 
+#if defined(Q_OS_WIN)
+namespace {
+
+// Thin OS query: the GetIfEntry2 row for an interface index (present=false if none).
+WakePlan::WindowsIfRow queryWindowsIfRow(int index)
+{
+    WakePlan::WindowsIfRow out;
+    if (index <= 0) {
+        return out;
+    }
+    MIB_IF_ROW2 row;
+    ZeroMemory(&row, sizeof(row));
+    row.InterfaceIndex = static_cast<NET_IFINDEX>(index);
+    if (GetIfEntry2(&row) != NO_ERROR) {
+        return out;
+    }
+    out.present = true;
+    out.hardwareInterface = row.InterfaceAndOperStatusFlags.HardwareInterface != 0;
+    out.connectorPresent = row.InterfaceAndOperStatusFlags.ConnectorPresent != 0;
+    out.type = static_cast<quint32>(row.Type);
+    out.tunnelType = static_cast<quint32>(row.TunnelType);
+    out.description = QString::fromWCharArray(row.Description);
+    out.alias = QString::fromWCharArray(row.Alias);
+    return out;
+}
+
+} // namespace
+#endif
+
 QList<WakePlan::Nic> WakePlan::systemInterfaces()
 {
     QList<Nic> nics;
     const auto all = QNetworkInterface::allInterfaces();
     for (const QNetworkInterface& qnic : all) {
-        nics.append(toNic(qnic.name(), qnic.index(), qnic.flags(), qnic.type(), qnic.addressEntries()));
+        Nic nic = toNic(qnic.name(), qnic.index(), qnic.flags(), qnic.type(), qnic.addressEntries());
+#if defined(Q_OS_WIN)
+        // Matched by interface index; Qt alone cannot tell TAP/Wintun/Hyper-V from real NICs
+        nic.windows = queryWindowsIfRow(qnic.index());
+#endif
+        nics.append(nic);
     }
     return nics;
 }
@@ -321,12 +437,17 @@ QList<WakePlan::BindOption> WakePlan::bindOptions(const Target& target, Os os)
         }
         return {BindOption {v4 ? BindOption::Type::BoundIf4 : BindOption::Type::BoundIf6, index, {}}};
     case Os::Linux: {
+        QList<BindOption> options;
         const QByteArray name = target.nic.toUtf8();
         // IFNAMSIZ is 16 including the terminator
-        if (name.isEmpty() || name.size() >= 16 || name.contains('\0')) {
-            return {};
+        if (!name.isEmpty() && name.size() < 16 && !name.contains('\0')) {
+            options.append(BindOption {BindOption::Type::BindToDevice, 0u, name});
         }
-        return {BindOption {BindOption::Type::BindToDevice, 0u, name}};
+        // Fallback: unprivileged SO_BINDTODEVICE fails with EPERM before kernel 5.7
+        if (index != 0) {
+            options.append(BindOption {v4 ? BindOption::Type::UnicastIf4 : BindOption::Type::UnicastIf6, index, {}});
+        }
+        return options;
     }
     case Os::Windows:
         if (index == 0) {
@@ -378,6 +499,12 @@ bool WakePlan::applyBindOption(qintptr socketDescriptor, const BindOption& optio
         return ::setsockopt(static_cast<SOCKET>(socketDescriptor), IPPROTO_IP, IP_UNICAST_IF,
                             reinterpret_cast<const char*>(&index), sizeof(index)) == 0;
     }
+#elif defined(Q_OS_LINUX)
+    {
+        // Linux follows Windows: network byte order for IPv4
+        const int index = static_cast<int>(htonl(option.index));
+        return ::setsockopt(static_cast<int>(socketDescriptor), IPPROTO_IP, IP_UNICAST_IF, &index, sizeof(index)) == 0;
+    }
 #else
         return false;
 #endif
@@ -387,6 +514,12 @@ bool WakePlan::applyBindOption(qintptr socketDescriptor, const BindOption& optio
         const DWORD index = option.index;
         return ::setsockopt(static_cast<SOCKET>(socketDescriptor), IPPROTO_IPV6, IPV6_UNICAST_IF,
                             reinterpret_cast<const char*>(&index), sizeof(index)) == 0;
+    }
+#elif defined(Q_OS_LINUX)
+    {
+        // Unlike Windows, Linux takes the IPv6 index in network byte order too
+        const int index = static_cast<int>(htonl(option.index));
+        return ::setsockopt(static_cast<int>(socketDescriptor), IPPROTO_IPV6, IPV6_UNICAST_IF, &index, sizeof(index)) == 0;
     }
 #else
         return false;
@@ -400,14 +533,12 @@ bool WakePlan::bindToPlannedInterface(qintptr socketDescriptor, const Target& ta
     if (socketDescriptor < 0 || !apply) {
         return false;
     }
+    // The first option the OS accepts binds the socket; none accepted means no send
     const QList<BindOption> options = bindOptions(target, os);
-    if (options.isEmpty()) {
-        return false;
-    }
     for (const BindOption& option : options) {
-        if (!apply(socketDescriptor, option)) {
-            return false;
+        if (apply(socketDescriptor, option)) {
+            return true;
         }
     }
-    return true;
+    return false;
 }

@@ -5,6 +5,7 @@
 #include <QList>
 #include <QNetworkInterface>
 #include <QString>
+#include <QStringList>
 
 #include <functional>
 
@@ -48,10 +49,33 @@ struct NicAddress
     QHostAddress broadcast; // as reported by the OS; only a hint (see planTargets)
 };
 
+// What Windows reports for an interface (GetIfEntry2 / MIB_IF_ROW2), matched by index.
+struct WindowsIfRow
+{
+    bool present = false;           // a row was found for the interface index
+    bool hardwareInterface = false; // InterfaceAndOperStatusFlags.HardwareInterface
+    bool connectorPresent = false;  // InterfaceAndOperStatusFlags.ConnectorPresent
+    quint32 type = 0;               // IFTYPE: 6 = IF_TYPE_ETHERNET_CSMACD, 71 = IF_TYPE_IEEE80211
+    quint32 tunnelType = 0;         // TUNNEL_TYPE: 0 = TUNNEL_TYPE_NONE
+    QString description;
+    QString alias;
+};
+
+inline constexpr quint32 kIfTypeEthernetCsmacd = 6;
+inline constexpr quint32 kIfTypeIeee80211 = 71;
+inline constexpr quint32 kTunnelTypeNone = 0;
+
+// True for a Windows interface row of a physical LAN adapter: a hardware interface with a
+// connector, of type Ethernet or 802.11, not a tunnel, and whose description/alias does not
+// name a known virtual adapter (TAP, Wintun, WireGuard, ZeroTier, Hyper-V/vEthernet, VMware,
+// VirtualBox, Npcap, ...). Pure.
+bool windowsRowQualifies(const WindowsIfRow& row);
+
 struct Nic
 {
     QString name;
     int index = 0;
+    WindowsIfRow windows; // filled on Windows only
     Kind kind = Kind::Other;
     bool up = false; // up and running
     bool loopback = false;
@@ -84,6 +108,13 @@ struct Target
 // feth, vnic, awdl, llw, bridge, ...).
 bool isPhysicalLanInterface(const Nic& nic, Os os = currentOs());
 
+// Why `nic` does not qualify (empty when it does), for the log line that explains a wake
+// without targets. Unsupported platforms (Os::Other) never qualify.
+QString rejectionReason(const Nic& nic, Os os = currentOs());
+
+// One line per interface with its decision, logged once when a wake finds no target.
+QStringList explainInterfaces(const QList<Nic>& nics, Os os = currentOs());
+
 // The wake targets for a host known under hostAddresses, given the client's interfaces.
 // Pure: no system calls. Each address appears once per interface.
 QList<Target> planTargets(const QList<Nic>& nics, const QList<HostAddress>& hostAddresses, Os os = currentOs());
@@ -95,7 +126,8 @@ Nic toNic(const QString& name,
           QNetworkInterface::InterfaceType type,
           const QList<QNetworkAddressEntry>& entries);
 
-// The client's interfaces as reported by QNetworkInterface.
+// The client's interfaces as reported by QNetworkInterface (plus, on Windows, the matching
+// GetIfEntry2 row for each interface index).
 QList<Nic> systemInterfaces();
 
 // One socket option that ties a socket to the planned interface.
@@ -106,8 +138,8 @@ struct BindOption
         BoundIf4,     // macOS IP_BOUND_IF (interface index)
         BoundIf6,     // macOS IPV6_BOUND_IF (interface index)
         BindToDevice, // Linux SO_BINDTODEVICE (interface name)
-        UnicastIf4,   // Windows IP_UNICAST_IF (interface index, network byte order)
-        UnicastIf6,   // Windows IPV6_UNICAST_IF (interface index)
+        UnicastIf4,   // Windows/Linux IP_UNICAST_IF (interface index, network byte order)
+        UnicastIf6,   // Windows/Linux IPV6_UNICAST_IF (index; host order on Windows, network order on Linux)
     };
     Type type;
     quint32 index = 0;
@@ -116,8 +148,10 @@ struct BindOption
     bool operator==(const BindOption& o) const { return type == o.type && index == o.index && name == o.name; }
 };
 
-// The options that bind a socket for `target` to its interface on `os`; empty when the OS has
-// no supported way (the target is then skipped).
+// The ways to bind a socket for `target` to its interface on `os`, in order of preference; the
+// first one the OS accepts is used. Empty when the OS has no supported way (the target is then
+// skipped). Linux offers SO_BINDTODEVICE first and IP(V6)_UNICAST_IF as the fallback, which
+// needs no privilege before kernel 5.7.
 QList<BindOption> bindOptions(const Target& target, Os os = currentOs());
 
 // Applies one option to a native socket; false if the OS refuses it.
@@ -125,8 +159,9 @@ bool applyBindOption(qintptr socketDescriptor, const BindOption& option);
 
 using BindOptionApplier = std::function<bool(qintptr, const BindOption&)>;
 
-// Binds an already created (and address-bound) socket to the planned interface. False when
-// there is no supported option or any option fails: the caller must not send on it.
+// Binds an already created (and address-bound) socket to the planned interface, trying the
+// options in order until one succeeds. False when there is none or all fail: the caller must
+// not send on it.
 bool bindToPlannedInterface(qintptr socketDescriptor,
                             const Target& target,
                             Os os = currentOs(),

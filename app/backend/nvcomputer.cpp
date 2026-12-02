@@ -9,6 +9,7 @@
 #include <QXmlStreamReader>
 
 #include <algorithm>
+#include <atomic>
 
 #define SER_NAME "hostname"
 #define SER_UUID "uuid"
@@ -473,9 +474,19 @@ bool NvComputer::wake() const
         }
     }
 
-    const QList<WakePlan::Target> targets = WakePlan::planTargets(WakePlan::systemInterfaces(), hostAddresses);
+    const QList<WakePlan::Nic> nics = WakePlan::systemInterfaces();
+    const QList<WakePlan::Target> targets = WakePlan::planTargets(nics, hostAddresses);
     if (targets.isEmpty()) {
         qInfo().noquote() << "Not sending WoL packets to" << name << "- no known address on a local physical LAN";
+        // Explain why once per run (e.g. a Linux bridge/bond LAN, which is not used, or an
+        // unsupported platform, where Wake-on-LAN fails closed)
+        static std::atomic_bool explained {false};
+        if (!explained.exchange(true)) {
+            const QStringList lines = WakePlan::explainInterfaces(nics);
+            for (const QString& line : lines) {
+                qInfo().noquote() << "WoL interface" << line;
+            }
+        }
     }
 
     bool success = false;

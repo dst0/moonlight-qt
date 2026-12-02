@@ -80,6 +80,29 @@ QList<WakePlan::Nic> fakeInterfaces()
     return nics;
 }
 
+WakePlan::WindowsIfRow winRow(const char* description, quint32 type = WakePlan::kIfTypeEthernetCsmacd,
+                              bool hardware = true, bool connector = true,
+                              quint32 tunnel = WakePlan::kTunnelTypeNone, const char* alias = "Ethernet")
+{
+    WakePlan::WindowsIfRow r;
+    r.present = true;
+    r.hardwareInterface = hardware;
+    r.connectorPresent = connector;
+    r.type = type;
+    r.tunnelType = tunnel;
+    r.description = QString::fromLatin1(description);
+    r.alias = QString::fromLatin1(alias);
+    return r;
+}
+
+WakePlan::Nic winNic(const char* name, int index, const WakePlan::WindowsIfRow& row, QList<WakePlan::NicAddress> addresses,
+                     Kind kind = Kind::Ethernet)
+{
+    WakePlan::Nic n = nic(name, true, false, true, std::move(addresses), kind, index);
+    n.windows = row;
+    return n;
+}
+
 QStringList describe(const QList<WakePlan::Target>& targets)
 {
     QStringList out;
@@ -242,9 +265,98 @@ private slots:
         for (const char* name : {"lan0", "docker0", "virbr0", "zt7nnig26", "wg0", "tun0", "br-1a2b", "veth12", "vnic0"}) {
             QVERIFY2(!WakePlan::isPhysicalLanInterface(nic(name, true, false, true, {}), Os::Linux), name);
         }
-        // Windows/other: type and denylist only
-        QVERIFY(WakePlan::isPhysicalLanInterface(nic("ethernet_32769", true, false, true, {}), Os::Windows));
-        QVERIFY(!WakePlan::isPhysicalLanInterface(nic("tap_32770", true, false, true, {}), Os::Windows));
+        // Windows: Qt's ethernet_<n>/wireless_<n> names plus a GetIfEntry2 row of a physical
+        // adapter (see wakeWindowsNeedsAPhysicalAdapterRow); no row, no wake
+        QVERIFY(WakePlan::isPhysicalLanInterface(winNic("ethernet_32769", 7, winRow("Intel(R) Ethernet Connection I219-V"), {}), Os::Windows));
+        QVERIFY(!WakePlan::isPhysicalLanInterface(nic("ethernet_32769", true, false, true, {}), Os::Windows));
+        QVERIFY(!WakePlan::isPhysicalLanInterface(winNic("tunnel_32512", 9, winRow("Intel(R) Ethernet Connection I219-V"), {}), Os::Windows));
+        // Unsupported platforms never qualify (fail closed)
+        QVERIFY(!WakePlan::isPhysicalLanInterface(nic("en0", true, false, true, {}), Os::Other));
+        QVERIFY(!WakePlan::isPhysicalLanInterface(nic("eth0", true, false, true, {}), Os::Other));
+    }
+
+    void wakeWindowsNeedsAPhysicalAdapterRow()
+    {
+        using WakePlan::windowsRowQualifies;
+        // Physical adapters
+        QVERIFY(windowsRowQualifies(winRow("Intel(R) Ethernet Connection (7) I219-V")));
+        QVERIFY(windowsRowQualifies(winRow("Realtek PCIe GbE Family Controller")));
+        QVERIFY(windowsRowQualifies(winRow("Intel(R) Wi-Fi 6 AX201 160MHz", WakePlan::kIfTypeIeee80211, true, true,
+                                           WakePlan::kTunnelTypeNone, "Wi-Fi")));
+        // What Windows reports for virtual adapters (Qt calls all of these ethernet_<n>)
+        QVERIFY(!windowsRowQualifies(winRow("TAP-Windows Adapter V9", 6, false, true, 0, "OpenVPN TAP")));
+        QVERIFY(!windowsRowQualifies(winRow("WireGuard Tunnel", 53, false, true, 0, "wg0")));
+        QVERIFY(!windowsRowQualifies(winRow("Wintun Userspace Tunnel", 53, false, true, 0, "OpenVPN Wintun")));
+        QVERIFY(!windowsRowQualifies(winRow("ZeroTier Virtual Port", 6, false, true, 0, "ZeroTier One [8056c2e21c000001]")));
+        QVERIFY(!windowsRowQualifies(winRow("Hyper-V Virtual Ethernet Adapter", 6, false, true, 0, "vEthernet (Default Switch)")));
+        QVERIFY(!windowsRowQualifies(winRow("VMware Virtual Ethernet Adapter for VMnet8", 6, false, true, 0, "VMware Network Adapter VMnet8")));
+        QVERIFY(!windowsRowQualifies(winRow("VirtualBox Host-Only Ethernet Adapter", 6, false, true, 0, "Ethernet 3")));
+        QVERIFY(!windowsRowQualifies(winRow("Npcap Loopback Adapter", 6, false, true, 0, "Npcap Loopback Adapter")));
+        QVERIFY(!windowsRowQualifies(winRow("Microsoft Teredo Tunneling Adapter", 131, false, false, 14, "Teredo")));
+        // Each flag on its own disqualifies
+        QVERIFY(!windowsRowQualifies(winRow("Intel(R) Ethernet Connection I219-V", 6, false, true)));
+        QVERIFY(!windowsRowQualifies(winRow("Intel(R) Ethernet Connection I219-V", 6, true, false)));
+        QVERIFY(!windowsRowQualifies(winRow("Intel(R) Ethernet Connection I219-V", 53, true, true)));
+        QVERIFY(!windowsRowQualifies(winRow("Intel(R) Ethernet Connection I219-V", 6, true, true, 2)));
+        WakePlan::WindowsIfRow missing = winRow("Intel(R) Ethernet Connection I219-V");
+        missing.present = false;
+        QVERIFY(!windowsRowQualifies(missing));
+        // Second check: the description/alias denylist catches virtual adapters even when they
+        // claim hardware Ethernet with a connector
+        for (const char* desc : {"TAP-Windows Adapter V9", "Wintun Userspace Tunnel", "WireGuard Tunnel",
+                                 "ZeroTier Virtual Port", "Hyper-V Virtual Ethernet Adapter",
+                                 "VMware Virtual Ethernet Adapter for VMnet1", "VirtualBox Host-Only Ethernet Adapter",
+                                 "Npcap Loopback Adapter", "Tailscale Tunnel", "Bluetooth Device (Personal Area Network)"}) {
+            QVERIFY2(!windowsRowQualifies(winRow(desc)), desc);
+        }
+        QVERIFY(!windowsRowQualifies(winRow("Intel(R) Ethernet Connection I219-V", 6, true, true, 0, "vEthernet (WSL)")));
+
+        // Planned with Qt's names: only the physical NIC gets packets
+        const QList<WakePlan::Nic> nics {
+            winNic("ethernet_32769", 7, winRow("Intel(R) Ethernet Connection I219-V"),
+                   {v4("192.168.20.10", 24, "192.168.20.255"), v6(scoped("fe80::10", "ethernet_32769"), 64)}),
+            winNic("ethernet_32770", 12, winRow("TAP-Windows Adapter V9", 6, false, true, 0, "OpenVPN TAP"),
+                   {v4("10.8.0.2", 24, "10.8.0.255")}),
+            winNic("ethernet_32771", 15, winRow("Hyper-V Virtual Ethernet Adapter", 6, false, true, 0, "vEthernet (Default Switch)"),
+                   {v4("172.20.0.1", 20, "172.20.15.255")}),
+            winNic("ethernet_32772", 18, winRow("ZeroTier Virtual Port", 6, false, true, 0, "ZeroTier One"),
+                   {v4("10.147.17.5", 24, "10.147.17.255")}),
+            winNic("wireless_32768", 5, winRow("Intel(R) Wi-Fi 6 AX201 160MHz", 71, true, true, 0, "Wi-Fi"),
+                   {v4("192.168.50.3", 24, "192.168.50.255")}, Kind::Wifi),
+        };
+        for (const char* a : {"10.8.0.9", "172.20.0.5", "10.147.17.20"}) {
+            QVERIFY2(plan(nics, at(a), Os::Windows).isEmpty(), a);
+        }
+        const auto targets = plan(nics, at("192.168.20.64"), Os::Windows);
+        QCOMPARE(describe(targets),
+                 (QStringList{QStringLiteral("192.168.20.255/0/ethernet_32769"),
+                              QStringLiteral("192.168.20.64/47989/ethernet_32769"),
+                              QStringLiteral("ff02::1%ethernet_32769/0/ethernet_32769")}));
+        for (const WakePlan::Target& t : targets) {
+            QCOMPARE(t.nicIndex, 7);
+        }
+        QCOMPARE(describe(plan(nics, at("192.168.50.9"), Os::Windows)),
+                 (QStringList{QStringLiteral("192.168.50.255/0/wireless_32768"), QStringLiteral("192.168.50.9/47989/wireless_32768")}));
+    }
+
+    void wakeExplainsWhyNoTargetsWereFound()
+    {
+        QVERIFY(WakePlan::rejectionReason(nic("en5", true, false, true, {}), Os::MacOS).isEmpty());
+        QVERIFY(WakePlan::rejectionReason(nic("br0", true, false, true, {}), Os::Linux).contains(QStringLiteral("bridges and bonds")));
+        QVERIFY(WakePlan::rejectionReason(nic("bond0", true, false, true, {}), Os::Linux).contains(QStringLiteral("bridges and bonds")));
+        QVERIFY(WakePlan::rejectionReason(nic("eth0", true, false, true, {}), Os::Other).contains(QStringLiteral("unsupported platform")));
+        QCOMPARE(WakePlan::rejectionReason(nic("utun6", true, true, false, {}, Kind::Other), Os::MacOS), QStringLiteral("point-to-point"));
+        QCOMPARE(WakePlan::rejectionReason(nic("en7", false, false, true, {}), Os::MacOS), QStringLiteral("down or not running"));
+        QCOMPARE(WakePlan::rejectionReason(nic("feth1", true, false, true, {}), Os::MacOS), QStringLiteral("name is not en<n>"));
+        QVERIFY(WakePlan::rejectionReason(winNic("ethernet_32770", 12, winRow("TAP-Windows Adapter V9", 6, false, true, 0, "OpenVPN TAP"), {}),
+                                          Os::Windows).contains(QStringLiteral("TAP-Windows")));
+        QVERIFY(WakePlan::rejectionReason(nic("ethernet_32770", true, false, true, {}, Kind::Ethernet, 12), Os::Windows)
+                    .contains(QStringLiteral("no GetIfEntry2 row for interface index 12")));
+        const QStringList lines = WakePlan::explainInterfaces(fakeInterfaces(), Os::MacOS);
+        QCOMPARE(lines.size(), fakeInterfaces().size());
+        QVERIFY(lines.contains(QStringLiteral("en0: LAN interface")));
+        QVERIFY(lines.contains(QStringLiteral("utun0: point-to-point")));
+        QVERIFY(lines.contains(QStringLiteral("feth3086: name is not en<n>")));
     }
 
     void wakeInterfaceFlagsMapFromQt()
@@ -431,8 +543,11 @@ private slots:
         using Opt = WakePlan::BindOption;
         QCOMPARE(WakePlan::bindOptions(v4target, Os::MacOS), (QList<Opt>{Opt {Opt::Type::BoundIf4, 10, {}}}));
         QCOMPARE(WakePlan::bindOptions(v6target, Os::MacOS), (QList<Opt>{Opt {Opt::Type::BoundIf6, 10, {}}}));
-        QCOMPARE(WakePlan::bindOptions(v4target, Os::Linux), (QList<Opt>{Opt {Opt::Type::BindToDevice, 0, QByteArray("en5")}}));
-        QCOMPARE(WakePlan::bindOptions(v6target, Os::Linux), (QList<Opt>{Opt {Opt::Type::BindToDevice, 0, QByteArray("en5")}}));
+        // Linux: SO_BINDTODEVICE first, IP(V6)_UNICAST_IF as the unprivileged fallback
+        QCOMPARE(WakePlan::bindOptions(v4target, Os::Linux),
+                 (QList<Opt>{Opt {Opt::Type::BindToDevice, 0, QByteArray("en5")}, Opt {Opt::Type::UnicastIf4, 10, {}}}));
+        QCOMPARE(WakePlan::bindOptions(v6target, Os::Linux),
+                 (QList<Opt>{Opt {Opt::Type::BindToDevice, 0, QByteArray("en5")}, Opt {Opt::Type::UnicastIf6, 10, {}}}));
         QCOMPARE(WakePlan::bindOptions(v4target, Os::Windows), (QList<Opt>{Opt {Opt::Type::UnicastIf4, 10, {}}}));
         QCOMPARE(WakePlan::bindOptions(v6target, Os::Windows), (QList<Opt>{Opt {Opt::Type::UnicastIf6, 10, {}}}));
         QVERIFY(WakePlan::bindOptions(v4target, Os::Other).isEmpty());
@@ -442,7 +557,10 @@ private slots:
         QVERIFY(WakePlan::bindOptions(noIndex, Os::Windows).isEmpty());
         WakePlan::Target longName = v4target;
         longName.nic = QStringLiteral("averyveryverylongname0");
+        QCOMPARE(WakePlan::bindOptions(longName, Os::Linux), (QList<Opt>{Opt {Opt::Type::UnicastIf4, 10, {}}}));
+        longName.nicIndex = 0;
         QVERIFY(WakePlan::bindOptions(longName, Os::Linux).isEmpty());
+        QCOMPARE(WakePlan::bindOptions(noIndex, Os::Linux), (QList<Opt>{Opt {Opt::Type::BindToDevice, 0, QByteArray("en5")}}));
 
         // bindToPlannedInterface() applies every option to the socket and fails closed
         QList<QPair<qintptr, Opt>> applied;
@@ -465,6 +583,26 @@ private slots:
         QVERIFY(!WakePlan::bindToPlannedInterface(42, noIndex, Os::MacOS, record(true)));     // unknown interface
         QVERIFY(applied.isEmpty());
 
+        // Linux before 5.7: SO_BINDTODEVICE fails with EPERM, IP_UNICAST_IF is used instead;
+        // the first accepted option wins, and if both fail nothing is sent
+        auto failFirst = [&applied](qintptr fd, const Opt& o) {
+            applied.append({fd, o});
+            return o.type != Opt::Type::BindToDevice;
+        };
+        QVERIFY(WakePlan::bindToPlannedInterface(7, v4target, Os::Linux, failFirst));
+        QCOMPARE(applied.size(), 2);
+        QCOMPARE(applied[0].second.type, Opt::Type::BindToDevice);
+        QCOMPARE(applied[1].second, (Opt {Opt::Type::UnicastIf4, 10, {}}));
+        applied.clear();
+        QVERIFY(WakePlan::bindToPlannedInterface(7, v6target, Os::Linux, record(true)));
+        QCOMPARE(applied.size(), 1); // SO_BINDTODEVICE accepted: no fallback
+        QCOMPARE(applied[0].second.type, Opt::Type::BindToDevice);
+        applied.clear();
+        QVERIFY(!WakePlan::bindToPlannedInterface(7, v6target, Os::Linux, record(false)));
+        QCOMPARE(applied.size(), 2);
+        QCOMPARE(applied[1].second, (Opt {Opt::Type::UnicastIf6, 10, {}}));
+        applied.clear();
+
 #ifdef Q_OS_DARWIN
         // The real option on this OS: IP_BOUND_IF / IPV6_BOUND_IF accept lo0 and refuse a
         // nonexistent interface index
@@ -475,11 +613,34 @@ private slots:
         QVERIFY(WakePlan::applyBindOption(s4.socketDescriptor(), Opt {Opt::Type::BoundIf4, static_cast<quint32>(lo0), {}}));
         QVERIFY(!WakePlan::applyBindOption(s4.socketDescriptor(), Opt {Opt::Type::BoundIf4, 0x7ffffff0u, {}}));
         QVERIFY(!WakePlan::applyBindOption(s4.socketDescriptor(), Opt {Opt::Type::BindToDevice, 0, QByteArray("lo0")}));
+        QVERIFY(!WakePlan::applyBindOption(s4.socketDescriptor(), Opt {Opt::Type::UnicastIf4, static_cast<quint32>(lo0), {}}));
         QUdpSocket s6;
         if (s6.bind(QHostAddress::LocalHostIPv6, 0)) {
             QVERIFY(WakePlan::applyBindOption(s6.socketDescriptor(), Opt {Opt::Type::BoundIf6, static_cast<quint32>(lo0), {}}));
         }
         QVERIFY(!WakePlan::applyBindOption(-1, Opt {Opt::Type::BoundIf4, static_cast<quint32>(lo0), {}}));
+#endif
+#ifdef Q_OS_LINUX
+        // The real options on Linux: SO_BINDTODEVICE (may need privilege before 5.7) and the
+        // IP(V6)_UNICAST_IF fallback accept lo and refuse a nonexistent index
+        const int lo = QNetworkInterface::interfaceIndexFromName(QStringLiteral("lo"));
+        QVERIFY(lo > 0);
+        QUdpSocket l4;
+        QVERIFY(l4.bind(QHostAddress::LocalHost, 0));
+        QVERIFY(WakePlan::applyBindOption(l4.socketDescriptor(), Opt {Opt::Type::UnicastIf4, static_cast<quint32>(lo), {}}));
+        QVERIFY(!WakePlan::applyBindOption(l4.socketDescriptor(), Opt {Opt::Type::UnicastIf4, 0x7ffffff0u, {}}));
+        QVERIFY(!WakePlan::applyBindOption(l4.socketDescriptor(), Opt {Opt::Type::BoundIf4, static_cast<quint32>(lo), {}}));
+        qInfo("SO_BINDTODEVICE(lo) as this user: %s",
+              WakePlan::applyBindOption(l4.socketDescriptor(), Opt {Opt::Type::BindToDevice, 0, QByteArray("lo")}) ? "accepted" : "refused");
+        QVERIFY(!WakePlan::applyBindOption(l4.socketDescriptor(), Opt {Opt::Type::BindToDevice, 0, QByteArray("nosuchif0")}));
+        WakePlan::Target loTarget {QHostAddress(QStringLiteral("127.0.0.1")), 0, QStringLiteral("lo"), lo, QHostAddress::LocalHost};
+        QUdpSocket l4b;
+        QVERIFY(l4b.bind(QHostAddress::LocalHost, 0));
+        QVERIFY(WakePlan::bindToPlannedInterface(l4b.socketDescriptor(), loTarget));
+        QUdpSocket l6;
+        if (l6.bind(QHostAddress::LocalHostIPv6, 0)) {
+            QVERIFY(WakePlan::applyBindOption(l6.socketDescriptor(), Opt {Opt::Type::UnicastIf6, static_cast<quint32>(lo), {}}));
+        }
 #endif
     }
 };
