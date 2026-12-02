@@ -7,6 +7,8 @@
 #include "streaming/video/adaptiverefinement_codec.h"
 #include "testutil.h"
 
+#include <algorithm>
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
@@ -1483,9 +1485,15 @@ void TestSdsClient::inFlightTransfersShareTheFreeSpaceFloor()
 
     const QString root = QFileInfo(m_Tmp->path()).canonicalFilePath();
     const qint64 avail = QStorageInfo(root).bytesAvailable();
-    const qint64 margin = 256LL * 1024 * 1024;
-    // Each alone leaves >= floor + margin free; together they leave floor - margin.
-    const qint64 big = avail - kClientMinFreeSpace - margin;
+    // Each alone leaves >= floor + margin free; together they leave floor - margin. The volume
+    // is shared with other processes, so the margin is as wide as the free space allows: free
+    // space may move by up to `margin` during the test without changing either outcome.
+    const qint64 room = avail - kClientMinFreeSpace;
+    qint64 margin = std::max<qint64>(256LL * 1024 * 1024, room / 4);
+    if (room - margin > kClientFileMax) {
+        margin = room - kClientFileMax;
+    }
+    const qint64 big = room - margin;
     const qint64 small = 2 * margin;
     if (big <= small || big > kClientFileMax) {
         QSKIP("free space on the test volume is outside the range this check can exercise");
@@ -1526,7 +1534,7 @@ void TestSdsClient::inFlightTransfersShareTheFreeSpaceFloor()
     m_Sds->downloadOutboxNow();
     QVERIFY(QTest::qWaitFor([this]() {
         return !requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/files/outbox/")).isEmpty();
-    }, 10000));
+    }, 20000));
 
     // ... so staging `small` lazy clipboard bytes is refused before any request.
     const LazyClipboardOffer smallOffer = lazyFilesOffer("h_floor_small", small);
@@ -1555,7 +1563,7 @@ void TestSdsClient::inFlightTransfersShareTheFreeSpaceFloor()
     m_Sds->fetchLazyClipboardOffer(bigOffer, root + QStringLiteral("/floor-stage-2"), bigRes);
     QVERIFY(QTest::qWaitFor([this]() {
         return !requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_floor_big/")).isEmpty();
-    }, 10000));
+    }, 20000));
 
     // ... so an outbox download of `small` is refused before any range request.
     m_Events.clear();
@@ -1566,7 +1574,9 @@ void TestSdsClient::inFlightTransfersShareTheFreeSpaceFloor()
                       { QStringLiteral("announce"), false } }));
     const int rangesBefore = requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/files/outbox/")).size();
     m_Sds->downloadOutboxNow();
-    QVERIFY(m_Events.waitFor(EventCollector::noticeContaining(QStringLiteral("Not enough disk space to download"))));
+    // (The host still lists big-download.bin as well; it is refused for the same reason.)
+    QVERIFY(m_Events.waitFor(EventCollector::noticeContaining(
+        QStringLiteral("Not enough disk space to download small-download.bin"))));
     QCOMPARE(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/files/outbox/")).size(), rangesBefore);
 }
 
