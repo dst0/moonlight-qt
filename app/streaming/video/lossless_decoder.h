@@ -17,7 +17,7 @@
 #define SDL_CODE_LOSSLESS_CURSOR 120
 
 class SdlInputHandler;
-struct SDL_Cursor;
+class LosslessSdlCursorSink;
 
 class LosslessVideoDecoder final : public IVideoDecoder, public Overlay::IOverlayRenderer
 {
@@ -39,6 +39,8 @@ public:
     bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;
     void notifyOverlayUpdated(Overlay::OverlayType type) override;
     void applyCursorOnMainThread(SdlInputHandler* input);
+    // Main thread, on every mouse motion inside the stream window (window coordinates).
+    void notifyPointerMoved(int x, int y);
 
 private:
     static int decodeThreadProc(void* context);
@@ -56,14 +58,8 @@ private:
     std::atomic_bool m_ReapplyCursor {false};
     std::atomic_bool m_RuntimeUseGpu {false};
     bool m_OverlayRegistered = false;
-    bool m_HasCursorPkt = false;
-    bool m_LastCursorConnected = false;
-    sds::lossless::cursor_packet_t m_LastCursorPkt {};
-    SDL_Cursor* m_ActiveCursor = nullptr;
-    sds::lossless::cursor_rate_gate_t m_CursorGate;
-    bool m_CursorDeferred = false;
-    std::int64_t m_CursorDeferredUntilMs = 0;
-    int m_CursorTimer = 0;
+    sds::lossless::cursor_controller_t m_CursorController;
+    std::unique_ptr<LosslessSdlCursorSink> m_CursorSink;
 
     std::atomic<std::uint64_t> m_ReceivedFrames {0};
     std::atomic<std::uint64_t> m_DecodedFrames {0};

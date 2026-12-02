@@ -6,8 +6,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <new>
+#include <string>
 #include <vector>
 
 #include "streaming/video/lossless_client.h"
@@ -1741,21 +1743,38 @@ private slots:
         r.bgra.clear();
         QVERIFY(!cursor_image_renderable(r));
 
-        // Scaled size and hotspot stay within MAX_CURSOR_DIM whatever the window size
+        // The drawn cursor stays within kMaxDrawnCursorDim (128) whatever the image and
+        // window size, keeping its aspect ratio
+        QCOMPARE(kMaxDrawnCursorDim, 128);
         cursor_geometry_t g;
+        QVERIFY(compute_cursor_geometry(c, 1920, 1080, 1920, 1080, g));
+        QCOMPARE(g.width, kMaxDrawnCursorDim);
+        QCOMPARE(g.height, kMaxDrawnCursorDim);
+        QCOMPARE(g.hot_x, kMaxDrawnCursorDim - 1);
+        QCOMPARE(g.hot_y, 0);
         QVERIFY(compute_cursor_geometry(c, 640, 360, 7680, 4320, g));
-        QCOMPARE(g.width, MAX_CURSOR_DIM);
-        QCOMPARE(g.height, MAX_CURSOR_DIM);
+        QCOMPARE(g.width, kMaxDrawnCursorDim);
+        QCOMPARE(g.height, kMaxDrawnCursorDim);
         QVERIFY(g.hot_x >= 0 && g.hot_x < g.width);
         QCOMPARE(g.hot_y, 0);
         QVERIFY(compute_cursor_geometry(c, 1, 1, 16384, 16384, g));
-        QCOMPARE(g.width, MAX_CURSOR_DIM);
+        QCOMPARE(g.width, kMaxDrawnCursorDim);
         QVERIFY(compute_cursor_geometry(c, 16384, 16384, 1, 1, g));
         QCOMPARE(g.width, 1);
         QCOMPARE(g.height, 1);
         QCOMPARE(g.hot_x, 0);
         QVERIFY(compute_cursor_geometry(c, 0, -5, 0, 0, g));
-        QVERIFY(g.width >= 1 && g.width <= MAX_CURSOR_DIM);
+        QVERIFY(g.width >= 1 && g.width <= kMaxDrawnCursorDim);
+        cursor_packet_t wide = c;
+        wide.height = 64;
+        wide.hot_x = 200;
+        wide.hot_y = 63;
+        wide.bgra.assign(static_cast<std::size_t>(wide.width) * wide.height * 4u, 0u);
+        QVERIFY(compute_cursor_geometry(wide, 1920, 1080, 1920, 1080, g));
+        QCOMPARE(g.width, 128);
+        QCOMPARE(g.height, 32);
+        QCOMPARE(g.hot_x, 100);
+        QCOMPARE(g.hot_y, 31);
         cursor_packet_t small = c;
         small.width = 32;
         small.height = 32;
@@ -1784,6 +1803,160 @@ private slots:
         }
         QVERIFY(applied <= kMaxCursorAppliesPerSecond + 1);
         QVERIFY(applied >= kMaxCursorAppliesPerSecond - 1);
+    }
+
+
+    void cursorControllerShowsOnlyBoundedImagesInsideTheWindow()
+    {
+        // LosslessVideoDecoder::applyCursorOnMainThread() and notifyPointerMoved() are thin SDL
+        // shims over cursor_controller_t; this drives the controller with a recording sink.
+        using namespace sds::lossless;
+        struct RecordingSink : cursor_sink_t
+        {
+            bool build_host_cursor(const cursor_packet_t& image, const cursor_geometry_t& geo) override
+            {
+                built.push_back(geo);
+                builtBytes.push_back(image.bgra.size());
+                return !failBuild;
+            }
+            void show_host_cursor() override { shown.push_back('H'); }
+            void show_hidden_cursor() override { shown.push_back('-'); }
+            void show_default_cursor() override { shown.push_back('D'); }
+            void release_cursors() override { shown.push_back('R'); }
+            void set_client_cursor_active(bool a) override { active = a; }
+            void schedule_apply(int delayMs) override { scheduled.push_back(delayMs); }
+
+            std::vector<cursor_geometry_t> built;
+            std::vector<std::size_t> builtBytes;
+            std::string shown;
+            std::vector<int> scheduled;
+            bool active = false;
+            bool failBuild = false;
+        };
+        auto shape = [](std::uint32_t serial, int w, int h, int hx, int hy) {
+            cursor_packet_t p;
+            p.flags = CURSOR_FLAG_VISIBLE | CURSOR_FLAG_SHAPE;
+            p.serial = serial;
+            p.width = static_cast<std::uint16_t>(w);
+            p.height = static_cast<std::uint16_t>(h);
+            p.hot_x = static_cast<std::uint16_t>(hx);
+            p.hot_y = static_cast<std::uint16_t>(hy);
+            p.bgra.assign(static_cast<std::size_t>(w) * h * 4u, 0x40u);
+            return p;
+        };
+        cursor_view_t view;
+        view.stream_w = view.video_w = view.window_w = 1280;
+        view.stream_h = view.video_h = view.window_h = 720;
+
+        RecordingSink sink;
+        cursor_controller_t ctl;
+        ctl.apply(0, view, true, 640, 360, sink);
+        QVERIFY(sink.shown.empty());                 // nothing from the host yet
+
+        // A 256x256 image is drawn at 128x128 and shown while it fits in the window
+        ctl.on_update(shape(1, 256, 256, 0, 0), true);
+        ctl.apply(1000, view, true, 640, 360, sink);
+        QCOMPARE(sink.built.size(), static_cast<std::size_t>(1));
+        QCOMPARE(sink.built[0].width, kMaxDrawnCursorDim);
+        QCOMPARE(sink.built[0].height, kMaxDrawnCursorDim);
+        QCOMPARE(sink.shown, std::string("H"));
+        QVERIFY(sink.active);
+        QCOMPARE(ctl.mode(), cursor_mode_e::host);
+
+        // Near the right or bottom edge (or past the top/left via the hotspot) the image
+        // would leave the window: the system arrow is shown, and the host image comes back
+        // without being rebuilt once it fits again
+        ctl.on_pointer_moved(1280 - 127, 100, 1280, 720, sink);
+        QCOMPARE(sink.shown, std::string("HD"));
+        ctl.on_pointer_moved(1280 - 128, 100, 1280, 720, sink);
+        QCOMPARE(sink.shown, std::string("HDH"));
+        ctl.on_pointer_moved(100, 720 - 100, 1280, 720, sink);
+        QCOMPARE(sink.shown, std::string("HDHD"));
+        ctl.on_pointer_moved(100, 100, 1280, 720, sink);
+        QCOMPARE(sink.shown, std::string("HDHDH"));
+        QCOMPARE(sink.built.size(), static_cast<std::size_t>(1));
+
+        // A shape applied while the pointer is already at the edge starts with the arrow;
+        // the hotspot counts (the image starts 32 points left of and 24 above the pointer)
+        ctl.on_update(shape(2, 64, 64, 32, 24), true);
+        ctl.apply(2000, view, true, 20, 300, sink);
+        QCOMPARE(sink.built.back().width, 64);
+        QCOMPARE(sink.shown.back(), 'D');
+        QCOMPARE(ctl.mode(), cursor_mode_e::fallback);
+        ctl.on_pointer_moved(32, 24, 1280, 720, sink);
+        QCOMPARE(sink.shown.back(), 'H');
+        ctl.on_pointer_moved(31, 24, 1280, 720, sink);
+        QCOMPARE(sink.shown.back(), 'D');
+        // Pointer outside the window: the image is shown (the OS only uses it inside)
+        ctl.on_update(shape(3, 16, 16, 0, 0), true);
+        ctl.apply(3000, view, false, -50, -50, sink);
+        QCOMPARE(sink.shown.back(), 'H');
+
+        // A position-only update with the same serial keeps the image. Updates are rate-gated:
+        // one 5 ms after the last apply is deferred (scheduled, not dropped), and the newest
+        // update is applied once the interval has passed
+        cursor_packet_t moveOnly;
+        moveOnly.flags = CURSOR_FLAG_VISIBLE;
+        moveOnly.serial = 3;
+        ctl.on_update(std::move(moveOnly), true);
+        ctl.apply(3005, view, true, 100, 100, sink);
+        QCOMPARE(sink.scheduled.size(), static_cast<std::size_t>(1));
+        QCOMPARE(sink.scheduled[0], kMinCursorApplyIntervalMs - 5 + 1);
+        const std::size_t builtBefore = sink.built.size();
+        ctl.on_update(shape(4, 32, 32, 1, 1), true);
+        ctl.apply(3008, view, true, 100, 100, sink);   // still inside the interval: one timer only
+        QCOMPARE(sink.scheduled.size(), static_cast<std::size_t>(1));
+        QCOMPARE(sink.built.size(), builtBefore);
+        ctl.apply(3016, view, true, 100, 100, sink);   // the timer's event
+        QCOMPARE(sink.built.size(), builtBefore + 1);
+        QCOMPARE(sink.built.back().width, 32);          // the newest update won
+        QCOMPARE(sink.builtBytes.back(), static_cast<std::size_t>(32 * 32 * 4));
+        ctl.apply(3100, view, true, 100, 100, sink);   // nothing new: nothing rebuilt
+        QCOMPARE(sink.built.size(), builtBefore + 1);
+
+        // An unusable image (hotspot outside, here forged past the parser) or a hidden pointer
+        // shows the invisible cursor and builds nothing
+        cursor_packet_t bad = shape(5, 16, 16, 0, 0);
+        bad.hot_x = 16;
+        ctl.on_update(std::move(bad), true);
+        ctl.apply(4000, view, true, 100, 100, sink);
+        QCOMPARE(sink.shown.back(), '-');
+        QCOMPARE(sink.built.size(), builtBefore + 1);
+        QCOMPARE(ctl.mode(), cursor_mode_e::hidden);
+        ctl.on_pointer_moved(1279, 719, 1280, 720, sink);  // no image: nothing to switch
+        QCOMPARE(sink.shown.back(), '-');
+
+        // A failed OS cursor build falls back to the system arrow
+        sink.failBuild = true;
+        ctl.on_update(shape(6, 8, 8, 0, 0), true);
+        ctl.apply(5000, view, true, 100, 100, sink);
+        QCOMPARE(sink.shown.back(), 'D');
+        QCOMPARE(ctl.mode(), cursor_mode_e::fallback);
+        ctl.on_pointer_moved(10, 10, 1280, 720, sink);
+        QCOMPARE(sink.shown.back(), 'D');
+        sink.failBuild = false;
+
+        // Disconnect: client cursor off, every OS cursor released
+        ctl.on_update(cursor_packet_t {}, false);
+        ctl.apply(6000, view, true, 100, 100, sink);
+        QCOMPARE(sink.shown.back(), 'R');
+        QVERIFY(!sink.active);
+        QCOMPARE(ctl.mode(), cursor_mode_e::none);
+        QVERIFY(!ctl.connected());
+
+        // Fit check itself
+        cursor_geometry_t g;
+        g.width = 10;
+        g.height = 10;
+        g.hot_x = 5;
+        g.hot_y = 5;
+        QVERIFY(cursor_fits_in_window(g, 5, 5, 10, 10));
+        QVERIFY(!cursor_fits_in_window(g, 4, 5, 10, 10));
+        QVERIFY(!cursor_fits_in_window(g, 6, 5, 10, 10));
+        QVERIFY(!cursor_fits_in_window(g, 5, 6, 10, 10));
+        QVERIFY(!cursor_fits_in_window(g, 5, 5, 0, 0));
+        QVERIFY(!cursor_fits_in_window(cursor_geometry_t {}, 5, 5, 100, 100));
+        QVERIFY(!cursor_fits_in_window(g, std::numeric_limits<int>::max(), 5, std::numeric_limits<int>::max(), 10));
     }
 
     void cpuEncoderBench()

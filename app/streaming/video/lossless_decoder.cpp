@@ -52,6 +52,148 @@ const char* hashAlgoLabel(sds::lossless::hash_algo_e algo)
 
 } // namespace
 
+// SDL side of the client cursor. Every image it receives has passed
+// cursor_image_renderable() and its geometry compute_cursor_geometry().
+class LosslessSdlCursorSink final : public sds::lossless::cursor_sink_t
+{
+public:
+    ~LosslessSdlCursorSink() override
+    {
+        release_cursors();
+    }
+
+    bool build_host_cursor(const sds::lossless::cursor_packet_t& image,
+                           const sds::lossless::cursor_geometry_t& geo) override
+    {
+        if (!sds::lossless::cursor_image_renderable(image) ||
+            geo.width < 1 || geo.width > sds::lossless::kMaxDrawnCursorDim ||
+            geo.height < 1 || geo.height > sds::lossless::kMaxDrawnCursorDim) {
+            return false;
+        }
+        // cursor_image_renderable(): bgra holds exactly srcW * srcH * 4 bytes
+        const int srcW = static_cast<int>(image.width);
+        const int srcH = static_cast<int>(image.height);
+        SDL_Surface* srcSurf = SDL_CreateRGBSurfaceWithFormatFrom(
+            const_cast<std::uint8_t*>(image.bgra.data()), srcW, srcH, 32, srcW * 4, SDL_PIXELFORMAT_BGRA32);
+        if (!srcSurf) {
+            return false;
+        }
+        SDL_Cursor* cursor = nullptr;
+        if (geo.width == srcW && geo.height == srcH) {
+            cursor = SDL_CreateColorCursor(srcSurf, geo.hot_x, geo.hot_y);
+        } else if (SDL_Surface* scaled = SDL_CreateRGBSurfaceWithFormat(0, geo.width, geo.height, 32, SDL_PIXELFORMAT_BGRA32)) {
+            SDL_SetSurfaceBlendMode(srcSurf, SDL_BLENDMODE_NONE);
+            if (SDL_BlitScaled(srcSurf, nullptr, scaled, nullptr) == 0) {
+                cursor = SDL_CreateColorCursor(scaled, geo.hot_x, geo.hot_y);
+            }
+            SDL_FreeSurface(scaled);
+        }
+        SDL_FreeSurface(srcSurf);
+        if (!cursor) {
+            return false;
+        }
+        if (m_Pending) {
+            SDL_FreeCursor(m_Pending);
+        }
+        m_Pending = cursor;
+        return true;
+    }
+
+    void show_host_cursor() override
+    {
+        SDL_Cursor* target = m_Pending ? m_Pending : m_Host;
+        if (!target) {
+            show_default_cursor();
+            return;
+        }
+        SDL_SetCursor(target);
+        promotePending();
+    }
+
+    void show_hidden_cursor() override
+    {
+        if (!m_Hidden) {
+            std::uint32_t emptyPx = 0u;
+            if (SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormatFrom(&emptyPx, 1, 1, 32, 4, SDL_PIXELFORMAT_BGRA32)) {
+                m_Hidden = SDL_CreateColorCursor(surf, 0, 0);
+                SDL_FreeSurface(surf);
+            }
+        }
+        if (m_Hidden) {
+            SDL_SetCursor(m_Hidden);
+        }
+    }
+
+    void show_default_cursor() override
+    {
+        if (SDL_WasInit(SDL_INIT_VIDEO)) {
+            SDL_SetCursor(SDL_GetDefaultCursor());
+        }
+        promotePending();
+    }
+
+    void release_cursors() override
+    {
+        if (m_Timer != 0) {
+            SDL_RemoveTimer(m_Timer);
+            m_Timer = 0;
+        }
+        if (SDL_WasInit(SDL_INIT_VIDEO)) {
+            SDL_SetCursor(SDL_GetDefaultCursor());
+        }
+        for (SDL_Cursor** c : {&m_Pending, &m_Host, &m_Hidden}) {
+            if (*c) {
+                SDL_FreeCursor(*c);
+                *c = nullptr;
+            }
+        }
+    }
+
+    void set_client_cursor_active(bool active) override
+    {
+        if (m_Input) {
+            m_Input->setClientSideCursorActive(active);
+        }
+    }
+
+    void schedule_apply(int delayMs) override
+    {
+        // The callback touches no decoder state, so it is safe even if it fires after the
+        // decoder is gone; the event is then a no-op.
+        m_Timer = SDL_AddTimer(static_cast<Uint32>(std::max(1, delayMs)), [](Uint32, void*) -> Uint32 {
+            SDL_Event event {};
+            event.type = SDL_USEREVENT;
+            event.user.code = SDL_CODE_LOSSLESS_CURSOR;
+            SDL_PushEvent(&event);
+            return 0;
+        }, nullptr);
+    }
+
+    void setInput(SdlInputHandler* input)
+    {
+        m_Input = input;
+    }
+
+private:
+    // The cursor just built replaces the previous host cursor once it is no longer current.
+    void promotePending()
+    {
+        if (m_Pending) {
+            if (m_Host) {
+                SDL_FreeCursor(m_Host);
+            }
+            m_Host = m_Pending;
+            m_Pending = nullptr;
+        }
+    }
+
+    SDL_Cursor* m_Pending = nullptr;
+    SDL_Cursor* m_Host = nullptr;
+    SDL_Cursor* m_Hidden = nullptr;
+    SDL_TimerID m_Timer = 0;
+    SdlInputHandler* m_Input = nullptr;
+};
+
 LosslessVideoDecoder::LosslessVideoDecoder() = default;
 
 LosslessVideoDecoder::~LosslessVideoDecoder()
@@ -76,16 +218,9 @@ LosslessVideoDecoder::~LosslessVideoDecoder()
         }
         m_OverlayRegistered = false;
     }
-    if (m_CursorTimer != 0) {
-        SDL_RemoveTimer(m_CursorTimer);
-        m_CursorTimer = 0;
-    }
-    if (m_ActiveCursor) {
-        if (SDL_WasInit(SDL_INIT_VIDEO)) {
-            SDL_SetCursor(SDL_GetDefaultCursor());
-        }
-        SDL_FreeCursor(m_ActiveCursor);
-        m_ActiveCursor = nullptr;
+    if (m_CursorSink) {
+        m_CursorSink->release_cursors();
+        m_CursorSink.reset();
     }
     m_Client.reset();
     m_Renderer.reset();
@@ -258,7 +393,7 @@ void LosslessVideoDecoder::setHdrMode(bool)
 bool LosslessVideoDecoder::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info)
 {
     if (info && (info->stateChangeFlags & WINDOW_STATE_CHANGE_SIZE) &&
-        m_Params.losslessClientCursor && m_HasCursorPkt && m_LastCursorConnected) {
+        m_Params.losslessClientCursor && m_CursorController.connected()) {
         m_ReapplyCursor.store(true, std::memory_order_release);
         if (!m_CursorPending.exchange(true, std::memory_order_acq_rel)) {
             SDL_Event event {};
@@ -279,143 +414,53 @@ void LosslessVideoDecoder::applyCursorOnMainThread(SdlInputHandler* input)
     if (!m_Params.losslessClientCursor || !m_Client) {
         return;
     }
+    if (!m_CursorSink) {
+        m_CursorSink = std::make_unique<LosslessSdlCursorSink>();
+    }
+    m_CursorSink->setInput(input);
 
+    // All policy (latest update wins, render-time validation, 128-point cap, window fit,
+    // 16 ms gate) lives in sds::lossless::cursor_controller_t.
     sds::lossless::cursor_packet_t latest {};
     bool connected = false;
-    bool updated = false;
     while (m_Client->popLatestCursor(latest, connected)) {
-        if (connected &&
-            (latest.flags & sds::lossless::CURSOR_FLAG_SHAPE) == 0 &&
-            (latest.flags & sds::lossless::CURSOR_FLAG_VISIBLE) != 0 &&
-            latest.serial == m_LastCursorPkt.serial &&
-            !m_LastCursorPkt.bgra.empty()) {
-            latest.width = m_LastCursorPkt.width;
-            latest.height = m_LastCursorPkt.height;
-            latest.hot_x = m_LastCursorPkt.hot_x;
-            latest.hot_y = m_LastCursorPkt.hot_y;
-            latest.bgra = std::move(m_LastCursorPkt.bgra);
-        }
-        m_LastCursorPkt = std::move(latest);
-        m_LastCursorConnected = connected;
-        m_HasCursorPkt = true;
-        updated = true;
+        m_CursorController.on_update(std::move(latest), connected);
+        latest = {};
+    }
+    if (m_ReapplyCursor.exchange(false, std::memory_order_acq_rel)) {
+        m_CursorController.request_reapply();
     }
 
-    const bool reapply = m_ReapplyCursor.exchange(false, std::memory_order_acq_rel);
-    const bool deferred = m_CursorDeferred;
-    if (!updated && !reapply && !deferred) {
+    sds::lossless::cursor_view_t view;
+    view.window_w = m_Params.width;
+    view.window_h = m_Params.height;
+    if (m_Params.window) {
+        SDL_GetWindowSize(m_Params.window, &view.window_w, &view.window_h);
+    }
+    view.stream_w = std::max(1, m_StreamWidth.load(std::memory_order_acquire));
+    view.stream_h = std::max(1, m_StreamHeight.load(std::memory_order_acquire));
+    SDL_Rect src {0, 0, view.stream_w, view.stream_h};
+    SDL_Rect dst {0, 0, std::max(1, view.window_w), std::max(1, view.window_h)};
+    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+    view.video_w = dst.w;
+    view.video_h = dst.h;
+
+    int px = 0;
+    int py = 0;
+    SDL_GetMouseState(&px, &py);
+    const bool pointerKnown = m_Params.window != nullptr && SDL_GetMouseFocus() == m_Params.window;
+    m_CursorController.apply(static_cast<std::int64_t>(SDL_GetTicks()), view, pointerKnown, px, py, *m_CursorSink);
+}
+
+void LosslessVideoDecoder::notifyPointerMoved(int x, int y)
+{
+    if (!m_CursorSink || !m_Params.window) {
         return;
     }
-    if (!m_HasCursorPkt) {
-        return;
-    }
-
-    if (!m_LastCursorConnected) {
-        m_CursorDeferred = false;
-        m_CursorGate.reset();
-        if (input) {
-            input->setClientSideCursorActive(false);
-        }
-        if (m_ActiveCursor) {
-            if (SDL_WasInit(SDL_INIT_VIDEO)) {
-                SDL_SetCursor(SDL_GetDefaultCursor());
-            }
-            SDL_FreeCursor(m_ActiveCursor);
-            m_ActiveCursor = nullptr;
-        }
-        return;
-    }
-
-    // The host decides how often cursor updates arrive; creating OS cursors is bounded here.
-    // A throttled update is applied by a later event (the newest one wins), never dropped.
-    const std::int64_t nowMs = static_cast<std::int64_t>(SDL_GetTicks());
-    const int waitMs = m_CursorGate.admit(nowMs);
-    if (waitMs > 0) {
-        // One timer per deferral; re-armed if the previous one already fired without the
-        // update being applied.
-        if (!m_CursorDeferred || nowMs >= m_CursorDeferredUntilMs) {
-            m_CursorDeferred = true;
-            m_CursorDeferredUntilMs = nowMs + waitMs;
-            // The callback touches no decoder state, so it is safe even if it fires after
-            // this decoder is gone; the event is then a no-op.
-            m_CursorTimer = SDL_AddTimer(static_cast<Uint32>(waitMs + 1), [](Uint32, void*) -> Uint32 {
-                SDL_Event event {};
-                event.type = SDL_USEREVENT;
-                event.user.code = SDL_CODE_LOSSLESS_CURSOR;
-                SDL_PushEvent(&event);
-                return 0;
-            }, nullptr);
-            if (m_CursorTimer == 0) {
-                m_CursorDeferred = false;
-            }
-        }
-        return;
-    }
-    m_CursorDeferred = false;
-    m_CursorTimer = 0;
-
-    // Never trust host sizes when building the OS cursor: re-validate the image and clamp the
-    // scaled size and hotspot (sds::lossless::compute_cursor_geometry).
-    sds::lossless::cursor_geometry_t geo {};
-    bool visible = false;
-    if (sds::lossless::cursor_image_renderable(m_LastCursorPkt)) {
-        int winW = m_Params.width;
-        int winH = m_Params.height;
-        if (m_Params.window) {
-            SDL_GetWindowSize(m_Params.window, &winW, &winH);
-        }
-        const int streamW = std::max(1, m_StreamWidth.load(std::memory_order_acquire));
-        const int streamH = std::max(1, m_StreamHeight.load(std::memory_order_acquire));
-        SDL_Rect src {0, 0, streamW, streamH};
-        SDL_Rect dst {0, 0, std::max(1, winW), std::max(1, winH)};
-        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
-        visible = sds::lossless::compute_cursor_geometry(m_LastCursorPkt, streamW, streamH, dst.w, dst.h, geo);
-    }
-
-    SDL_Cursor* nextCursor = nullptr;
-    if (!visible) {
-        std::uint32_t emptyPx = 0u;
-        SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormatFrom(
-            &emptyPx, 1, 1, 32, 4, SDL_PIXELFORMAT_BGRA32);
-        if (surf) {
-            nextCursor = SDL_CreateColorCursor(surf, 0, 0);
-            SDL_FreeSurface(surf);
-        }
-    } else {
-        // cursor_image_renderable(): bgra holds exactly srcW * srcH * 4 bytes
-        const int srcW = static_cast<int>(m_LastCursorPkt.width);
-        const int srcH = static_cast<int>(m_LastCursorPkt.height);
-        SDL_Surface* srcSurf = SDL_CreateRGBSurfaceWithFormatFrom(
-            const_cast<std::uint8_t*>(m_LastCursorPkt.bgra.data()),
-            srcW, srcH, 32, srcW * 4, SDL_PIXELFORMAT_BGRA32);
-        if (srcSurf) {
-            if (geo.width == srcW && geo.height == srcH) {
-                nextCursor = SDL_CreateColorCursor(srcSurf, geo.hot_x, geo.hot_y);
-            } else {
-                SDL_Surface* scaledSurf = SDL_CreateRGBSurfaceWithFormat(
-                    0, geo.width, geo.height, 32, SDL_PIXELFORMAT_BGRA32);
-                if (scaledSurf) {
-                    SDL_SetSurfaceBlendMode(srcSurf, SDL_BLENDMODE_NONE);
-                    if (SDL_BlitScaled(srcSurf, nullptr, scaledSurf, nullptr) == 0) {
-                        nextCursor = SDL_CreateColorCursor(scaledSurf, geo.hot_x, geo.hot_y);
-                    }
-                    SDL_FreeSurface(scaledSurf);
-                }
-            }
-            SDL_FreeSurface(srcSurf);
-        }
-    }
-
-    if (nextCursor) {
-        SDL_SetCursor(nextCursor);
-        if (m_ActiveCursor) {
-            SDL_FreeCursor(m_ActiveCursor);
-        }
-        m_ActiveCursor = nextCursor;
-        if (input) {
-            input->setClientSideCursorActive(true);
-        }
-    }
+    int winW = 0;
+    int winH = 0;
+    SDL_GetWindowSize(m_Params.window, &winW, &winH);
+    m_CursorController.on_pointer_moved(x, y, winW, winH, *m_CursorSink);
 }
 
 void LosslessVideoDecoder::notifyOverlayUpdated(Overlay::OverlayType type)

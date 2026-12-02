@@ -2913,6 +2913,10 @@ void Session::exec()
             break;
         case SDL_MOUSEMOTION:
             m_InputHandler->handleMouseMotionEvent(&event.motion);
+            if (auto* losslessDec = dynamic_cast<LosslessVideoDecoder*>(m_VideoDecoder)) {
+                // A host cursor image is shown only while it fits inside the window
+                losslessDec->notifyPointerMoved(event.motion.x, event.motion.y);
+            }
             break;
         case SDL_MOUSEWHEEL:
             m_InputHandler->handleMouseWheelEvent(&event.wheel);
