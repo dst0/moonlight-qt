@@ -206,6 +206,7 @@ SOURCES += \
     streaming/video/adaptiverefinement_codec.cpp \
     streaming/video/packed444.cpp \
     path.cpp \
+    startuphardening.cpp \
     settings/mappingmanager.cpp \
     gui/sdlgamepadkeynavigation.cpp \
     streaming/video/overlaymanager.cpp \
@@ -249,6 +250,7 @@ HEADERS += \
     streaming/bandwidth.h \
     streaming/streamutils.h \
     path.h \
+    startuphardening.h \
     settings/mappingmanager.h \
     gui/sdlgamepadkeynavigation.h \
     streaming/video/overlaymanager.h \

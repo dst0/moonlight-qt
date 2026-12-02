@@ -48,6 +48,7 @@
 #include "cli/pair.h"
 #include "cli/commandlineparser.h"
 #include "path.h"
+#include "startuphardening.h"
 #include "utils.h"
 #include "gui/computermodel.h"
 #include "gui/appmodel.h"
@@ -427,6 +428,11 @@ void configureSignalHandlers()
 
 int main(int argc, char *argv[])
 {
+    // Before Qt, SDL or OpenSSL do anything: drop environment variables that could make them
+    // load foreign code, and stop every libcrypto from ever reading an OpenSSL config file.
+    StartupHardening::scrubEnvironment();
+    StartupHardening::lockDownOpenSsl();
+
     SDL_SetMainReady();
 
     // Set the app version for the QCommandLineParser's showVersion() command
@@ -768,6 +774,10 @@ int main(int argc, char *argv[])
     }
 
     QGuiApplication app(argc, argv);
+
+    // Plugins only from the bundle's PlugIns folder (qt.conf already keeps Qt's own prefix
+    // inside the bundle; this also drops the executable folder and any other search path)
+    StartupHardening::restrictLibraryPaths();
 
 #ifdef Q_OS_DARWIN
     // macOS defaults "Keyboard navigation" to text fields and lists only, which
