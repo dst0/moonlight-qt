@@ -24,6 +24,31 @@ extern "C" {
     #include <libavutil/pixdesc.h>
 }
 
+namespace {
+
+inline MTLStorageMode preferredTextureStorageMode(id<MTLDevice> dev)
+{
+#if defined(__x86_64__)
+    return (dev && dev.hasUnifiedMemory) ? MTLStorageModeShared : MTLStorageModeManaged;
+#else
+    (void)dev;
+    return MTLStorageModeShared;
+#endif
+}
+
+inline MTLResourceOptions preferredBufferStorageOptions(id<MTLDevice> dev)
+{
+#if defined(__x86_64__)
+    return MTLCPUCacheModeWriteCombined |
+           ((dev && dev.hasUnifiedMemory) ? MTLResourceStorageModeShared : MTLResourceStorageModeManaged);
+#else
+    (void)dev;
+    return MTLCPUCacheModeWriteCombined | MTLResourceStorageModeShared;
+#endif
+}
+
+} // namespace
+
 struct CscParams
 {
     simd_half3x3 matrix;
@@ -249,7 +274,7 @@ public:
         };
 
         [m_VideoVertexBuffer release];
-        auto bufferOptions = MTLCPUCacheModeWriteCombined | MTLResourceStorageModeManaged;
+        auto bufferOptions = preferredBufferStorageOptions(m_MetalLayer.device);
         m_VideoVertexBuffer = [m_MetalLayer.device newBufferWithBytes:verts length:sizeof(verts) options:bufferOptions];
         if (!m_VideoVertexBuffer) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -437,7 +462,7 @@ public:
 
         // Create the new colorspace parameter buffer for our fragment shader
         [m_CscParamsBuffer release];
-        auto bufferOptions = MTLCPUCacheModeWriteCombined | MTLResourceStorageModeManaged;
+        auto bufferOptions = preferredBufferStorageOptions(m_MetalLayer.device);
         m_CscParamsBuffer = [m_MetalLayer.device newBufferWithBytes:(void*)&paramBuffer length:sizeof(paramBuffer) options:bufferOptions];
         if (!m_CscParamsBuffer) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -521,7 +546,7 @@ public:
                                                                              height:planeHeight
                                                                           mipmapped:NO];
             texDesc.cpuCacheMode = MTLCPUCacheModeWriteCombined;
-            texDesc.storageMode = MTLStorageModeManaged;
+            texDesc.storageMode = preferredTextureStorageMode(m_MetalLayer.device);
             texDesc.usage = MTLTextureUsageShaderRead;
 
             m_SwMappingTextures[planeIndex] = [m_MetalLayer.device newTextureWithDescriptor:texDesc];
@@ -640,8 +665,7 @@ public:
         if (!m_MetalLayer || !m_MetalLayer.device) {
             return false;
         }
-        const MTLStorageMode storageMode =
-            m_MetalLayer.device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+        const MTLStorageMode storageMode = preferredTextureStorageMode(m_MetalLayer.device);
 
         if (!m_FallbackRefTex) {
             auto refDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -702,8 +726,7 @@ public:
         m_RefTexWidth = 0;
         m_RefTexHeight = 0;
 
-        const MTLStorageMode storageMode =
-            m_MetalLayer.device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+        const MTLStorageMode storageMode = preferredTextureStorageMode(m_MetalLayer.device);
 
         auto refDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                           width:(NSUInteger)width
@@ -1315,7 +1338,7 @@ public:
                                                                          height:newSurface->h
                                                                       mipmapped:NO];
         texDesc.cpuCacheMode = MTLCPUCacheModeWriteCombined;
-        texDesc.storageMode = MTLStorageModeManaged;
+        texDesc.storageMode = preferredTextureStorageMode(m_MetalLayer.device);
         texDesc.usage = MTLTextureUsageShaderRead;
         auto newTexture = [m_MetalLayer.device newTextureWithDescriptor:texDesc];
 

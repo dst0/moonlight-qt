@@ -477,15 +477,17 @@ NvHTTP::openConnectionToString(QUrl baseUrl,
     QNetworkReply* reply = openConnection(baseUrl, command, arguments, timeoutMs, logLevel);
     QString ret;
 
-    QTextStream stream(reply);
+    if (reply->isOpen()) {
+        QTextStream stream(reply);
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    stream.setEncoding(QStringConverter::Utf8);
+        stream.setEncoding(QStringConverter::Utf8);
 #else
-    stream.setCodec("UTF-8");
+        stream.setCodec("UTF-8");
 #endif
 
-    ret = stream.readAll();
+        ret = stream.readAll();
+    }
     delete reply;
 
     return ret;

@@ -14,6 +14,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSslServer>
 #include <QSslSocket>
 #include <QTemporaryDir>
@@ -1007,6 +1008,8 @@ void TestSdsClient::streamEndedStopsClient()
 
 void TestSdsClient::pinningRejectsWrongServerCert()
 {
+    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:.*valid hosts")));
+    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:.*self-signed")));
     // The host presents a different certificate than the one pinned at pairing
     QVERIFY(startMock(m_ServerB, m_Client));
     startClient();
@@ -1449,6 +1452,8 @@ void TestSdsClient::tileRefinementLongPollOverPinnedMtls()
     QCOMPARE(rgba[(10 * 64 + 10) * 4 + 2], std::uint8_t(48));
 
     // 2. Wrong pinned server cert must NOT receive any HTTP request or deliver any tiles
+    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:.*valid hosts")));
+    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:.*self-signed")));
     server.close();
     int badHttpRequests = 0;
     QSslServer badServer;

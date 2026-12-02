@@ -894,7 +894,11 @@ void LosslessMetalRenderer::renderThreadLoop()
                                                                                                 width:static_cast<NSUInteger>(surf->w)
                                                                                                height:static_cast<NSUInteger>(surf->h)
                                                                                             mipmapped:NO];
+#if defined(__x86_64__)
                 td.storageMode = m_Impl->unifiedMem ? MTLStorageModeShared : MTLStorageModeManaged;
+#else
+                td.storageMode = MTLStorageModeShared;
+#endif
                 td.usage = MTLTextureUsageShaderRead;
                 m_Impl->overlayTex[i] = [m_Impl->device newTextureWithDescriptor:td];
                 if (m_Impl->overlayTex[i]) {

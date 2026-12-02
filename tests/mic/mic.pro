@@ -16,7 +16,9 @@ COMMONC_DIR = $$clean_path($$PWD/../../moonlight-common-c/moonlight-common-c)
 INCLUDEPATH += $$APP_DIR $$COMMONC_DIR/src $$COMMONC_DIR/enet/include
 DEFINES += HAS_SOCKLEN_T
 # moonlight-common-c builds with -Wno-unused-parameter
-QMAKE_CFLAGS += -Wno-unused-parameter
+*-g++|*-clang* {
+    QMAKE_CFLAGS_WARN_ON += -Wno-unused-parameter
+}
 
 CONFIG += link_pkgconfig
 PKGCONFIG += openssl opus

@@ -220,7 +220,12 @@ bool renderRefinedShaderOnGpu(bool biplanar,
         }
     }
 
-    auto makeTex = [&](MTLPixelFormat fmt, int w, int h, MTLTextureUsage usage, MTLStorageMode mode = MTLStorageModeManaged) -> id<MTLTexture> {
+#if defined(__x86_64__)
+    const MTLStorageMode defaultStorage = device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+#else
+    const MTLStorageMode defaultStorage = MTLStorageModeShared;
+#endif
+    auto makeTex = [&](MTLPixelFormat fmt, int w, int h, MTLTextureUsage usage, MTLStorageMode mode = defaultStorage) -> id<MTLTexture> {
         auto* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
         d.storageMode = mode;
         d.usage = usage;
@@ -346,9 +351,13 @@ bool renderRefinedShaderOnGpu(bool biplanar,
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
 
-    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-    [blit synchronizeResource:outTex];
-    [blit endEncoding];
+#if defined(__x86_64__)
+    if (defaultStorage == MTLStorageModeManaged) {
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        [blit synchronizeResource:outTex];
+        [blit endEncoding];
+    }
+#endif
     [cmd commit];
     [cmd waitUntilCompleted];
 

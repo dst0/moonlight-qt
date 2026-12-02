@@ -62,8 +62,12 @@ public:
         }
 
         if (m_DisplayLink != nullptr) {
+            // CVDisplayLink is retained for background-thread vsync signaling in this legacy fallback renderer.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
             CVDisplayLinkStop(m_DisplayLink);
             CVDisplayLinkRelease(m_DisplayLink);
+#pragma clang diagnostic pop
         }
 
         if (m_VsyncPassed != nullptr) {
@@ -130,6 +134,9 @@ public:
 
     bool initializeVsyncCallback(SDL_SysWMinfo* info)
     {
+        // CVDisplayLink is retained for background-thread vsync signaling in this legacy fallback renderer.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         NSScreen* screen = [info->info.cocoa.window screen];
         CVReturn status;
         if (screen == nullptr) {
@@ -169,6 +176,7 @@ public:
         m_VsyncPassed = SDL_CreateCond();
 
         status = CVDisplayLinkStart(m_DisplayLink);
+#pragma clang diagnostic pop
         if (status != kCVReturnSuccess) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "CVDisplayLinkStart() failed: %d",
@@ -198,7 +206,16 @@ public:
         OSStatus status;
         CVPixelBufferRef pixBuf = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
 
-        if (m_DisplayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        AVQueuedSampleBufferRenderingStatus layerStatus;
+        if (@available(macOS 14.0, *)) {
+            layerStatus = m_DisplayLayer.sampleBufferRenderer.status;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            layerStatus = m_DisplayLayer.status;
+#pragma clang diagnostic pop
+        }
+        if (layerStatus == AVQueuedSampleBufferRenderingStatusFailed) {
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                         "Resetting failed AVSampleBufferDisplay layer");
 
@@ -297,7 +314,14 @@ public:
             return;
         }
 
-        [m_DisplayLayer enqueueSampleBuffer:sampleBuffer];
+        if (@available(macOS 14.0, *)) {
+            [m_DisplayLayer.sampleBufferRenderer enqueueSampleBuffer:sampleBuffer];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [m_DisplayLayer enqueueSampleBuffer:sampleBuffer];
+#pragma clang diagnostic pop
+        }
 
         CFRelease(sampleBuffer);
     }}

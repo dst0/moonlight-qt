@@ -2,6 +2,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkProxy>
 #include <QNetworkReply>
+#include <QRegularExpression>
 #include <QSslEllipticCurve>
 #include <QSslServer>
 #include <QSslSocket>
@@ -100,7 +101,7 @@ FetchResult fetch(quint16 port, const QSslConfiguration& config, const QSslCerti
     QSignalSpy finishedSpy(reply, &QNetworkReply::finished);
     result.finished = reply->isFinished() || finishedSpy.wait(15000);
     result.error = reply->error();
-    result.body = reply->readAll();
+    result.body = reply->isOpen() ? reply->readAll() : QByteArray();
     result.rejectedByPin = CertPinning::wasRejected(reply);
     result.peerMatchesPin = CertPinning::matchesPinned(checkPin, reply->sslConfiguration().peerCertificate());
     delete reply;
@@ -223,6 +224,8 @@ private slots:
 
     void otherSelfSignedHostIsRejectedBeforeRequest()
     {
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:.*valid hosts")));
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:.*self-signed")));
         TlsTestServer server(m_Other);
         QVERIFY(server.listening);
 
@@ -254,6 +257,7 @@ private slots:
 
     void caSignedHostIsRejectedByPin()
     {
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:.*root certificate")));
         TlsTestServer server(m_CaSigned, &m_Ca);
         QVERIFY(server.listening);
 
@@ -289,6 +293,7 @@ private slots:
     // peer is not the pinned host, so the reply must be aborted before the request is sent.
     void encryptedHookAbortsBeforeRequest()
     {
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Host certificate does not match the pinned certificate")));
         TlsTestServer server(m_CaSigned);
         QVERIFY(server.listening);
 

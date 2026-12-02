@@ -1,4 +1,5 @@
 #include <QtTest>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <stdexcept>
@@ -317,6 +318,7 @@ private slots:
 
     void missingMatchingKeyPreservesTheExistingPairingIdentity()
     {
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("The plaintext private key in settings does not match the certificate")));
         Identity identity = makeForeignIdentity();
         {
             QSettings settings(settingsPath(), QSettings::IniFormat);
@@ -326,19 +328,20 @@ private slots:
 
         {
             QSettings settings(settingsPath(), QSettings::IniFormat);
-            QVERIFY_EXCEPTION_THROWN(IdentityManager(settings, m_Service), std::runtime_error);
+            QVERIFY_THROWS_EXCEPTION(std::runtime_error, IdentityManager(settings, m_Service));
             QCOMPARE(settings.value("certificate").toByteArray(), identity.cert);
         }
     }
 
     void keychainKeyWithoutCertificateIsPreservedForRecovery()
     {
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("The private key in the macOS Keychain does not match the certificate")));
         Identity orphan = makeForeignIdentity();
         writeItem(m_Service, orphan.key);
 
         {
             QSettings settings(settingsPath(), QSettings::IniFormat);
-            QVERIFY_EXCEPTION_THROWN(IdentityManager(settings, m_Service), std::runtime_error);
+            QVERIFY_THROWS_EXCEPTION(std::runtime_error, IdentityManager(settings, m_Service));
             QVERIFY(!settings.contains("certificate"));
         }
 
