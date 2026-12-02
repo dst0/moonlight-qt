@@ -263,6 +263,7 @@ SOURCES += \
     streaming/sds/fileclipboard.cpp \
     streaming/sds/filesanitize.cpp \
     streaming/sds/sdscontroller.cpp \
+    streaming/sds/sdsfilepicker.cpp \
     streaming/sds/sdssession.cpp
 HEADERS += \
     backend/sdsclient.h \
@@ -271,6 +272,7 @@ HEADERS += \
     streaming/sds/fileclipboard.h \
     streaming/sds/filesanitize.h \
     streaming/sds/sdscontroller.h \
+    streaming/sds/sdsfilepicker.h \
     streaming/sds/sdssession.h \
     streaming/sds/sdstypes.h
 macx {

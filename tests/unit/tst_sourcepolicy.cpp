@@ -903,6 +903,35 @@ private slots:
         }
         QCOMPARE(accepted, (QList<bool>{false, true, true, true, false, false, false, false, false, false}));
     }
+
+    void cursorAndPickerShimsUseTheTestedPolicies()
+    {
+        // The SDL/Session code that cannot run in unit tests must go through the policies the
+        // tests drive: Sds::FilePickerGate (tst_filepicker) and
+        // sds::lossless::cursor_controller_t (test_lossless_codec).
+        const QString session = stripComments(readFile(sourceRoot() + QStringLiteral("/app/streaming/session.cpp")));
+        QVERIFY(!session.isEmpty());
+        const qsizetype sendFn = session.indexOf(QStringLiteral("void Session::sendFilesToHost("));
+        QVERIFY(sendFn >= 0);
+        const qsizetype take = session.indexOf(QStringLiteral("m_SdsFilePicker.takeSelection("), sendFn);
+        const qsizetype send = session.indexOf(QStringLiteral("m_Sds->sendFiles("), sendFn);
+        QVERIFY(take > sendFn && send > take);
+        QCOMPARE(session.count(QStringLiteral("->sendFiles(")), 1);
+
+        const QString decoder = stripComments(readFile(sourceRoot() + QStringLiteral("/app/streaming/video/lossless_decoder.cpp")));
+        QVERIFY(!decoder.isEmpty());
+        QVERIFY(decoder.contains(QStringLiteral("m_CursorController.apply(")));
+        QVERIFY(decoder.contains(QStringLiteral("m_CursorController.on_pointer_moved(")));
+        QVERIFY(decoder.contains(QStringLiteral("m_CursorController.on_update(")));
+        // OS cursors from host images are created only by the sink, after the render-time check
+        const qsizetype sink = decoder.indexOf(QStringLiteral("class LosslessSdlCursorSink"));
+        const qsizetype sinkEnd = decoder.indexOf(QStringLiteral("\n};"), sink);
+        QVERIFY(sink >= 0 && sinkEnd > sink);
+        const QString sinkBody = decoder.mid(sink, sinkEnd - sink);
+        QVERIFY(sinkBody.contains(QStringLiteral("cursor_image_renderable(image)")));
+        QCOMPARE(decoder.count(QStringLiteral("SDL_CreateColorCursor(")), sinkBody.count(QStringLiteral("SDL_CreateColorCursor(")));
+        QVERIFY(session.contains(QStringLiteral("notifyPointerMoved(event.motion.x, event.motion.y)")));
+    }
 };
 
 int runSourcePolicyTests(int argc, char** argv)

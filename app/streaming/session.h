@@ -17,6 +17,7 @@
 #include "video/packed444.h"
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
+#include "sds/sdsfilepicker.h"
 
 class SdsSession;
 
@@ -338,7 +339,7 @@ private:
 
     // secure-desktop-stream: clipboard and file transfer, valid only inside exec()'s SDL loop
     SdsSession* m_Sds = nullptr;
-    bool m_SdsFilePickerActive = false;
+    Sds::FilePickerGate m_SdsFilePicker;
     bool m_DropBatchActive = false;
     QStringList m_PendingDropFiles;
     // secure-desktop-stream: microphone passthrough, alive between connection start and cleanup
