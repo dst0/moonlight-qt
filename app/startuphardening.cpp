@@ -138,7 +138,10 @@ int StartupHardening::lockDownOpenSsl()
         }
         const char* base = std::strrchr(path, '/');
         base = base != nullptr ? base + 1 : path;
-        if (std::strncmp(base, "libcrypto", 9) != 0) {
+        // The system's own libcrypto (LibreSSL in /usr/lib, used by Apple frameworks) only
+        // reads root-owned configuration; leave it alone.
+        if (std::strncmp(base, "libcrypto", 9) != 0 ||
+                std::strncmp(path, "/usr/lib/", 9) == 0 || std::strncmp(path, "/System/", 8) == 0) {
             continue;
         }
         void* handle = dlopen(path, RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL);
