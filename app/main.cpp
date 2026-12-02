@@ -432,10 +432,11 @@ void configureSignalHandlers()
 int main(int argc, char *argv[])
 {
 #ifdef Q_OS_DARWIN
-    // The bundle launcher (Contents/MacOS/Moonlight) already started this binary with an
-    // allowlisted environment. Second layer, macOS bundle only, before Qt, SDL or OpenSSL do
+    // macOS bundle only (it needs disable-library-validation), before Qt, SDL or OpenSSL do
     // anything: drop environment variables that could make them load foreign code, and stop
-    // every libcrypto from ever reading an OpenSSL config file.
+    // every libcrypto from ever reading an OpenSSL config file. The one variable read before
+    // main() (SDL3_DYNAMIC_API, from sdl2-compat's constructor) is removed at its source: the
+    // bundled SDL3 is built with the dynamic API compiled out (tools/build-client-mac.sh).
     if (StartupHardening::runningFromMacBundle()) {
         StartupHardening::scrubEnvironment();
         StartupHardening::lockDownOpenSsl();

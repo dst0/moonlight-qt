@@ -675,8 +675,8 @@ private slots:
         QVERIFY(mainAt > 0);
         const qsizetype bodyAt = mainCpp.indexOf(QLatin1Char('{'), mainAt) + 1;
         const QString body = mainCpp.mid(bodyAt);
-        // Second layer behind the bundle launcher, macOS bundle only (on other platforms the
-        // scrub would break legitimate setups)
+        // macOS bundle only: there the bundle needs disable-library-validation; on other
+        // platforms the scrub would break legitimate setups
         static const QRegularExpression firstTwo(QStringLiteral(
             "^\\s*#ifdef Q_OS_DARWIN\\s*if \\(StartupHardening::runningFromMacBundle\\(\\)\\) \\{"
             "\\s*StartupHardening::scrubEnvironment\\(\\);\\s*StartupHardening::lockDownOpenSsl\\(\\);"
@@ -696,12 +696,6 @@ private slots:
         const qsizetype shaderCache = body.indexOf(QStringLiteral("QCoreApplication::setAttribute(Qt::AA_DisableShaderDiskCache);"));
         QVERIFY2(metal > 0 && metal < app, "Qt Quick must be pinned to Metal before the QGuiApplication");
         QVERIFY2(shaderCache > 0 && shaderCache < app, "AA_DisableShaderDiskCache must be set before the QGuiApplication");
-
-        // The bundle launcher only uses libSystem headers and its allowlist
-        const QString launcher = stripComments(readFile(sourceRoot() + QStringLiteral("/app/deploy/mac/launcher.c")));
-        QVERIFY(launcher.contains(QStringLiteral("execve(target, argv, (char* const*)env);")));
-        static const QRegularExpression localInclude(QStringLiteral("#include \"(?!launcher_env\\.h\")"));
-        QVERIFY2(!launcher.contains(localInclude), "the launcher may only include launcher_env.h and system headers");
 
         // Nothing between the application object and the restriction may load a plugin
         const QString between = body.mid(app, restrict - app);

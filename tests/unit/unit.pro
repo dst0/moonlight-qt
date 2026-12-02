@@ -51,7 +51,6 @@ SOURCES += \
     $$APP_DIR/settings/streamingpreferences.cpp \
     $$APP_DIR/path.cpp \
     $$APP_DIR/startuphardening.cpp \
-    $$APP_DIR/deploy/mac/launcher_env.c \
     $$APP_DIR/streaming/input/keymapping.cpp \
     $$APP_DIR/streaming/bandwidth.cpp \
     $$APP_DIR/streaming/video/adaptiverefinement.cpp \
