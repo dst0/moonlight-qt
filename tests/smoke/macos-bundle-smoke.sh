@@ -137,7 +137,7 @@ cd "$WORK"
 fail=0
 
 # The SDL3_DYNAMIC_API lookup must be compiled out of the bundled SDL3 (build-client-mac.sh)
-if [[ -f "$SDL3_LIB" ]] && strings -a "$SDL3_LIB" | grep -qx 'SDL3_DYNAMIC_API'; then
+if [[ -f "$SDL3_LIB" ]] && strings -a "$SDL3_LIB" | grep -x 'SDL3_DYNAMIC_API' >/dev/null; then
     echo "error: the bundled SDL3 still reads SDL3_DYNAMIC_API (dynamic API not compiled out)" >&2
     fail=1
 fi
