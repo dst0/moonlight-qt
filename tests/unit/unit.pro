@@ -1,7 +1,7 @@
 # Unit tests for the secure-desktop-stream client hardening.
 # Built and run by tools/run-client-tests.sh in the secure-desktop-stream repository.
 
-QT += testlib network gui qml quick
+QT += testlib network gui qml quick quickcontrols2
 CONFIG += console c++17 testcase
 CONFIG -= app_bundle
 TEMPLATE = app

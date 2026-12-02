@@ -9,6 +9,10 @@
 #include <QNetworkRequest>
 #include <QQmlComponent>
 #include <QQmlEngine>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QSGRendererInterface>
+#include <QSettings>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -16,6 +20,7 @@
 #include <memory>
 
 #include "backend/nvaddress.h"
+#include "backend/nvapp.h"
 #include "backend/nvcomputer.h"
 #include "backend/nvhttp.h"
 #include "gui/qmlnetworkpolicy.h"
@@ -69,7 +74,33 @@ std::unique_ptr<QObject> createQml(QQmlEngine& engine, const QByteArray& qml)
 
 const QString kImgMarkup = QStringLiteral("<img src=\"%1\">Evil PC");
 
+QString sourceRoot()
+{
+    const QString root = qEnvironmentVariable("SDS_SOURCE_ROOT");
+    if (!root.isEmpty()) {
+        return root;
+    }
+    const QString source = QFINDTESTDATA("tst_qmlsafety.cpp");
+    return source.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(source).absolutePath() + "/../..");
+}
+
 } // namespace
+
+// Minimal stand-ins for the C++ singletons AutoResizingComboBox.qml imports
+class SdsTestStubGamepadNavigation : public QObject
+{
+    Q_OBJECT
+public:
+    Q_INVOKABLE void setUiNavMode(bool) {}
+};
+
+class SdsTestStubSystemProperties : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(bool usesMaterial3Theme READ usesMaterial3Theme CONSTANT)
+public:
+    bool usesMaterial3Theme() const { return false; }
+};
 
 class TestQmlSafety : public QObject
 {
@@ -227,6 +258,137 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(obj->property("done").toBool(), 5000);
         QCOMPARE(obj->property("status").toInt(), 0);
         QVERIFY(!probe.sawConnection(300));
+    }
+
+    void serverInfoAdapterNamesAndTokensAreSanitized()
+    {
+        // Re-review: GPU adapter names feed the GPU combo boxes; tokens are identifiers only
+        const QString serverInfo = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<hostname>HOST2</hostname><PairStatus>1</PairStatus><sdsVersion>1</sdsVersion>"
+            "<sdsEncoders>nvenc,&lt;img src=x&gt;,VAAPI,ok_token,averyveryveryveryveryverylongtokenname</sdsEncoders>"
+            "<sdsLosslessBackends>cpu,gpu&lt;b&gt;</sdsLosslessBackends>"
+            "<sdsAdapters>"
+            "<Adapter><ID>/dev/dri/renderD128</ID><Name>&lt;img src=x&gt;GPU &amp; Co&#x202E;</Name>"
+            "<PciSlot>0000:01:00.0&lt;b&gt;</PciSlot><Default>1</Default></Adapter>"
+            "<Adapter><ID>bad&lt;id</ID><Name>Dropped</Name></Adapter>"
+            "</sdsAdapters>"
+            "</root>");
+        NvHTTP http(NvAddress("127.0.0.1", 47989), 0, QSslCertificate(), false);
+        NvComputer computer(http, serverInfo);
+        QCOMPARE(computer.sdsAdapters.size(), 1);
+        QCOMPARE(computer.sdsAdapters[0].id, QStringLiteral("/dev/dri/renderD128"));
+        QCOMPARE(computer.sdsAdapters[0].name, QStringLiteral("img src=xGPU Co"));
+        QCOMPARE(computer.sdsAdapters[0].pciSlot, QStringLiteral("0000:01:00.0b"));
+        QCOMPARE(computer.sdsEncoders, (QStringList{QStringLiteral("nvenc"), QStringLiteral("vaapi"), QStringLiteral("ok_token")}));
+        QCOMPARE(computer.sdsLosslessBackends, QStringList{QStringLiteral("cpu")});
+
+        const QString longName = QStringLiteral("<root status_code=\"200\"><sdsVersion>1</sdsVersion><sdsAdapters>"
+                                                "<Adapter><ID>gpu0</ID><Name>%1</Name></Adapter></sdsAdapters></root>")
+                                     .arg(QString(400, QLatin1Char('n')));
+        NvComputer longComputer(http, longName);
+        QCOMPARE(longComputer.sdsAdapters.size(), 1);
+        QCOMPARE(longComputer.sdsAdapters[0].name.size(), NvComputer::kMaxHostLabelLength);
+    }
+
+    void appNamesAreSanitized()
+    {
+        const QVector<NvApp> apps = NvHTTP::parseAppList(QStringLiteral(
+            "<root status_code=\"200\">"
+            "<App><AppTitle>&lt;img src=x&gt;Game &amp; Co</AppTitle><ID>1</ID></App>"
+            "<App><AppTitle/><ID>2</ID></App>"
+            "<App><AppTitle>Desktop</AppTitle><ID>3</ID></App>"
+            "</root>"));
+        QCOMPARE(apps.size(), 3);
+        QCOMPARE(apps[0].name, QStringLiteral("img src=xGame Co"));
+        QVERIFY(!apps[1].name.isNull());
+        QVERIFY(apps[1].name.isEmpty());
+        QCOMPARE(apps[2].name, QStringLiteral("Desktop"));
+        for (NvApp app : apps) {
+            QVERIFY(app.isInitialized());
+        }
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QSettings settings(dir.filePath(QStringLiteral("apps.ini")), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("name"), QStringLiteral("<b>Persisted</b>"));
+        settings.setValue(QStringLiteral("id"), 7);
+        NvApp persisted(settings);
+        QCOMPARE(persisted.name, QStringLiteral("bPersisted/b"));
+        settings.remove(QStringLiteral("name"));
+        NvApp unnamed(settings);
+        QVERIFY(unnamed.name.isNull());
+        QVERIFY(!unnamed.isInitialized());
+    }
+
+    void comboBoxItemsRenderHostNamesAsPlainText()
+    {
+        // Re-review: the Material MenuItem label renders AutoText, and an adapter named
+        // "<img src=x>GPU" crashed Qt Quick when the GPU combo box opened. The app's combo box
+        // must show every item as plain text.
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = sourceRoot() + QStringLiteral("/app/gui");
+        QVERIFY2(QFile::exists(guiDir + QStringLiteral("/AutoResizingComboBox.qml")), qPrintable(guiDir));
+
+        static SdsTestStubGamepadNavigation nav;
+        static SdsTestStubSystemProperties props;
+        qmlRegisterSingletonInstance("SdlGamepadKeyNavigation", 1, 0, "SdlGamepadKeyNavigation", &nav);
+        qmlRegisterSingletonInstance("SystemProperties", 1, 0, "SystemProperties", &props);
+        QQuickStyle::setStyle(QStringLiteral("Material"));
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+
+        ConnectionProbe probe;
+        QVERIFY(probe.listen());
+        QQmlEngine engine;
+        QmlNetworkPolicy::install(engine);
+        QQmlComponent component(&engine);
+        component.setData(QStringLiteral(
+            "import QtQuick\n"
+            "import QtQuick.Window\n"
+            "Window {\n"
+            "    width: 480; height: 360; visible: true\n"
+            "    property alias combo: combo\n"
+            "    AutoResizingComboBox {\n"
+            "        id: combo\n"
+            "        textRole: \"text\"\n"
+            "        model: ListModel { id: adapters }\n"
+            "        Component.onCompleted: {\n"
+            "            adapters.append({ \"text\": \"<img src=x>GPU\", \"adapterId\": \"a\" })\n"
+            "            adapters.append({ \"text\": \"<b>Bold</b> <img src=\\\"%1\\\">\", \"adapterId\": \"b\" })\n"
+            "            currentIndex = 0\n"
+            "            recalculateWidth()\n"
+            "        }\n"
+            "    }\n"
+            "    function item(i) {\n"
+            "        var view = combo.popup.contentItem\n"
+            "        return view && view.itemAtIndex ? view.itemAtIndex(i) : null\n"
+            "    }\n"
+            "    function plain(i) {\n"
+            "        var it = item(i)\n"
+            "        return it !== null && it.contentItem.textFormat === Text.PlainText ? it.contentItem.text : \"\"\n"
+            "    }\n"
+            "}\n").arg(probe.url("combo.png")).toUtf8(),
+            QUrl::fromLocalFile(guiDir + QStringLiteral("/SdsComboSafetyProbe.qml")));
+        std::unique_ptr<QObject> window(component.create());
+        QVERIFY2(window, qPrintable(component.errorString()));
+        QObject* combo = window->property("combo").value<QObject*>();
+        QVERIFY(combo);
+        QObject* popup = combo->property("popup").value<QObject*>();
+        QVERIFY(popup);
+        QVERIFY(QMetaObject::invokeMethod(popup, "open"));
+
+        auto plainAt = [&](int i) {
+            QVariant out;
+            QMetaObject::invokeMethod(window.get(), "plain", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, i));
+            return out.toString();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(plainAt(0), QStringLiteral("<img src=x>GPU"), 5000);
+        QCOMPARE(plainAt(1), QStringLiteral("<b>Bold</b> <img src=\"%1\">").arg(probe.url("combo.png")));
+        QCOMPARE(combo->property("displayText").toString(), QStringLiteral("<img src=x>GPU"));
+        QVERIFY(!probe.sawConnection(500));
+        QMetaObject::invokeMethod(popup, "close");
     }
 
     void quickTextMarkupNeverFetchesRemoteImages()

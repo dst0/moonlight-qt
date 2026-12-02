@@ -210,23 +210,92 @@ QStringList findUnexpectedReadDataFileCalls(const QStringList& files)
 }
 
 
-// Every QML Label/Text whose text is not a static (translated) string literal must set
-// textFormat: Text.PlainText, so host names, app names and host error messages are never
-// interpreted as markup (AutoText would turn "<img src=...>" into a remote image load).
-QStringList findDynamicQmlTextWithoutPlainText(const QStringList& files)
+// QML text safety policy. Host-supplied strings (host, adapter and app names, host errors)
+// must never be interpreted as markup: AutoText turns "<img src=...>" into an image load (and
+// in a Controls 2 MenuItem label it crashes Qt Quick). The rules:
+//  1. Label/Text whose text is not a static (translated) string literal sets
+//     textFormat: Text.PlainText.
+//  2. A Controls 2 control's text (and a dialog's, menu's or group box's title) only uses
+//     trusted UI state (translated literals, preferences, model.online/running/...) unless the
+//     control has a contentItem Text/Label with Text.PlainText. (NavigableMessageDialog's
+//     text is an alias for its own plain-text label, so rule 1 covers it.)
+//  3. Every ComboBox has a delegate with a plain-text contentItem (AutoResizingComboBox does;
+//     all combo boxes are AutoResizingComboBox).
+//  4. A ListModel that is not the model of such a combo box is only filled with trusted
+//     values (model-fed strings end up in controls).
+QStringList findUnsafeQmlText(const QStringList& files)
 {
-    static const QRegularExpression elementOpen(QStringLiteral("^\\s*(?:[\\w.]+\\s*:\\s*)?([A-Z]\\w*)\\s*\\{"));
+    static const QRegularExpression elementOpen(QStringLiteral("^\\s*(?:([\\w.]+)\\s*:\\s*)?([A-Z]\\w*)\\s*\\{"));
     static const QRegularExpression textProp(QStringLiteral("(?<![\\w.])text\\s*:(.*)$"));
+    static const QRegularExpression titleProp(QStringLiteral("(?<![\\w.])title\\s*:(.*)$"));
     static const QRegularExpression plainText(QStringLiteral("(?<![\\w.])textFormat\\s*:\\s*Text\\.PlainText\\b"));
+    static const QRegularExpression idProp(QStringLiteral("(?:^|[{;])\\s*id\\s*:\\s*(\\w+)"));
     static const QRegularExpression staticExpr(QStringLiteral(
         "^(?:\\s|\\+|qsTr\\(\\s*\"(?:[^\"\\\\%]|\\\\.)*\"\\s*\\)|\"(?:[^\"\\\\]|\\\\.)*\")+$"));
     static const QRegularExpression continues(QStringLiteral("(?:[+?:(,]|&&|\\|\\|)\\s*$"));
+    static const QRegularExpression stringLiteral(QStringLiteral("\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'"));
+    static const QRegularExpression identifier(QStringLiteral("(\\.\\s*)?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)"));
+    static const QRegularExpression modelCall(QStringLiteral("\\b(\\w+)\\.(?:append|insert|set|setProperty)\\s*\\((.*)$"));
+
+    static const QSet<QString> controlTypes = {
+        QStringLiteral("Button"), QStringLiteral("CheckBox"), QStringLiteral("RadioButton"),
+        QStringLiteral("Switch"), QStringLiteral("MenuItem"), QStringLiteral("NavigableMenuItem"),
+        QStringLiteral("ItemDelegate"), QStringLiteral("NavigableItemDelegate"),
+        QStringLiteral("ToolButton"), QStringLiteral("NavigableToolButton"), QStringLiteral("TabButton"),
+        QStringLiteral("RoundButton"), QStringLiteral("DelayButton"), QStringLiteral("CheckDelegate"),
+        QStringLiteral("RadioDelegate"), QStringLiteral("SwitchDelegate"), QStringLiteral("MenuBarItem"),
+    };
+    static const QSet<QString> titledTypes = {
+        QStringLiteral("Dialog"), QStringLiteral("NavigableDialog"), QStringLiteral("NavigableMessageDialog"),
+        QStringLiteral("ErrorMessageDialog"), QStringLiteral("GroupBox"), QStringLiteral("Menu"),
+        QStringLiteral("NavigableMenu"), QStringLiteral("Page"),
+    };
+    static const QRegularExpression propertyDecl(QStringLiteral("^\\s*(?:readonly\\s+)?property\\b"));
+    static const QSet<QString> comboTypes = { QStringLiteral("ComboBox"), QStringLiteral("AutoResizingComboBox") };
+    // Trusted values: translations, client preferences/properties and boolean model state
+    static const QSet<QString> trustedRoots = {
+        QStringLiteral("qsTr"), QStringLiteral("StreamingPreferences"), QStringLiteral("SystemProperties"),
+        QStringLiteral("Math"), QStringLiteral("true"), QStringLiteral("false"), QStringLiteral("null"),
+        QStringLiteral("undefined"),
+    };
+    static const QSet<QString> trustedChains = {
+        QStringLiteral("model.online"), QStringLiteral("model.running"), QStringLiteral("model.paired"),
+        QStringLiteral("model.busy"), QStringLiteral("model.fileClipboardApproved"),
+        QStringLiteral("model.statusUnknown"), QStringLiteral("model.wakeable"),
+    };
+    static const QSet<QString> trustedMethods = {
+        QStringLiteral("arg"), QStringLiteral("toFixed"), QStringLiteral("toString"),
+    };
+
+    auto isTrusted = [&](const QString& expression) {
+        QString expr = expression;
+        expr.replace(stringLiteral, QStringLiteral("\"\""));
+        auto it = identifier.globalMatch(expr);
+        while (it.hasNext()) {
+            const auto m = it.next();
+            const QString chain = m.captured(2);
+            if (!m.captured(1).isEmpty()) {
+                if (!trustedMethods.contains(chain)) {
+                    return false;
+                }
+                continue;
+            }
+            if (!trustedChains.contains(chain) && !trustedRoots.contains(chain.section(QLatin1Char('.'), 0, 0))) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     struct Element
     {
         QString type;
+        QString prefix;   // "contentItem", "delegate", "model", ...
         int balance = 0;
         QList<int> lines;
+        bool plainContent = false;   // has contentItem: Text/Label { textFormat: Text.PlainText }
+        bool plainDelegate = false;  // has delegate: <control with plain contentItem>
+        QString parentType;
     };
 
     QStringList problems;
@@ -236,42 +305,78 @@ QStringList findDynamicQmlTextWithoutPlainText(const QStringList& files)
         }
         const QStringList lines = stripComments(readFile(file)).split(QLatin1Char('\n'));
         QList<Element> stack;
+        QSet<QString> listModels;
+        QSet<QString> comboModels;
 
-        auto evaluate = [&](const Element& el) {
-            if (el.type != QLatin1String("Label") && el.type != QLatin1String("Text")) {
-                return;
+        auto expressionAt = [&](int ln, const QString& first) {
+            QString expr = first.trimmed();
+            for (int next = ln + 1; continues.match(expr).hasMatch() && next < lines.size(); ++next) {
+                expr += QLatin1Char(' ') + lines[next].trimmed();
             }
+            while (expr.endsWith(QLatin1Char('}')) || expr.endsWith(QLatin1Char(';'))) {
+                expr.chop(1);
+                expr = expr.trimmed();
+            }
+            return expr;
+        };
+        auto report = [&](int ln, const QString& what, const QString& expr) {
+            problems.append(QStringLiteral("%1:%2: %3: %4").arg(file).arg(ln + 1).arg(what, expr.left(80)));
+        };
+
+        auto finish = [&](const Element& el) -> bool {
             bool hasPlain = false;
+            QString id;
             for (int ln : el.lines) {
                 hasPlain = hasPlain || plainText.match(lines[ln]).hasMatch();
+                const auto idm = idProp.match(lines[ln]);
+                if (idm.hasMatch()) {
+                    id = idm.captured(1);
+                }
             }
-            if (hasPlain) {
-                return;
+            const bool isTextItem = el.type == QLatin1String("Label") || el.type == QLatin1String("Text");
+            if (el.type == QLatin1String("ListModel") && !id.isEmpty()) {
+                listModels.insert(id);
+                if (el.prefix == QLatin1String("model") && comboTypes.contains(el.parentType)) {
+                    comboModels.insert(id);
+                }
             }
             for (int ln : el.lines) {
-                const auto m = textProp.match(lines[ln]);
-                if (!m.hasMatch()) {
+                if (propertyDecl.match(lines[ln]).hasMatch()) {
                     continue;
                 }
-                QString expr = m.captured(1).trimmed();
-                for (int next = ln + 1; continues.match(expr).hasMatch() && next < lines.size(); ++next) {
-                    expr += QLatin1Char(' ') + lines[next].trimmed();
+                const auto t = textProp.match(lines[ln]);
+                if (t.hasMatch()) {
+                    const QString expr = expressionAt(ln, t.captured(1));
+                    if (isTextItem && !hasPlain && (expr.isEmpty() || !staticExpr.match(expr).hasMatch())) {
+                        report(ln, el.type + QStringLiteral(" text without Text.PlainText"), expr);
+                    }
+                    else if (controlTypes.contains(el.type) && !el.plainContent && !isTrusted(expr)) {
+                        report(ln, el.type + QStringLiteral(" text from untrusted data"), expr);
+                    }
                 }
-                while (expr.endsWith(QLatin1Char('}')) || expr.endsWith(QLatin1Char(';'))) {
-                    expr.chop(1);
-                    expr = expr.trimmed();
-                }
-                if (expr.isEmpty() || !staticExpr.match(expr).hasMatch()) {
-                    problems.append(QStringLiteral("%1:%2: %3 text: %4").arg(file).arg(ln + 1).arg(el.type, expr.left(80)));
+                const auto ti = titleProp.match(lines[ln]);
+                if (ti.hasMatch() && titledTypes.contains(el.type)) {
+                    const QString expr = expressionAt(ln, ti.captured(1));
+                    if (!isTrusted(expr)) {
+                        report(ln, el.type + QStringLiteral(" title from untrusted data"), expr);
+                    }
                 }
             }
+            if (el.type == QLatin1String("ComboBox") && !el.plainDelegate) {
+                report(el.lines.value(0), QStringLiteral("ComboBox without a plain-text delegate"), QString());
+            }
+            return isTextItem && hasPlain;
         };
 
         for (int i = 0; i < lines.size(); ++i) {
             const QString& line = lines[i];
             const auto open = elementOpen.match(line);
             if (open.hasMatch()) {
-                stack.append(Element{open.captured(1), 0, {}});
+                Element el;
+                el.type = open.captured(2);
+                el.prefix = open.captured(1);
+                el.parentType = stack.isEmpty() ? QString() : stack.last().type;
+                stack.append(el);
             }
             if (!stack.isEmpty()) {
                 stack.last().lines.append(i);
@@ -296,9 +401,35 @@ QStringList findDynamicQmlTextWithoutPlainText(const QStringList& files)
                 }
                 else if (ch == QLatin1Char('}') && !stack.isEmpty()) {
                     if (--stack.last().balance <= 0) {
-                        evaluate(stack.takeLast());
+                        const Element done = stack.takeLast();
+                        const bool plainTextItem = finish(done);
+                        if (!stack.isEmpty()) {
+                            if (done.prefix == QLatin1String("contentItem") && plainTextItem) {
+                                stack.last().plainContent = true;
+                            }
+                            if (done.prefix == QLatin1String("delegate") && (done.plainContent || plainTextItem)) {
+                                stack.last().plainDelegate = true;
+                            }
+                        }
                     }
                 }
+            }
+        }
+
+        // Rule 4: filling a ListModel that does not feed a plain-delegate combo box
+        for (int i = 0; i < lines.size(); ++i) {
+            const auto m = modelCall.match(lines[i]);
+            if (!m.hasMatch() || !listModels.contains(m.captured(1)) || comboModels.contains(m.captured(1))) {
+                continue;
+            }
+            QString args = m.captured(2);
+            for (int next = i + 1; args.count(QLatin1Char('(')) + 1 > args.count(QLatin1Char(')')) && next < lines.size(); ++next) {
+                args += QLatin1Char(' ') + lines[next].trimmed();
+            }
+            // Object keys are not values
+            args.replace(QRegularExpression(QStringLiteral("([{,]\\s*)[\"']?\\w+[\"']?\\s*:(?!:)")), QStringLiteral("\\1"));
+            if (!isTrusted(args)) {
+                report(i, m.captured(1) + QStringLiteral(" filled with untrusted data"), args);
             }
         }
     }
@@ -436,10 +567,11 @@ private slots:
 
     void qmlShowsDynamicTextAsPlainText()
     {
-        // Security review finding 4: host-controlled strings are always rendered as plain text
+        // Security review finding 4 and re-review: host-controlled strings are always rendered
+        // as plain text, in labels, Controls 2 controls, combo box items and model-fed text
         const QStringList qml = appSources().filter(QRegularExpression(QStringLiteral("\\.qml$")));
         QVERIFY2(qml.size() > 10, qPrintable(QString::number(qml.size())));
-        QStringList problems = findDynamicQmlTextWithoutPlainText(qml);
+        QStringList problems = findUnsafeQmlText(qml);
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
 
         // The engine-wide guard is installed before any QML is loaded
@@ -469,10 +601,33 @@ private slots:
                    "    }\n"
                    "    Label { text: qsTr(\"Static {braces}\") }\n"
                    "    Button { text: model.name; ToolTip.text: model.name }\n"
+                   "    MenuItem { text: qsTr(\"PC Status: %1\").arg(model.online ? qsTr(\"On\") : qsTr(\"Off\")) }\n"
+                   "    Button { text: qsTr(\"Default (%1)\").arg(StreamingPreferences.bitrate / 1000) }\n"
+                   "    MenuItem {\n"
+                   "        text: adapter.name\n"
+                   "        contentItem: Text { text: parent.text; textFormat: Text.PlainText }\n"
+                   "    }\n"
+                   "    NavigableDialog { title: pcName }\n"
+                   "    ComboBox { model: [\"a\"] }\n"
+                   "    ComboBox {\n"
+                   "        delegate: ItemDelegate {\n"
+                   "            text: modelData\n"
+                   "            contentItem: Label { text: parent.text; textFormat: Text.PlainText }\n"
+                   "        }\n"
+                   "    }\n"
+                   "    AutoResizingComboBox {\n"
+                   "        model: ListModel { id: comboModel }\n"
+                   "    }\n"
+                   "    ListModel { id: looseModel }\n"
+                   "    function fill() {\n"
+                   "        comboModel.append({ \"text\": adapter.name })\n"
+                   "        looseModel.append({ \"text\": qsTr(\"Fixed\") })\n"
+                   "        looseModel.append({ \"text\": adapter.name, \"id\": 3 })\n"
+                   "    }\n"
                    "}\n");
         file.close();
-        problems = findDynamicQmlTextWithoutPlainText({bad});
-        QCOMPARE(problems.size(), 3);
+        problems = findUnsafeQmlText({bad});
+        QVERIFY2(problems.size() == 7, qPrintable(problems.join('\n')));
     }
 
     void shadersLoadOnlyFromBuiltinResources()
