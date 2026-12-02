@@ -594,10 +594,8 @@ public:
                 return;
             }
             // Same floor as outbox downloads: never stage files that would leave less than
-            // 1 GiB free on the client's disk.
-            QStorageInfo storage(fetch->dir->path());
-            if (!storage.isValid() || storage.bytesAvailable() < 0 ||
-                    storage.bytesAvailable() - fetch->totalBytes < kClientMinFreeSpace) {
+            // 1 GiB free on the client's disk, counting what an in-flight download still writes.
+            if (!hasDiskRoomFor(fetch->dir->path(), fetch->totalBytes)) {
                 completeFail(QStringLiteral("Not enough disk space to paste the host clipboard files"));
                 return;
             }
@@ -677,6 +675,33 @@ private:
     using Callback = std::function<void(const HttpResult&)>;
 
     bool canRun() const { return !m_Shutdown && !m_Stopped && m_Nam != nullptr; }
+
+    // Bytes the in-flight transfers to the client's disk (the outbox download and staged lazy
+    // clipboard files) have yet to write. Every free-space check subtracts them, so two
+    // transfers that each fit on their own cannot together push the disk below the floor.
+    qint64 pendingDiskBytes() const
+    {
+        qint64 pending = 0;
+        if (m_Download) {
+            pending += std::max<qint64>(0, m_Download->entry.size - m_Download->offset);
+        }
+        if (m_LazyFetch && m_LazyFetch->dir) {
+            pending += std::max<qint64>(0, m_LazyFetch->totalBytes - m_LazyFetch->downloadedBytes);
+        }
+        return pending;
+    }
+
+    // True if `bytes` more (on top of every pending write) still leave kClientMinFreeSpace free.
+    // Checked when a transfer starts (with its size) and before each chunk is written (with 0,
+    // as its remaining bytes are already pending), so other writers to the disk are noticed too.
+    bool hasDiskRoomFor(const QString& path, qint64 bytes) const
+    {
+        QStorageInfo storage(path);
+        if (!storage.isValid() || storage.bytesAvailable() < 0) {
+            return false;
+        }
+        return storage.bytesAvailable() - pendingDiskBytes() - bytes >= kClientMinFreeSpace;
+    }
 
     // ---- events to the listener ---------------------------------------------------------
 
@@ -2030,9 +2055,7 @@ private:
                 continue;
             }
 
-            QStorageInfo storage(m_Dir->path());
-            if (!storage.isValid() || storage.bytesAvailable() < 0 ||
-                    storage.bytesAvailable() - e.size < kClientMinFreeSpace) {
+            if (!hasDiskRoomFor(m_Dir->path(), e.size)) {
                 m_FailedIds.insert(e.id);
                 notice(QStringLiteral("Not enough disk space to download %1").arg(display));
                 continue;
@@ -2151,6 +2174,10 @@ private:
     bool commitRange()
     {
         Download* d = m_Download.get();
+        if (!m_Dir || !hasDiskRoomFor(m_Dir->path(), 0)) {
+            d->failure = QStringLiteral("Not enough disk space to download %1").arg(elide(d->sanitized));
+            return false;
+        }
 #ifdef Q_OS_UNIX
         if (!writeAll(d->fd, d->rangeData.constData(), d->rangeData.size())) {
             d->failure = QStringLiteral("Cannot write %1: %2").arg(elide(d->sanitized), QString::fromLocal8Bit(strerror(errno)));
@@ -2523,6 +2550,10 @@ private:
                 }
 
                 if (f->dir) {
+                    if (!hasDiskRoomFor(f->dir->path(), 0)) {
+                        abortLazyFetchLocked(QStringLiteral("Not enough disk space to paste the host clipboard files"));
+                        return;
+                    }
 #ifdef Q_OS_UNIX
                     if (!writeAll(f->fd, r.body.constData(), r.body.size())) {
                         abortLazyFetchLocked(QStringLiteral("Cannot write staged clipboard file"));
