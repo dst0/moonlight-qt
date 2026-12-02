@@ -38,4 +38,8 @@ public:
     virtual const char* backendName() const = 0;
     virtual bool isGpuComputeActive() const = 0;
     virtual bool supportsGpuCompute() const = 0;
+
+    virtual std::uint32_t takeAsyncFaults() { return 0; }
+    virtual bool rendersOnOwnThread() const { return false; }
+    virtual std::uint64_t ownThreadRenderedFrames() const { return 0; }
 };

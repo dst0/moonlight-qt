@@ -14,6 +14,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace {
@@ -124,6 +125,13 @@ public slots:
         if (m_Stopped.load(std::memory_order_acquire) || !m_ReadPaused) {
             return;
         }
+        if (m_HasPendingPacket) {
+            if (!m_Owner->tryPushFrame(std::move(m_PendingPacket))) {
+                return;
+            }
+            m_HasPendingPacket = false;
+            m_PendingPacket = {};
+        }
         m_ReadPaused = false;
         drainSocket();
     }
@@ -139,6 +147,8 @@ private slots:
         m_Upgraded = false;
         m_ReadPaused = false;
         m_RxBuffer.clear();
+        m_RxConsumed = 0;
+        resetRxStateMachine();
 
         m_Socket = new QSslSocket(this);
         m_Socket->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
@@ -225,15 +235,15 @@ private slots:
             return;
         }
 
-        if (m_Socket->bytesAvailable() > 0) {
-            if (m_RxBuffer.size() + m_Socket->bytesAvailable() > static_cast<qint64>(sds::lossless::MAX_PAYLOAD_BYTES + sds::lossless::HEADER_SIZE + 8192)) {
-                abortAndReconnect(QStringLiteral("Oversized SDLL receive buffer"));
-                return;
-            }
-            m_RxBuffer.append(m_Socket->readAll());
-        }
-
         if (!m_Upgraded) {
+            if (m_Socket->bytesAvailable() > 0) {
+                if (m_RxBuffer.size() + m_Socket->bytesAvailable() > 65536) {
+                    abortAndReconnect(QStringLiteral("Oversized HTTP upgrade response"));
+                    return;
+                }
+                m_RxBuffer.append(m_Socket->readAll());
+            }
+
             const int headerEnd = m_RxBuffer.indexOf("\r\n\r\n");
             if (headerEnd < 0) {
                 if (m_RxBuffer.size() > 8192) {
@@ -244,6 +254,7 @@ private slots:
 
             const QByteArray head = m_RxBuffer.left(headerEnd);
             m_RxBuffer.remove(0, headerEnd + 4);
+            m_RxConsumed = 0;
 
             const QList<QByteArray> lines = head.split('\n');
             if (lines.isEmpty()) {
@@ -298,48 +309,131 @@ private slots:
             sendControlSlot(static_cast<quint8>(sds::lossless::control_msg_e::request_keyframe), 0);
         }
 
-        while (m_RxBuffer.size() >= static_cast<int>(sds::lossless::HEADER_SIZE)) {
-            sds::lossless::frame_header_t hdr {};
-            if (!sds::lossless::parse_frame_header(
-                    reinterpret_cast<const std::uint8_t*>(m_RxBuffer.constData()),
-                    static_cast<std::size_t>(m_RxBuffer.size()),
-                    hdr)) {
-                abortAndReconnect(QStringLiteral("Corrupt SDLL frame header"));
-                return;
+        while (!m_Stopped.load(std::memory_order_acquire) && !m_ReadPaused) {
+            if (m_RxStage == RxStage::ReadHeader) {
+                if (m_HeaderFill < m_HeaderTarget) {
+                    const qint64 got = readNextBytes(
+                        reinterpret_cast<char*>(m_HeaderBuf.data() + m_HeaderFill),
+                        m_HeaderTarget - m_HeaderFill);
+                    if (got <= 0) {
+                        break;
+                    }
+                    m_HeaderFill += static_cast<std::size_t>(got);
+                    if (m_HeaderFill < m_HeaderTarget) {
+                        continue;
+                    }
+                }
+
+                if (m_HeaderTarget == 4u) {
+                    if (std::memcmp(m_HeaderBuf.data(), sds::lossless::SDLL_MAGIC.data(), 4) == 0) {
+                        m_HeaderTarget = sds::lossless::HEADER_SIZE;
+                        continue;
+                    }
+                    abortAndReconnect(QStringLiteral("Corrupt SDLL frame header"));
+                    return;
+                }
+
+                sds::lossless::frame_header_t hdr {};
+                if (!sds::lossless::parse_frame_header(m_HeaderBuf.data(), sds::lossless::HEADER_SIZE, hdr)) {
+                    abortAndReconnect(QStringLiteral("Corrupt SDLL frame header"));
+                    return;
+                }
+
+                const std::uint64_t maxPayload = std::min<std::uint64_t>(
+                    maxPlausiblePayloadBytes(hdr.width, hdr.height),
+                    sds::lossless::MAX_PAYLOAD_BYTES);
+                if (hdr.payload_len > maxPayload) {
+                    abortAndReconnect(QStringLiteral("Implausible SDLL payload length"));
+                    return;
+                }
+
+                const std::size_t totalPacketSize = sds::lossless::HEADER_SIZE + static_cast<std::size_t>(hdr.payload_len);
+                m_CurHdr = hdr;
+                m_PayloadBuf = QByteArray(static_cast<int>(totalPacketSize), Qt::Uninitialized);
+                std::memcpy(m_PayloadBuf.data(), m_HeaderBuf.data(), sds::lossless::HEADER_SIZE);
+                m_PayloadFill = sds::lossless::HEADER_SIZE;
+                m_PayloadTarget = totalPacketSize;
+                m_HeaderFill = 0;
+                m_HeaderTarget = 4u;
+                m_RxStage = RxStage::ReadPayload;
             }
 
-            const std::uint64_t maxPayload = std::min<std::uint64_t>(
-                maxPlausiblePayloadBytes(hdr.width, hdr.height),
-                sds::lossless::MAX_PAYLOAD_BYTES);
-            if (hdr.payload_len > maxPayload) {
-                abortAndReconnect(QStringLiteral("Implausible SDLL payload length"));
-                return;
+            if (m_RxStage == RxStage::ReadPayload) {
+                while (m_PayloadFill < m_PayloadTarget) {
+                    const qint64 got = readNextBytes(
+                        m_PayloadBuf.data() + m_PayloadFill,
+                        m_PayloadTarget - m_PayloadFill);
+                    if (got <= 0) {
+                        break;
+                    }
+                    m_PayloadFill += static_cast<std::size_t>(got);
+                }
+                if (m_PayloadFill < m_PayloadTarget) {
+                    break;
+                }
+
+                SdsLosslessClient::FramePacket pkt;
+                pkt.header = m_CurHdr;
+                pkt.bytes = std::move(m_PayloadBuf);
+                pkt.receivedUs = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch()) * 1000ull;
+
+                m_PayloadBuf.clear();
+                m_PayloadFill = 0;
+                m_PayloadTarget = 0;
+                m_RxStage = RxStage::ReadHeader;
+
+                if (!m_Owner->tryPushFrame(std::move(pkt))) {
+                    // Queue is full: hold this completed packet and pause reading for TCP backpressure.
+                    m_PendingPacket = std::move(pkt);
+                    m_HasPendingPacket = true;
+                    m_ReadPaused = true;
+                    return;
+                }
             }
-
-            const std::uint64_t totalPacketSize = sds::lossless::HEADER_SIZE + hdr.payload_len;
-            if (static_cast<std::uint64_t>(m_RxBuffer.size()) < totalPacketSize) {
-                break;
-            }
-
-            SdsLosslessClient::FramePacket pkt;
-            pkt.header = hdr;
-            pkt.bytes = m_RxBuffer.left(static_cast<int>(totalPacketSize));
-            pkt.receivedUs = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch()) * 1000ull;
-
-            if (!m_Owner->tryPushFrame(std::move(pkt))) {
-                // Queue is full: pause consuming from QSslSocket so TCP backpressure propagates cleanly.
-                m_ReadPaused = true;
-                return;
-            }
-
-            m_RxBuffer.remove(0, static_cast<int>(totalPacketSize));
-        }
-        if (m_RxBuffer.isEmpty() && m_RxBuffer.capacity() > 16 * 1024 * 1024) {
-            m_RxBuffer.squeeze();
         }
     }
 
 private:
+    enum class RxStage {
+        ReadHeader,
+        ReadPayload,
+    };
+
+    void resetRxStateMachine()
+    {
+        m_RxStage = RxStage::ReadHeader;
+        m_HeaderFill = 0;
+        m_HeaderTarget = 4u;
+        m_PayloadBuf.clear();
+        m_PayloadFill = 0;
+        m_PayloadTarget = 0;
+        m_HasPendingPacket = false;
+        m_PendingPacket = {};
+        m_CurHdr = {};
+    }
+
+    qint64 readNextBytes(char* dst, std::size_t maxBytes)
+    {
+        if (maxBytes == 0) {
+            return 0;
+        }
+        if (m_RxConsumed < static_cast<std::size_t>(m_RxBuffer.size())) {
+            const std::size_t avail = static_cast<std::size_t>(m_RxBuffer.size()) - m_RxConsumed;
+            const std::size_t take = std::min(avail, maxBytes);
+            std::memcpy(dst, m_RxBuffer.constData() + m_RxConsumed, take);
+            m_RxConsumed += take;
+            if (m_RxConsumed >= static_cast<std::size_t>(m_RxBuffer.size())) {
+                m_RxBuffer.clear();
+                m_RxConsumed = 0;
+            }
+            return static_cast<qint64>(take);
+        }
+        if (!m_Socket || m_Socket->bytesAvailable() <= 0) {
+            return 0;
+        }
+        return m_Socket->read(dst, static_cast<qint64>(maxBytes));
+    }
+
     void cleanupSocket()
     {
         if (m_HandshakeTimer) {
@@ -352,6 +446,10 @@ private:
             m_Socket = nullptr;
         }
         m_Upgraded = false;
+        m_ReadPaused = false;
+        m_RxBuffer.clear();
+        m_RxConsumed = 0;
+        resetRxStateMachine();
     }
 
     void abortAndReconnect(const QString& reason)
@@ -382,6 +480,17 @@ private:
     QTimer* m_RetryTimer = nullptr;
     QTimer* m_HandshakeTimer = nullptr;
     QByteArray m_RxBuffer;
+    std::size_t m_RxConsumed = 0;
+    RxStage m_RxStage = RxStage::ReadHeader;
+    std::array<std::uint8_t, sds::lossless::HEADER_SIZE> m_HeaderBuf {};
+    std::size_t m_HeaderFill = 0;
+    std::size_t m_HeaderTarget = 4u;
+    sds::lossless::frame_header_t m_CurHdr {};
+    QByteArray m_PayloadBuf;
+    std::size_t m_PayloadFill = 0;
+    std::size_t m_PayloadTarget = 0;
+    bool m_HasPendingPacket = false;
+    SdsLosslessClient::FramePacket m_PendingPacket;
     std::atomic_bool m_Stopped {false};
     bool m_Upgraded = false;
     bool m_ReadPaused = false;

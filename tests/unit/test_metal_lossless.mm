@@ -590,6 +590,126 @@ private slots:
                   c.label, kfMs, kfDeltaMs, kfBurstMs, perDeltaMs);
         }
     }
+
+    void metalRandomDeltaAndScrollSelfTestParity()
+    {
+        const int w = 640;
+        const int h = 360;
+        const int stride = w * 4;
+
+        std::vector<std::uint8_t> cur = makeRichDesktopBgra(w, h, 77);
+        sds::lossless::cpu_encoder_t enc(2);
+        sds::lossless::cpu_decoder_t cpuDec(2);
+
+        std::vector<std::vector<std::uint8_t>> packets(50);
+        std::vector<std::uint32_t> expectedCrcs(50);
+        std::uint32_t rng = 0x13579BDFu;
+
+        for (int i = 0; i < 50; ++i) {
+            const bool isKey = (i == 0);
+            if (!isKey) {
+                if (i == 12 || i == 27 || i == 41) {
+                    // Occasional 40-row upward or downward scroll + new strip
+                    const int shift = (i == 27) ? 48 : 40;
+                    if (i == 27) {
+                        for (int y = h - 1; y >= shift; --y) {
+                            std::memcpy(cur.data() + static_cast<std::size_t>(y) * stride,
+                                        cur.data() + static_cast<std::size_t>(y - shift) * stride,
+                                        static_cast<std::size_t>(stride));
+                        }
+                        auto strip = makeRichDesktopBgra(w, shift, 100 + i);
+                        std::memcpy(cur.data(), strip.data(), strip.size());
+                    } else {
+                        for (int y = 0; y < h - shift; ++y) {
+                            std::memcpy(cur.data() + static_cast<std::size_t>(y) * stride,
+                                        cur.data() + static_cast<std::size_t>(y + shift) * stride,
+                                        static_cast<std::size_t>(stride));
+                        }
+                        auto strip = makeRichDesktopBgra(w, shift, 100 + i);
+                        std::memcpy(cur.data() + static_cast<std::size_t>(h - shift) * stride, strip.data(), strip.size());
+                    }
+                } else {
+                    // Random-damage dirty patches (mix of solid, palette, gradient, and high-entropy noise)
+                    const int patches = 1 + (i % 5);
+                    for (int p = 0; p < patches; ++p) {
+                        rng = rng * 1664525u + 1013904223u;
+                        const int bw = 16 + static_cast<int>((rng >> 16) % 96);
+                        rng = rng * 1664525u + 1013904223u;
+                        const int bh = 16 + static_cast<int>((rng >> 16) % 64);
+                        rng = rng * 1664525u + 1013904223u;
+                        const int bx = static_cast<int>((rng >> 16) % static_cast<std::uint32_t>(w - bw));
+                        rng = rng * 1664525u + 1013904223u;
+                        const int by = static_cast<int>((rng >> 16) % static_cast<std::uint32_t>(h - bh));
+                        const int kind = (i + p) % 4;
+                        for (int y = by; y < by + bh; ++y) {
+                            for (int x = bx; x < bx + bw; ++x) {
+                                const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4u;
+                                if (kind == 0) {
+                                    cur[off + 0] = static_cast<std::uint8_t>(i * 7);
+                                    cur[off + 1] = static_cast<std::uint8_t>(p * 53);
+                                    cur[off + 2] = static_cast<std::uint8_t>((i + p) * 19);
+                                } else if (kind == 1) {
+                                    const int col = ((x ^ y) + i) & 3;
+                                    cur[off + 0] = col ? 220 : 15;
+                                    cur[off + 1] = (col & 2) ? 200 : 30;
+                                    cur[off + 2] = (col & 1) ? 240 : 40;
+                                } else if (kind == 2) {
+                                    cur[off + 0] = static_cast<std::uint8_t>((x * 5 + i) & 0xFF);
+                                    cur[off + 1] = static_cast<std::uint8_t>((y * 3 + p) & 0xFF);
+                                    cur[off + 2] = static_cast<std::uint8_t>(((x + y) * 2) & 0xFF);
+                                } else {
+                                    rng = rng * 1664525u + 1013904223u;
+                                    cur[off + 0] = static_cast<std::uint8_t>(rng >> 24);
+                                    cur[off + 1] = static_cast<std::uint8_t>(rng >> 16);
+                                    cur[off + 2] = static_cast<std::uint8_t>(rng >> 8);
+                                }
+                                cur[off + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+
+            QVERIFY(enc.encode_frame(cur.data(), stride, w, h,
+                                     static_cast<std::uint64_t>(i + 1),
+                                     static_cast<std::uint64_t>((i + 1) * 16666),
+                                     sds::lossless::hash_algo_e::crc32c, isKey, packets[i]));
+
+            sds::lossless::decode_stats_t dstats {};
+            QVERIFY(cpuDec.decode_frame(packets[i].data(), packets[i].size(), true, nullptr, &dstats));
+            QVERIFY(dstats.hash_verified);
+            QVERIFY(dstats.hash_matched);
+
+            sds::lossless::frame_header_t hdr {};
+            QVERIFY(sds::lossless::parse_frame_header(packets[i].data(), packets[i].size(), hdr));
+            expectedCrcs[i] =
+                static_cast<std::uint32_t>(hdr.frame_hash[0]) |
+                (static_cast<std::uint32_t>(hdr.frame_hash[1]) << 8) |
+                (static_cast<std::uint32_t>(hdr.frame_hash[2]) << 16) |
+                (static_cast<std::uint32_t>(hdr.frame_hash[3]) << 24);
+        }
+
+        std::vector<const std::vector<std::uint8_t>*> ptrs;
+        ptrs.reserve(packets.size());
+        for (const auto& p : packets) {
+            ptrs.push_back(&p);
+        }
+
+        std::vector<std::uint8_t> gpuOut;
+        int outW = 0, outH = 0;
+        std::vector<std::uint32_t> gpuCrcs;
+        QVERIFY(LosslessMetalRenderer::runHeadlessGpuDecodeSelfTest(ptrs, gpuOut, outW, outH, gpuCrcs));
+        QCOMPARE(outW, w);
+        QCOMPARE(outH, h);
+        QCOMPARE(gpuCrcs.size(), expectedCrcs.size());
+        for (std::size_t i = 0; i < expectedCrcs.size(); ++i) {
+            QCOMPARE(gpuCrcs[i], expectedCrcs[i]);
+        }
+
+        std::vector<std::uint8_t> cpuOut(cpuDec.current_bgra(),
+                                         cpuDec.current_bgra() + static_cast<std::size_t>(cpuDec.stride()) * h);
+        assertRgb24Match(gpuOut, w * 4, cpuOut, cpuDec.stride(), w, h);
+    }
 };
 
 int runMetalLosslessTests(int argc, char** argv)

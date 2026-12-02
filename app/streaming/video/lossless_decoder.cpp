@@ -255,6 +255,32 @@ void LosslessVideoDecoder::runDecodeLoop()
     };
 
     while (!m_Stopping.load(std::memory_order_acquire)) {
+        auto checkAsyncFaults = [this]() {
+            if (!m_Renderer) {
+                return;
+            }
+            if (const std::uint32_t faults = m_Renderer->takeAsyncFaults(); faults > 0) {
+                const auto cnt = m_HashMismatches.fetch_add(faults, std::memory_order_relaxed) + faults;
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                            "LosslessVideoDecoder: async GPU decode/hash fault #%llu (total mismatches: %llu), requesting keyframe!",
+                            static_cast<unsigned long long>(faults),
+                            static_cast<unsigned long long>(cnt));
+                if (m_Client) {
+                    m_Client->requestKeyframe();
+                }
+            }
+        };
+
+        auto pushOverlayTickIfDue = [&]() {
+            if (Session* s = Session::get();
+                s && s->getOverlayManager().isOverlayEnabled(Overlay::OverlayDebug)) {
+                const std::uint64_t nowMs = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+                if (nowMs - m_LastOverlayMsAtomic.load(std::memory_order_acquire) >= 500) {
+                    pushRenderEvent();
+                }
+            }
+        };
+
         if (m_Client && m_Client->hadPinFailure()) {
             const QString err = m_Client->lastError();
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -278,13 +304,8 @@ void LosslessVideoDecoder::runDecodeLoop()
                 }
                 break;
             }
-            if (Session* s = Session::get();
-                s && s->getOverlayManager().isOverlayEnabled(Overlay::OverlayDebug)) {
-                const std::uint64_t nowMs = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
-                if (nowMs - m_LastOverlayMsAtomic.load(std::memory_order_acquire) >= 500) {
-                    pushRenderEvent();
-                }
-            }
+            checkAsyncFaults();
+            pushOverlayTickIfDue();
             continue;
         }
         if (m_Stopping.load(std::memory_order_acquire)) {
@@ -301,7 +322,7 @@ void LosslessVideoDecoder::runDecodeLoop()
         std::uint64_t decodeUs = 0;
         std::uint64_t hashUs = 0;
         const bool tryGpu = m_RuntimeUseGpu.load(std::memory_order_acquire);
-        bool ok = m_Renderer->presentPacket(
+        const bool ok = m_Renderer->presentPacket(
             reinterpret_cast<const std::uint8_t*>(pkt.bytes.constData()),
             static_cast<std::size_t>(pkt.bytes.size()),
             pkt.header,
@@ -314,23 +335,6 @@ void LosslessVideoDecoder::runDecodeLoop()
         if (m_Stopping.load(std::memory_order_acquire)) {
             break;
         }
-        if (!ok && tryGpu && m_Params.losslessDecoderMode == StreamingPreferences::LDM_AUTO) {
-            ok = m_Renderer->presentPacket(
-                reinterpret_cast<const std::uint8_t*>(pkt.bytes.constData()),
-                static_cast<std::size_t>(pkt.bytes.size()),
-                pkt.header,
-                false,
-                verifyHash,
-                hashOk,
-                decodeUs,
-                hashUs);
-            if (ok) {
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                            "LosslessVideoDecoder: GPU decode failed on frame #%llu; falling back to CPU-SIMD under LDM_AUTO",
-                            static_cast<unsigned long long>(pkt.header.frame_id));
-                m_RuntimeUseGpu.store(false, std::memory_order_release);
-            }
-        }
 
         if (!ok) {
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
@@ -340,6 +344,7 @@ void LosslessVideoDecoder::runDecodeLoop()
                 m_Client->ackFrame(static_cast<std::uint32_t>(pkt.header.frame_id));
                 m_Client->requestKeyframe();
             }
+            checkAsyncFaults();
             continue;
         }
 
@@ -365,8 +370,13 @@ void LosslessVideoDecoder::runDecodeLoop()
                 }
             }
         }
+        checkAsyncFaults();
 
-        pushRenderEvent();
+        if (m_Renderer->rendersOnOwnThread()) {
+            pushOverlayTickIfDue();
+        } else {
+            pushRenderEvent();
+        }
     }
 }
 
@@ -390,7 +400,9 @@ void LosslessVideoDecoder::updateDebugOverlayIfDue()
     const std::uint64_t curBytes = m_TotalBytes.load(std::memory_order_relaxed);
     const std::uint64_t curRecv = m_ReceivedFrames.load(std::memory_order_relaxed);
     const std::uint64_t curDec = m_DecodedFrames.load(std::memory_order_relaxed);
-    const std::uint64_t curRen = m_RenderedFrames.load(std::memory_order_relaxed);
+    const std::uint64_t curRen = (m_Renderer && m_Renderer->rendersOnOwnThread())
+        ? m_Renderer->ownThreadRenderedFrames()
+        : m_RenderedFrames.load(std::memory_order_relaxed);
 
     const double secs = static_cast<double>(elapsedMs) / 1000.0;
     const double mbps = (static_cast<double>(curBytes - m_LastOverlayBytes) * 8.0) / (secs * 1000000.0);

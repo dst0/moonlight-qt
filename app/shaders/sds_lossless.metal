@@ -78,32 +78,65 @@ inline int zigzag_decode_i(uint u) {
     return ((u & 1u) != 0u) ? -int((u >> 1) + 1u) : int(u >> 1);
 }
 
-struct BitReader {
+struct WordBitReader {
     device const uchar* data;
     uint len;
-    uint bit_pos;
+    uint byte_pos;
+    ulong acc;
+    int bits;
 
-    bool read_bit(thread uint& out_bit) {
-        if (bit_pos >= len * 8u) return false;
-        uint byte_idx = bit_pos >> 3;
-        int shift = 7 - int(bit_pos & 7u);
-        out_bit = (data[byte_idx] >> shift) & 1u;
-        ++bit_pos;
-        return true;
+    void init(device const uchar* d, uint l) {
+        data = d;
+        len = l;
+        byte_pos = 0u;
+        acc = 0ul;
+        bits = 0;
+    }
+
+    void refill() {
+        while (bits <= 56 && byte_pos < len) {
+            acc = (acc << 8) | ulong(data[byte_pos]);
+            ++byte_pos;
+            bits += 8;
+        }
     }
 
     bool read_bits(int count, thread uint& out_val) {
-        if (count == 0) { out_val = 0u; return true; }
-        if (bit_pos + uint(count) > len * 8u) return false;
-        uint v = 0u;
-        for (int i = 0; i < count; ++i) {
-            uint byte_idx = bit_pos >> 3;
-            int shift = 7 - int(bit_pos & 7u);
-            v = (v << 1) | ((data[byte_idx] >> shift) & 1u);
-            ++bit_pos;
+        if (count == 0) {
+            out_val = 0u;
+            return true;
         }
-        out_val = v;
+        refill();
+        if (bits < count) {
+            return false;
+        }
+        bits -= count;
+        out_val = uint((acc >> bits) & ((1ul << count) - 1ul));
+        acc &= (bits > 0) ? ((1ul << bits) - 1ul) : 0ul;
         return true;
+    }
+
+    bool read_unary_q(thread int& out_q) {
+        refill();
+        if (bits == 0) {
+            return false;
+        }
+        ulong aligned = acc << (64 - bits);
+        int z = (aligned == 0ul) ? 64 : int(clz(aligned));
+        int avail = min(bits, RICE_ESCAPE_Q);
+        if (z < avail) {
+            out_q = z;
+            bits -= (z + 1);
+            acc &= (bits > 0) ? ((1ul << bits) - 1ul) : 0ul;
+            return true;
+        }
+        if (bits >= RICE_ESCAPE_Q) {
+            out_q = RICE_ESCAPE_Q;
+            bits -= RICE_ESCAPE_Q;
+            acc &= (bits > 0) ? ((1ul << bits) - 1ul) : 0ul;
+            return true;
+        }
+        return false;
     }
 };
 
@@ -115,15 +148,13 @@ inline bool decode_rice_chan(
     int raw_bits,
     threadgroup ushort* out_syms)
 {
-    BitReader br;
-    br.data = data;
-    br.len = len;
-    br.bit_pos = 0u;
+    WordBitReader br;
+    br.init(data, len);
 
     for (uint y = 0u; y < tile_h; ++y) {
         uint row_off = y * tile_w;
         uint non_zero = 0u;
-        if (!br.read_bit(non_zero)) return false;
+        if (!br.read_bits(1, non_zero)) return false;
         if (non_zero == 0u) {
             for (uint x = 0u; x < tile_w; ++x) out_syms[row_off + x] = 0u;
             continue;
@@ -132,12 +163,7 @@ inline bool decode_rice_chan(
         if (!br.read_bits(3, k)) return false;
         for (uint x = 0u; x < tile_w; ++x) {
             int q = 0;
-            while (q < RICE_ESCAPE_Q) {
-                uint b = 0u;
-                if (!br.read_bit(b)) return false;
-                if (b != 0u) break;
-                ++q;
-            }
+            if (!br.read_unary_q(q)) return false;
             if (q < RICE_ESCAPE_Q) {
                 uint rem = 0u;
                 if (!br.read_bits(int(k), rem)) return false;
@@ -188,6 +214,8 @@ kernel void cs_decode_tiles(
     DirtyTileDesc d = tiles[tgid];
     uint pixels = d.tile_w * d.tile_h;
     device const uchar* payload = packet_bytes + d.payload_offset;
+    device uint* curr_u32 = reinterpret_cast<device uint*>(curr_bgra);
+    uint stride_u32 = params.stride >> 2;
 
     if (d.mode == 1u) {
         // SOLID
@@ -195,12 +223,11 @@ kernel void cs_decode_tiles(
             if (lid == 0u) atomic_store_explicit(err_flag, 1u, memory_order_relaxed);
             return;
         }
-        uchar r = payload[0], g = payload[1], b = payload[2];
+        uint packed = uint(payload[2]) | (uint(payload[1]) << 8) | (uint(payload[0]) << 16) | 0xFF000000u;
         for (uint i = lid; i < pixels; i += 32u) {
             uint x = i % d.tile_w;
             uint y = i / d.tile_w;
-            device uchar* dst = curr_bgra + ulong(d.tile_y + y) * ulong(params.stride) + ulong(d.tile_x + x) * 4ul;
-            dst[0] = b; dst[1] = g; dst[2] = r; dst[3] = 255u;
+            curr_u32[ulong(d.tile_y + y) * ulong(stride_u32) + ulong(d.tile_x + x)] = packed;
         }
         return;
     }
@@ -214,11 +241,11 @@ kernel void cs_decode_tiles(
         for (uint i = lid; i < pixels; i += 32u) {
             uint x = i % d.tile_w;
             uint y = i / d.tile_w;
-            device uchar* dst = curr_bgra + ulong(d.tile_y + y) * ulong(params.stride) + ulong(d.tile_x + x) * 4ul;
-            dst[0] = payload[i * 3u + 2u];
-            dst[1] = payload[i * 3u + 1u];
-            dst[2] = payload[i * 3u + 0u];
-            dst[3] = 255u;
+            uint packed = uint(payload[i * 3u + 2u]) |
+                          (uint(payload[i * 3u + 1u]) << 8) |
+                          (uint(payload[i * 3u + 0u]) << 16) |
+                          0xFF000000u;
+            curr_u32[ulong(d.tile_y + y) * ulong(stride_u32) + ulong(d.tile_x + x)] = packed;
         }
         return;
     }
@@ -249,11 +276,12 @@ kernel void cs_decode_tiles(
             if (idx >= count) idx = 0u;
             uint x = i % d.tile_w;
             uint y = i / d.tile_w;
-            device uchar* dst = curr_bgra + ulong(d.tile_y + y) * ulong(params.stride) + ulong(d.tile_x + x) * 4ul;
-            dst[0] = payload[1u + idx * 3u + 2u];
-            dst[1] = payload[1u + idx * 3u + 1u];
-            dst[2] = payload[1u + idx * 3u + 0u];
-            dst[3] = 255u;
+            uint pbase = 1u + idx * 3u;
+            uint packed = uint(payload[pbase + 2u]) |
+                          (uint(payload[pbase + 1u]) << 8) |
+                          (uint(payload[pbase + 0u]) << 16) |
+                          0xFF000000u;
+            curr_u32[ulong(d.tile_y + y) * ulong(stride_u32) + ulong(d.tile_x + x)] = packed;
         }
         return;
     }
@@ -266,48 +294,75 @@ kernel void cs_decode_tiles(
     threadgroup ushort tg_sy[1024];
     threadgroup ushort tg_sco[1024];
     threadgroup ushort tg_scg[1024];
-    threadgroup int tg_y[1024];
-    threadgroup int tg_co[1024];
-    threadgroup int tg_cg[1024];
-    threadgroup bool tg_ok;
+    threadgroup uchar tg_y[1024];
+    threadgroup short tg_co[1024];
+    threadgroup short tg_cg[1024];
+    threadgroup bool tg_hdr_ok;
+    threadgroup bool tg_chan_ok[3];
 
     if (lid == 0u) {
-        tg_ok = false;
+        bool ok = false;
         if (d.payload_len >= 6u) {
             uint sy_len = uint(payload[0]) | (uint(payload[1]) << 8);
             uint sco_len = uint(payload[2]) | (uint(payload[3]) << 8);
             uint scg_len = uint(payload[4]) | (uint(payload[5]) << 8);
-            if (6u + sy_len + sco_len + scg_len <= d.payload_len) {
-                bool ok1 = decode_rice_chan(payload + 6u, sy_len, d.tile_w, d.tile_h, 8, tg_sy);
-                bool ok2 = ok1 && decode_rice_chan(payload + 6u + sy_len, sco_len, d.tile_w, d.tile_h, 10, tg_sco);
-                bool ok3 = ok2 && decode_rice_chan(payload + 6u + sy_len + sco_len, scg_len, d.tile_w, d.tile_h, 10, tg_scg);
-                tg_ok = ok3;
-            }
+            ok = (6u + sy_len + sco_len + scg_len <= d.payload_len);
         }
-        if (!tg_ok) {
+        tg_hdr_ok = ok;
+        if (!ok) {
             atomic_store_explicit(err_flag, 1u, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!tg_ok) return;
+    if (!tg_hdr_ok) return;
+
+    uint sy_len = uint(payload[0]) | (uint(payload[1]) << 8);
+    uint sco_len = uint(payload[2]) | (uint(payload[3]) << 8);
+    uint scg_len = uint(payload[4]) | (uint(payload[5]) << 8);
+
+    if (lid == 0u) {
+        tg_chan_ok[0] = decode_rice_chan(payload + 6u, sy_len, d.tile_w, d.tile_h, 8, tg_sy);
+    } else if (lid == 1u) {
+        tg_chan_ok[1] = decode_rice_chan(payload + 6u + sy_len, sco_len, d.tile_w, d.tile_h, 10, tg_sco);
+    } else if (lid == 2u) {
+        tg_chan_ok[2] = decode_rice_chan(payload + 6u + sy_len + sco_len, scg_len, d.tile_w, d.tile_h, 10, tg_scg);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!tg_chan_ok[0] || !tg_chan_ok[1] || !tg_chan_ok[2]) {
+        if (lid == 0u) atomic_store_explicit(err_flag, 1u, memory_order_relaxed);
+        return;
+    }
 
     if (d.mode == 3u) {
-        // MED sequential scanline reconstruction on thread 0 (L1 shared mem)
+        // MED scanline reconstruction: 3 channels reconstructed in parallel across lanes 0, 1, 2
         if (lid == 0u) {
             for (uint y = 0u; y < d.tile_h; ++y) {
                 for (uint x = 0u; x < d.tile_w; ++x) {
                     uint i = y * d.tile_w + x;
-                    int py = med_predict_i((x > 0u) ? tg_y[i - 1u] : 0, (y > 0u) ? tg_y[i - d.tile_w] : 0,
-                                           (x > 0u && y > 0u) ? tg_y[i - d.tile_w - 1u] : 0);
-                    tg_y[i] = int(uchar((py + zigzag_decode_i(tg_sy[i])) & 0xFF));
-
-                    int pco = med_predict_i((x > 0u) ? tg_co[i - 1u] : 0, (y > 0u) ? tg_co[i - d.tile_w] : 0,
-                                            (x > 0u && y > 0u) ? tg_co[i - d.tile_w - 1u] : 0);
-                    tg_co[i] = pco + zigzag_decode_i(tg_sco[i]);
-
-                    int pcg = med_predict_i((x > 0u) ? tg_cg[i - 1u] : 0, (y > 0u) ? tg_cg[i - d.tile_w] : 0,
-                                            (x > 0u && y > 0u) ? tg_cg[i - d.tile_w - 1u] : 0);
-                    tg_cg[i] = pcg + zigzag_decode_i(tg_scg[i]);
+                    int py = med_predict_i((x > 0u) ? int(tg_y[i - 1u]) : 0,
+                                           (y > 0u) ? int(tg_y[i - d.tile_w]) : 0,
+                                           (x > 0u && y > 0u) ? int(tg_y[i - d.tile_w - 1u]) : 0);
+                    tg_y[i] = uchar((py + zigzag_decode_i(tg_sy[i])) & 0xFF);
+                }
+            }
+        } else if (lid == 1u) {
+            for (uint y = 0u; y < d.tile_h; ++y) {
+                for (uint x = 0u; x < d.tile_w; ++x) {
+                    uint i = y * d.tile_w + x;
+                    int pco = med_predict_i((x > 0u) ? int(tg_co[i - 1u]) : 0,
+                                            (y > 0u) ? int(tg_co[i - d.tile_w]) : 0,
+                                            (x > 0u && y > 0u) ? int(tg_co[i - d.tile_w - 1u]) : 0);
+                    tg_co[i] = short(pco + zigzag_decode_i(tg_sco[i]));
+                }
+            }
+        } else if (lid == 2u) {
+            for (uint y = 0u; y < d.tile_h; ++y) {
+                for (uint x = 0u; x < d.tile_w; ++x) {
+                    uint i = y * d.tile_w + x;
+                    int pcg = med_predict_i((x > 0u) ? int(tg_cg[i - 1u]) : 0,
+                                            (y > 0u) ? int(tg_cg[i - d.tile_w]) : 0,
+                                            (x > 0u && y > 0u) ? int(tg_cg[i - d.tile_w - 1u]) : 0);
+                    tg_cg[i] = short(pcg + zigzag_decode_i(tg_scg[i]));
                 }
             }
         }
@@ -317,24 +372,25 @@ kernel void cs_decode_tiles(
             uint x = i % d.tile_w;
             uint y = i / d.tile_w;
             uchar r = 0, g = 0, b = 0;
-            ycocgr_to_rgb8_i(tg_y[i], tg_co[i], tg_cg[i], r, g, b);
-            device uchar* dst = curr_bgra + ulong(d.tile_y + y) * ulong(params.stride) + ulong(d.tile_x + x) * 4ul;
-            dst[0] = b; dst[1] = g; dst[2] = r; dst[3] = 255u;
+            ycocgr_to_rgb8_i(int(tg_y[i]), int(tg_co[i]), int(tg_cg[i]), r, g, b);
+            curr_u32[ulong(d.tile_y + y) * ulong(stride_u32) + ulong(d.tile_x + x)] =
+                uint(b) | (uint(g) << 8) | (uint(r) << 16) | 0xFF000000u;
         }
     } else {
         // Mode 4: TEMPORAL_RICE (100% parallel across all 32 threads!)
         for (uint i = lid; i < pixels; i += 32u) {
             uint x = i % d.tile_w;
             uint y = i / d.tile_w;
-            device uchar* px = curr_bgra + ulong(d.tile_y + y) * ulong(params.stride) + ulong(d.tile_x + x) * 4ul;
+            ulong px_idx = ulong(d.tile_y + y) * ulong(stride_u32) + ulong(d.tile_x + x);
+            uint prev_px = curr_u32[px_idx];
             int py = 0, pco = 0, pcg = 0;
-            rgb8_to_ycocgr_i(px[2], px[1], px[0], py, pco, pcg);
+            rgb8_to_ycocgr_i((prev_px >> 16) & 0xFFu, (prev_px >> 8) & 0xFFu, prev_px & 0xFFu, py, pco, pcg);
             int yv = int(uchar((py + zigzag_decode_i(tg_sy[i])) & 0xFF));
             int cov = pco + zigzag_decode_i(tg_sco[i]);
             int cgv = pcg + zigzag_decode_i(tg_scg[i]);
             uchar r = 0, g = 0, b = 0;
             ycocgr_to_rgb8_i(yv, cov, cgv, r, g, b);
-            px[0] = b; px[1] = g; px[2] = r; px[3] = 255u;
+            curr_u32[px_idx] = uint(b) | (uint(g) << 8) | (uint(r) << 16) | 0xFF000000u;
         }
     }
 }
@@ -441,4 +497,56 @@ fragment half4 fs_video_linear(VideoVertex in [[stage_in]], texture2d<half> tex 
 fragment half4 fs_overlay(VideoVertex in [[stage_in]], texture2d<half> tex [[texture(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
     return tex.sample(s, in.texCoord);
+}
+
+struct BufVideoParams {
+    uint width;
+    uint height;
+    uint stride_px;
+    uint pad;
+};
+
+inline half4 unpack_bgra_u32(uint v) {
+    half b = half(v & 0xFFu) * (1.0h / 255.0h);
+    half g = half((v >> 8) & 0xFFu) * (1.0h / 255.0h);
+    half r = half((v >> 16) & 0xFFu) * (1.0h / 255.0h);
+    return half4(r, g, b, 1.0h);
+}
+
+fragment half4 fs_video_buf_nearest(
+    VideoVertex in [[stage_in]],
+    device const uint* px [[buffer(0)]],
+    constant BufVideoParams& p [[buffer(1)]])
+{
+    int x = clamp(int(floor(in.texCoord.x * float(p.width))), 0, int(p.width) - 1);
+    int y = clamp(int(floor(in.texCoord.y * float(p.height))), 0, int(p.height) - 1);
+    return unpack_bgra_u32(px[ulong(y) * ulong(p.stride_px) + ulong(x)]);
+}
+
+fragment half4 fs_video_buf_linear(
+    VideoVertex in [[stage_in]],
+    device const uint* px [[buffer(0)]],
+    constant BufVideoParams& p [[buffer(1)]])
+{
+    float fx = in.texCoord.x * float(p.width) - 0.5f;
+    float fy = in.texCoord.y * float(p.height) - 0.5f;
+    int x0 = int(floor(fx));
+    int y0 = int(floor(fy));
+    half tx = half(fx - float(x0));
+    half ty = half(fy - float(y0));
+    int max_x = int(p.width) - 1;
+    int max_y = int(p.height) - 1;
+    int x0c = clamp(x0, 0, max_x);
+    int x1c = clamp(x0 + 1, 0, max_x);
+    int y0c = clamp(y0, 0, max_y);
+    int y1c = clamp(y0 + 1, 0, max_y);
+    ulong r0 = ulong(y0c) * ulong(p.stride_px);
+    ulong r1 = ulong(y1c) * ulong(p.stride_px);
+    half4 c00 = unpack_bgra_u32(px[r0 + ulong(x0c)]);
+    half4 c10 = unpack_bgra_u32(px[r0 + ulong(x1c)]);
+    half4 c01 = unpack_bgra_u32(px[r1 + ulong(x0c)]);
+    half4 c11 = unpack_bgra_u32(px[r1 + ulong(x1c)]);
+    half4 top = mix(c00, c10, tx);
+    half4 bot = mix(c01, c11, tx);
+    return half4(mix(top, bot, ty).rgb, 1.0h);
 }
