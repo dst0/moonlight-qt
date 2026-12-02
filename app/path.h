@@ -8,7 +8,6 @@ class Path
 public:
     static QString getLogDir();
     static QString getBoxArtCacheDir();
-    static QString getQmlCacheDir();
 
     // Reads only the copy compiled into the binary (":/data/<fileName>"), never a file from
     // the user-writable cache, the working directory or another on-disk location. Every data
@@ -25,5 +24,4 @@ private:
     static QString s_CacheDir;
     static QString s_LogDir;
     static QString s_BoxArtCacheDir;
-    static QString s_QmlCacheDir;
 };

@@ -452,10 +452,8 @@ int main(int argc, char *argv[])
         Path::initialize(false);
     }
 
-    // Override the default QML cache directory with the one we chose
-    if (qEnvironmentVariableIsEmpty("QML_DISK_CACHE_PATH")) {
-        qputenv("QML_DISK_CACHE_PATH", Path::getQmlCacheDir().toUtf8());
-    }
+    // Never load QML bytecode from a user-writable cache folder (see QmlNetworkPolicy)
+    QmlNetworkPolicy::disableDiskCache();
 
 #ifdef Q_OS_WIN32
     // Grab the original std handles before we potentially redirect them later

@@ -45,6 +45,14 @@ bool QmlNetworkPolicy::isAllowedUrl(const QUrl& url)
     return scheme == QLatin1String("qrc") || scheme == QLatin1String("file") || scheme == QLatin1String("data");
 }
 
+void QmlNetworkPolicy::disableDiskCache()
+{
+    qunsetenv("QML_FORCE_DISK_CACHE");
+    qunsetenv("QML_DISK_CACHE");
+    qunsetenv("QML_DISK_CACHE_PATH");
+    qputenv("QML_DISABLE_DISK_CACHE", "1");
+}
+
 void QmlNetworkPolicy::install(QQmlEngine& engine)
 {
     static LocalOnlyNetworkAccessManagerFactory factory;

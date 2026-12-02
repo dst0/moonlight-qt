@@ -20,6 +20,13 @@ bool isAllowedUrl(const QUrl& url);
 // Installs the local-only factory on the engine. Call before loading any QML.
 void install(QQmlEngine& engine);
 
+// Turns the QML disk cache off for this process: compiled units are never read from or
+// written to disk. Qt validates a cached unit only by its URL and an MD5 of the QML source,
+// so another local app could plant bytecode in the cache folder and run it inside the app.
+// Clears QML_FORCE_DISK_CACHE (which would override the switch) and the cache path. Call
+// before the first QQmlEngine is created.
+void disableDiskCache();
+
 } // namespace QmlNetworkPolicy
 
 // Network access manager that answers every non-local request with an immediate
