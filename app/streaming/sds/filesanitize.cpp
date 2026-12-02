@@ -8,7 +8,11 @@
 #include <QVector>
 
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 #ifdef Q_OS_UNIX
 #include <dirent.h>
@@ -24,6 +28,18 @@
 #include <stdio.h> // renameatx_np
 #include <sys/acl.h>
 #include <sys/xattr.h>
+#endif
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
 #endif
 
 namespace Sds {
@@ -424,6 +440,379 @@ bool setQuarantineAttribute(int fd, QString* error)
 #endif
 }
 
+#ifdef Q_OS_WIN
+
+struct WindowsDownloadState
+{
+    QString absolutePath;
+    QString userSid;
+    QByteArray userSidStorage;
+    std::vector<HANDLE> directoryHandles;
+
+    ~WindowsDownloadState()
+    {
+        for (auto handle = directoryHandles.rbegin(); handle != directoryHandles.rend(); ++handle) {
+            if (*handle != INVALID_HANDLE_VALUE) {
+                ::CloseHandle(*handle);
+            }
+        }
+    }
+
+    HANDLE directory() const
+    {
+        return directoryHandles.empty() ? INVALID_HANDLE_VALUE : directoryHandles.back();
+    }
+
+    PSID userSidValue() const
+    {
+        return reinterpret_cast<TOKEN_USER*>(const_cast<char*>(userSidStorage.constData()))->User.Sid;
+    }
+};
+
+QString windowsError(DWORD code = ::GetLastError())
+{
+    return QStringLiteral("Windows error %1").arg(code);
+}
+
+bool currentUserSid(QString* sidText, QByteArray* sidStorage)
+{
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+
+    DWORD required = 0;
+    ::GetTokenInformation(token, TokenUser, nullptr, 0, &required);
+    if (required == 0) {
+        ::CloseHandle(token);
+        return false;
+    }
+    sidStorage->resize(static_cast<int>(required));
+    bool ok = ::GetTokenInformation(token, TokenUser, sidStorage->data(), required, &required) != FALSE;
+    ::CloseHandle(token);
+    if (!ok) {
+        return false;
+    }
+
+    LPWSTR text = nullptr;
+    auto* tokenUser = reinterpret_cast<TOKEN_USER*>(sidStorage->data());
+    if (!::ConvertSidToStringSidW(tokenUser->User.Sid, &text)) {
+        return false;
+    }
+    *sidText = QString::fromWCharArray(text);
+    ::LocalFree(text);
+    return !sidText->isEmpty();
+}
+
+bool privateSecurityAttributes(const QString& userSid, SECURITY_ATTRIBUTES* attributes,
+                               PSECURITY_DESCRIPTOR* descriptor)
+{
+    const QString sddl = QStringLiteral("O:%1D:P(A;OICI;FA;;;%1)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+            .arg(userSid);
+    if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                reinterpret_cast<LPCWSTR>(sddl.utf16()), SDDL_REVISION_1, descriptor, nullptr)) {
+        return false;
+    }
+    attributes->nLength = sizeof(*attributes);
+    attributes->lpSecurityDescriptor = *descriptor;
+    attributes->bInheritHandle = FALSE;
+    return true;
+}
+
+bool sidIsTrusted(PSID sid, PSID userSid, PSID systemSid, PSID administratorsSid)
+{
+    return ::EqualSid(sid, userSid) || ::EqualSid(sid, systemSid) || ::EqualSid(sid, administratorsSid);
+}
+
+bool hasRestrictedWindowsAcl(HANDLE handle, PSID userSid, bool requireOwner, DWORD untrustedRights)
+{
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    DWORD result = ::GetSecurityInfo(handle, SE_FILE_OBJECT,
+                                     OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                     &owner, nullptr, &dacl, nullptr, &descriptor);
+    if (result != ERROR_SUCCESS || descriptor == nullptr || dacl == nullptr ||
+            (requireOwner && (owner == nullptr || !::EqualSid(owner, userSid)))) {
+        if (descriptor != nullptr) ::LocalFree(descriptor);
+        return false;
+    }
+
+    BYTE systemBuffer[SECURITY_MAX_SID_SIZE];
+    DWORD systemSize = sizeof(systemBuffer);
+    BYTE administratorsBuffer[SECURITY_MAX_SID_SIZE];
+    DWORD administratorsSize = sizeof(administratorsBuffer);
+    bool safe = ::CreateWellKnownSid(WinLocalSystemSid, nullptr, systemBuffer, &systemSize) &&
+            ::CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administratorsBuffer, &administratorsSize);
+    ACL_SIZE_INFORMATION aclInfo{};
+    if (safe && !::GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation)) {
+        safe = false;
+    }
+
+    GENERIC_MAPPING fileMapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    for (DWORD index = 0; safe && index < aclInfo.AceCount; ++index) {
+        void* rawAce = nullptr;
+        if (!::GetAce(dacl, index, &rawAce) || rawAce == nullptr) {
+            safe = false;
+            break;
+        }
+        auto* header = static_cast<ACE_HEADER*>(rawAce);
+        if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
+            continue;
+        }
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            safe = false;
+            break;
+        }
+        if ((header->AceFlags & INHERIT_ONLY_ACE) != 0) {
+            continue;
+        }
+
+        auto* allowAce = static_cast<ACCESS_ALLOWED_ACE*>(rawAce);
+        DWORD mask = allowAce->Mask;
+        ::MapGenericMask(&mask, &fileMapping);
+        PSID trusteeSid = &allowAce->SidStart;
+        if (!sidIsTrusted(trusteeSid, userSid, systemBuffer, administratorsBuffer) &&
+                (mask & untrustedRights) != 0) {
+            safe = false;
+        }
+    }
+
+    ::LocalFree(descriptor);
+    return safe;
+}
+
+bool hasPrivateWindowsAcl(HANDLE handle, PSID userSid, bool requireOwner)
+{
+    return hasRestrictedWindowsAcl(handle, userSid, requireOwner,
+                                   FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | WRITE_DAC | WRITE_OWNER);
+}
+
+bool hasSafeWindowsDirectoryParent(HANDLE handle, PSID userSid)
+{
+    const DWORD mutationRights = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD |
+            FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER;
+    return hasRestrictedWindowsAcl(handle, userSid, false, mutationRights);
+}
+
+bool validWindowsComponent(const QString& name)
+{
+    if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String("..") ||
+            name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' '))) {
+        return false;
+    }
+    for (QChar character : name) {
+        const ushort code = character.unicode();
+        if (code < 0x20 || QStringLiteral("<>:\"/\\|?*").contains(character)) {
+            return false;
+        }
+    }
+
+    QString stem = name.section(QLatin1Char('.'), 0, 0).toUpper();
+    while (stem.endsWith(QLatin1Char('.')) || stem.endsWith(QLatin1Char(' '))) {
+        stem.chop(1);
+    }
+    static const QRegularExpression reserved(QStringLiteral(
+            "^(CON|PRN|AUX|NUL|CONIN\\$|CONOUT\\$|CLOCK\\$|COM[1-9¹²³]|LPT[1-9¹²³])$"));
+    return !reserved.match(stem).hasMatch();
+}
+
+bool validPartName(const QString& name)
+{
+    static const QRegularExpression partPattern(QStringLiteral("^\\.[0-9a-f]{32}\\.part$"));
+    return partPattern.match(name).hasMatch();
+}
+
+bool normalizeWindowsPath(const QString& input, QString* absolutePath, QStringList* components)
+{
+    QString path = QDir::toNativeSeparators(input);
+    path.replace(QLatin1Char('/'), QLatin1Char('\\'));
+    if (path.size() < 3 || path.at(1) != QLatin1Char(':') || path.at(2) != QLatin1Char('\\') ||
+            path.startsWith(QStringLiteral("\\\\"))) {
+        return false;
+    }
+    while (path.size() > 3 && path.endsWith(QLatin1Char('\\'))) {
+        path.chop(1);
+    }
+    if (path.contains(QStringLiteral("\\\\"))) {
+        return false;
+    }
+
+    const QStringList parts = path.mid(3).split(QLatin1Char('\\'), Qt::KeepEmptyParts);
+    for (const QString& part : parts) {
+        if (part.isEmpty() || !validWindowsComponent(part)) {
+            return false;
+        }
+        components->append(part);
+    }
+
+    *absolutePath = QStringLiteral("\\\\?\\") + path;
+    return true;
+}
+
+bool getFileIdentity(HANDLE handle, BY_HANDLE_FILE_INFORMATION* info)
+{
+    return ::GetFileInformationByHandle(handle, info) != FALSE;
+}
+
+bool sameFileIdentity(const BY_HANDLE_FILE_INFORMATION& left, const BY_HANDLE_FILE_INFORMATION& right)
+{
+    return left.dwVolumeSerialNumber == right.dwVolumeSerialNumber &&
+            left.nFileIndexHigh == right.nFileIndexHigh && left.nFileIndexLow == right.nFileIndexLow;
+}
+
+bool verifyPartPath(const WindowsDownloadState* state, const QString& partName, HANDLE file,
+                    QString* error)
+{
+    if (!validPartName(partName)) {
+        if (error) *error = QStringLiteral("download part name is invalid");
+        return false;
+    }
+    const QString partPath = state->absolutePath + QLatin1Char('\\') + partName;
+    HANDLE namedFile = ::CreateFileW(reinterpret_cast<LPCWSTR>(partPath.utf16()), FILE_READ_ATTRIBUTES | READ_CONTROL,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                     OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (namedFile == INVALID_HANDLE_VALUE) {
+        if (error) *error = QStringLiteral("cannot verify download part: %1").arg(windowsError());
+        return false;
+    }
+
+    BY_HANDLE_FILE_INFORMATION openedInfo{};
+    BY_HANDLE_FILE_INFORMATION namedInfo{};
+    const bool safe = getFileIdentity(file, &openedInfo) && getFileIdentity(namedFile, &namedInfo) &&
+            (openedInfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
+            (namedInfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
+            openedInfo.nNumberOfLinks == 1 && sameFileIdentity(openedInfo, namedInfo) &&
+            hasPrivateWindowsAcl(file, state->userSidValue(), true);
+    ::CloseHandle(namedFile);
+    if (!safe && error) *error = QStringLiteral("download part identity or permissions are invalid");
+    return safe;
+}
+
+int windowsErrorToErrno(DWORD error)
+{
+    switch (error) {
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS:
+        return EEXIST;
+    case ERROR_ACCESS_DENIED:
+        return EACCES;
+    case ERROR_INVALID_HANDLE:
+        return EBADF;
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+        return ENOENT;
+    case ERROR_DISK_FULL:
+        return ENOSPC;
+    default:
+        return EIO;
+    }
+}
+
+int renameHandleNoReplace(HANDLE file, HANDLE directory, const QString& to)
+{
+    if (directory == INVALID_HANDLE_VALUE || !validWindowsComponent(to)) {
+        return EINVAL;
+    }
+    const size_t nameBytes = static_cast<size_t>(to.size()) * sizeof(wchar_t);
+    const size_t bufferSize = offsetof(FILE_RENAME_INFO, FileName) + nameBytes;
+    std::vector<BYTE> buffer(bufferSize);
+    auto* renameInfo = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    renameInfo->ReplaceIfExists = FALSE;
+    renameInfo->RootDirectory = directory;
+    renameInfo->FileNameLength = static_cast<DWORD>(nameBytes);
+    std::memcpy(renameInfo->FileName, to.utf16(), nameBytes);
+    if (::SetFileInformationByHandle(file, FileRenameInfo, renameInfo, static_cast<DWORD>(bufferSize))) {
+        return 0;
+    }
+    return windowsErrorToErrno(::GetLastError());
+}
+
+bool markHandleForDeletion(HANDLE file)
+{
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+    return ::SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition)) != FALSE;
+}
+
+bool setWindowsZoneIdentifier(const WindowsDownloadState* state, const QString& partName, QString* error)
+{
+    const QString streamPath = state->absolutePath + QLatin1Char('\\') + partName +
+            QStringLiteral(":Zone.Identifier");
+    HANDLE stream = ::CreateFileW(reinterpret_cast<LPCWSTR>(streamPath.utf16()), GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (stream == INVALID_HANDLE_VALUE) {
+        if (error) *error = QStringLiteral("cannot create Zone.Identifier: %1").arg(windowsError());
+        return false;
+    }
+
+    static const char marker[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    DWORD written = 0;
+    const bool saved = ::WriteFile(stream, marker, static_cast<DWORD>(sizeof(marker) - 1), &written, nullptr) &&
+            written == sizeof(marker) - 1 && ::FlushFileBuffers(stream);
+    const DWORD savedError = saved ? ERROR_SUCCESS : ::GetLastError();
+    const bool closed = ::CloseHandle(stream) != FALSE;
+    if (!saved || !closed) {
+        if (error) *error = QStringLiteral("cannot persist Zone.Identifier: %1")
+                .arg(windowsError(saved ? ::GetLastError() : savedError));
+        return false;
+    }
+    return true;
+}
+
+void removeStaleWindowsPartFiles(const WindowsDownloadState* state)
+{
+    const QString pattern = state->absolutePath + QStringLiteral("\\.*.part");
+    WIN32_FIND_DATAW entry{};
+    HANDLE search = ::FindFirstFileW(reinterpret_cast<LPCWSTR>(pattern.utf16()), &entry);
+    if (search == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    static const QRegularExpression partPattern(QStringLiteral("^\\.[0-9a-f]{32}\\.part$"));
+    FILETIME now{};
+    ::GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER cutoff{};
+    cutoff.HighPart = now.dwHighDateTime;
+    cutoff.LowPart = now.dwLowDateTime;
+    constexpr ULONGLONG oneDay = 24ULL * 60 * 60 * 10000000;
+    cutoff.QuadPart = cutoff.QuadPart > oneDay ? cutoff.QuadPart - oneDay : 0;
+
+    do {
+        const QString name = QString::fromWCharArray(entry.cFileName);
+        if (!partPattern.match(name).hasMatch()) {
+            continue;
+        }
+
+        const QString path = state->absolutePath + QLatin1Char('\\') + name;
+        HANDLE file = ::CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()),
+                                    DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+
+        BY_HANDLE_FILE_INFORMATION info{};
+        const bool safeStaleFile = getFileIdentity(file, &info) &&
+                (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
+                info.nNumberOfLinks == 1 &&
+                hasPrivateWindowsAcl(file, state->userSidValue(), true);
+        ULARGE_INTEGER modified{};
+        modified.HighPart = info.ftLastWriteTime.dwHighDateTime;
+        modified.LowPart = info.ftLastWriteTime.dwLowDateTime;
+        if (safeStaleFile && modified.QuadPart < cutoff.QuadPart) {
+            markHandleForDeletion(file);
+        }
+        ::CloseHandle(file);
+    } while (::FindNextFileW(search, &entry));
+
+    ::FindClose(search);
+}
+
+#endif
+
 #ifdef Q_OS_UNIX
 
 DownloadDir::DownloadDir(const QString& path) :
@@ -668,9 +1057,268 @@ void DownloadDir::discardPartFile(int fd, const QString& partName)
     }
 }
 
-#else // !Q_OS_UNIX
+#elif defined(Q_OS_WIN)
 
-// Downloads are only implemented for POSIX clients (the fork ships on macOS).
+DownloadDir::DownloadDir(const QString& path) : m_Path(path), m_WindowsState(nullptr) {}
+
+DownloadDir::~DownloadDir()
+{
+    delete static_cast<WindowsDownloadState*>(m_WindowsState);
+}
+
+bool DownloadDir::open(QString* error)
+{
+    if (m_WindowsState != nullptr) {
+        return true;
+    }
+
+    QString absolutePath;
+    QStringList components;
+    if (!normalizeWindowsPath(m_Path, &absolutePath, &components)) {
+        if (error) *error = QStringLiteral("download folder must be a valid local absolute path");
+        return false;
+    }
+    const QString driveRoot = absolutePath.mid(4, 3);
+    if (::GetDriveTypeW(reinterpret_cast<LPCWSTR>(driveRoot.utf16())) != DRIVE_FIXED) {
+        if (error) *error = QStringLiteral("download folder must be on a local fixed drive");
+        return false;
+    }
+
+    auto state = std::make_unique<WindowsDownloadState>();
+    state->absolutePath = absolutePath;
+    if (!currentUserSid(&state->userSid, &state->userSidStorage)) {
+        if (error) *error = QStringLiteral("cannot identify the current Windows user");
+        return false;
+    }
+
+    const QString rootPath = absolutePath.left(7);
+    HANDLE root = ::CreateFileW(reinterpret_cast<LPCWSTR>(rootPath.utf16()),
+                                FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (root == INVALID_HANDLE_VALUE) {
+        if (error) *error = QStringLiteral("cannot open the download volume: %1").arg(windowsError());
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION rootInfo{};
+    if (!getFileIdentity(root, &rootInfo) || (rootInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+            (rootInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        ::CloseHandle(root);
+        if (error) *error = QStringLiteral("download volume root is not a real directory");
+        return false;
+    }
+    state->directoryHandles.push_back(root);
+
+    QString currentPath = rootPath;
+    for (int index = 0; index < components.size(); ++index) {
+        currentPath += QLatin1Char('\\') + components.at(index);
+
+        if (!hasSafeWindowsDirectoryParent(state->directory(), state->userSidValue())) {
+            if (error) *error = QStringLiteral("download-folder ancestor permissions allow path substitution");
+            return false;
+        }
+
+        SECURITY_ATTRIBUTES attributes{};
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        if (!privateSecurityAttributes(state->userSid, &attributes, &descriptor)) {
+            if (error) *error = QStringLiteral("cannot prepare private download-folder permissions: %1").arg(windowsError());
+            return false;
+        }
+        const BOOL created = ::CreateDirectoryW(reinterpret_cast<LPCWSTR>(currentPath.utf16()), &attributes);
+        const DWORD createError = created ? ERROR_SUCCESS : ::GetLastError();
+        ::LocalFree(descriptor);
+        if (!created && createError != ERROR_ALREADY_EXISTS) {
+            if (error) *error = QStringLiteral("cannot create a download-folder component: %1").arg(windowsError(createError));
+            return false;
+        }
+
+        const bool isTarget = index == components.size() - 1;
+        DWORD access = FILE_READ_ATTRIBUTES | READ_CONTROL;
+        if (isTarget) access |= FILE_LIST_DIRECTORY | FILE_ADD_FILE;
+        HANDLE directory = ::CreateFileW(reinterpret_cast<LPCWSTR>(currentPath.utf16()), access,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (directory == INVALID_HANDLE_VALUE) {
+            if (error) *error = QStringLiteral("cannot open a download-folder component: %1").arg(windowsError());
+            return false;
+        }
+
+        BY_HANDLE_FILE_INFORMATION directoryInfo{};
+        const bool validDirectory = getFileIdentity(directory, &directoryInfo) &&
+                (directoryInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                (directoryInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                (!isTarget || hasPrivateWindowsAcl(directory, state->userSidValue(), true));
+        if (!validDirectory) {
+            ::CloseHandle(directory);
+            if (error) *error = QStringLiteral("download-folder path contains a reparse point or unsafe permissions");
+            return false;
+        }
+        state->directoryHandles.push_back(directory);
+    }
+
+    m_WindowsState = state.release();
+    removeStaleWindowsPartFiles(static_cast<WindowsDownloadState*>(m_WindowsState));
+    return true;
+}
+
+int DownloadDir::createPartFile(QString* partName, QString* error)
+{
+    auto* state = static_cast<WindowsDownloadState*>(m_WindowsState);
+    if (state == nullptr || partName == nullptr) {
+        if (error) *error = QStringLiteral("download folder is not open");
+        return -1;
+    }
+    if (!hasPrivateWindowsAcl(state->directory(), state->userSidValue(), true)) {
+        if (error) *error = QStringLiteral("download folder permissions are no longer private");
+        return -1;
+    }
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        quint64 random[2];
+        QRandomGenerator::system()->fillRange(random);
+        const QString name = QStringLiteral(".%1%2.part")
+                .arg(random[0], 16, 16, QLatin1Char('0'))
+                .arg(random[1], 16, 16, QLatin1Char('0'));
+        const QString path = state->absolutePath + QLatin1Char('\\') + name;
+
+        SECURITY_ATTRIBUTES attributes{};
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        if (!privateSecurityAttributes(state->userSid, &attributes, &descriptor)) {
+            if (error) *error = QStringLiteral("cannot prepare private download-file permissions: %1").arg(windowsError());
+            return -1;
+        }
+        HANDLE file = ::CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()),
+                                    GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, CREATE_NEW,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        const DWORD createError = file == INVALID_HANDLE_VALUE ? ::GetLastError() : ERROR_SUCCESS;
+        ::LocalFree(descriptor);
+        if (file == INVALID_HANDLE_VALUE) {
+            if (createError == ERROR_FILE_EXISTS || createError == ERROR_ALREADY_EXISTS) continue;
+            if (error) *error = QStringLiteral("cannot create a private download part: %1").arg(windowsError(createError));
+            return -1;
+        }
+
+        BY_HANDLE_FILE_INFORMATION fileInfo{};
+        if (!getFileIdentity(file, &fileInfo) ||
+                (fileInfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+                fileInfo.nNumberOfLinks != 1 || !hasPrivateWindowsAcl(file, state->userSidValue(), true)) {
+            markHandleForDeletion(file);
+            ::CloseHandle(file);
+            if (error) *error = QStringLiteral("new download part has unsafe identity or permissions");
+            return -1;
+        }
+
+        const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(file), _O_WRONLY | _O_BINARY);
+        if (fd < 0) {
+            markHandleForDeletion(file);
+            ::CloseHandle(file);
+            if (error) *error = QStringLiteral("cannot create a download file descriptor");
+            return -1;
+        }
+        *partName = name;
+        return fd;
+    }
+
+    if (error) *error = QStringLiteral("cannot allocate a unique download part name");
+    return -1;
+}
+
+int DownloadDir::renameNoReplace(const QString& from, const QString& to)
+{
+    auto* state = static_cast<WindowsDownloadState*>(m_WindowsState);
+    if (state == nullptr || !validWindowsComponent(from) || !validWindowsComponent(to) ||
+            !hasPrivateWindowsAcl(state->directory(), state->userSidValue(), true)) {
+        return EINVAL;
+    }
+
+    const QString sourcePath = state->absolutePath + QLatin1Char('\\') + from;
+    HANDLE source = ::CreateFileW(reinterpret_cast<LPCWSTR>(sourcePath.utf16()),
+                                  DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (source == INVALID_HANDLE_VALUE) {
+        return windowsErrorToErrno(::GetLastError());
+    }
+    BY_HANDLE_FILE_INFORMATION sourceInfo{};
+    const bool safe = getFileIdentity(source, &sourceInfo) &&
+            (sourceInfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
+            sourceInfo.nNumberOfLinks == 1 && hasPrivateWindowsAcl(source, state->userSidValue(), true);
+    const int result = safe ? renameHandleNoReplace(source, state->directory(), to) : EACCES;
+    ::CloseHandle(source);
+    return result;
+}
+
+bool DownloadDir::finalizePartFile(int fd, const QString& partName, const QString& sanitizedName,
+                                   QString* finalName, QString* error)
+{
+    auto* state = static_cast<WindowsDownloadState*>(m_WindowsState);
+    const bool validName = !sanitizedName.isEmpty() && sanitizeFileName(sanitizedName) == sanitizedName &&
+            validWindowsComponent(sanitizedName);
+    if (state == nullptr || fd < 0 || !validName || finalName == nullptr) {
+        if (error) *error = QStringLiteral("refusing an invalid download file or name");
+        discardPartFile(fd, partName);
+        return false;
+    }
+
+    HANDLE file = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+    if (file == INVALID_HANDLE_VALUE ||
+            !hasPrivateWindowsAcl(state->directory(), state->userSidValue(), true) ||
+            !verifyPartPath(state, partName, file, error)) {
+        if (error && error->isEmpty()) *error = QStringLiteral("download part file identity is invalid");
+        discardPartFile(fd, partName);
+        return false;
+    }
+    if (!setWindowsZoneIdentifier(state, partName, error)) {
+        discardPartFile(fd, partName);
+        return false;
+    }
+    if (!::FlushFileBuffers(file)) {
+        const DWORD flushError = ::GetLastError();
+        if (error) *error = QStringLiteral("cannot persist the received download: %1").arg(windowsError(flushError));
+        discardPartFile(fd, partName);
+        return false;
+    }
+
+    for (int index = 0; index <= kMaxCollisionIndex; ++index) {
+        const QString candidate = collisionName(sanitizedName, index);
+        if (candidate.isEmpty() || !validWindowsComponent(candidate)) {
+            continue;
+        }
+        const int result = renameHandleNoReplace(file, state->directory(), candidate);
+        if (result == 0) {
+            *finalName = candidate;
+            ::_close(fd);
+            return true;
+        }
+        if (result != EEXIST) {
+            if (error) *error = QStringLiteral("cannot publish download (error %1)").arg(result);
+            discardPartFile(fd, partName);
+            return false;
+        }
+    }
+
+    if (error) *error = QStringLiteral("no free file name for %1").arg(sanitizedName);
+    discardPartFile(fd, partName);
+    return false;
+}
+
+void DownloadDir::discardPartFile(int fd, const QString& partName)
+{
+    auto* state = static_cast<WindowsDownloadState*>(m_WindowsState);
+    if (fd < 0) return;
+
+    HANDLE file = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+    if (state != nullptr && file != INVALID_HANDLE_VALUE && !partName.isEmpty()) {
+        QString ignored;
+        if (verifyPartPath(state, partName, file, &ignored)) {
+            markHandleForDeletion(file);
+        }
+    }
+    ::_close(fd);
+}
+
+#else // unsupported non-Unix, non-Windows platforms
 
 DownloadDir::DownloadDir(const QString& path) : m_Path(path), m_DirFd(-1) {}
 DownloadDir::~DownloadDir() {}

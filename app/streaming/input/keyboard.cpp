@@ -188,6 +188,12 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         }
         break;
 
+    case KeyComboSdsSendFiles:
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Detected send files combo");
+        Session::get()->requestSdsFilePicker();
+        break;
+
     case KeyComboToggleMicMute:
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected microphone mute toggle combo");

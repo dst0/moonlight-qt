@@ -64,6 +64,7 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
     options.files = prefs->fileTransfer && hostFiles;
     const auto hostFingerprint = QString::fromLatin1(cfg.serverCert.digest(QCryptographicHash::Sha256).toHex());
     options.fileClipboard = options.clipboard && options.files && prefs->fileClipboard &&
+            Sds::platformClipboardSupportsNativeFileClipboard() &&
             prefs->fileClipboardHosts.contains(hostFingerprint) &&
             sdsFeatures.contains(QStringLiteral("file_clipboard"));
     options.xdndDrop = options.files && sdsFeatures.contains(QStringLiteral("xdnd_drop"));
@@ -181,6 +182,19 @@ void SdsSession::handleDropFiles(double nx, double ny, const QStringList& paths)
 void SdsSession::downloadOutboxNow()
 {
     m_Controller->downloadOutboxNow(nowMs());
+}
+
+bool SdsSession::requestFilePicker()
+{
+    return m_Controller != nullptr && m_Controller->requestFilePicker(nowMs());
+}
+
+void SdsSession::sendFiles(const QStringList& paths)
+{
+    if (!m_Controller || paths.isEmpty()) {
+        return;
+    }
+    m_Controller->sendFiles(paths, nowMs());
 }
 
 bool SdsSession::ownsOverlay() const

@@ -4,6 +4,7 @@
 #include <QSslCertificate>
 #include <QSslKey>
 #include <QQuickWindow>
+#include <QUrl>
 
 #include <Limelight.h>
 #include <opus_multistream.h>
@@ -114,6 +115,9 @@ public:
     Q_INVOKABLE bool initialize(QQuickWindow* qtWindow);
     Q_INVOKABLE void start();
     Q_INVOKABLE void interrupt();
+    Q_INVOKABLE void sendFilesToHost(const QList<QUrl>& fileUrls);
+    Q_INVOKABLE void finishSdsFilePicker();
+    void requestSdsFilePicker();
     Q_PROPERTY(QStringList launchWarnings MEMBER m_LaunchWarnings NOTIFY launchWarningsChanged);
 
     static
@@ -144,6 +148,8 @@ signals:
     void stageFailed(QString stage, int errorCode, QString failingPorts);
 
     void connectionStarted();
+
+    void sdsFilePickerRequested();
 
     void displayLaunchError(QString text);
 
@@ -331,6 +337,7 @@ private:
 
     // secure-desktop-stream: clipboard and file transfer, valid only inside exec()'s SDL loop
     SdsSession* m_Sds = nullptr;
+    bool m_SdsFilePickerActive = false;
     bool m_DropBatchActive = false;
     QStringList m_PendingDropFiles;
     // secure-desktop-stream: microphone passthrough, alive between connection start and cleanup

@@ -48,7 +48,14 @@ public:
     // Creates the folder (mode 0700) if missing and opens it. Refuses a symlink, a
     // non-directory or a folder owned by another user.
     bool open(QString* error);
-    bool isOpen() const { return m_DirFd >= 0; }
+    bool isOpen() const
+    {
+#ifdef Q_OS_WIN
+        return m_WindowsState != nullptr;
+#else
+        return m_DirFd >= 0;
+#endif
+    }
     QString path() const { return m_Path; }
 
     // Creates a new hidden part file ".<random>.part" with
@@ -72,7 +79,11 @@ public:
 
 private:
     QString m_Path;
+#ifdef Q_OS_WIN
+    void* m_WindowsState;
+#else
     int m_DirFd;
+#endif
 };
 
 // Sets the quarantine attribute on an open file. No-op (returns true) on non-Apple systems.

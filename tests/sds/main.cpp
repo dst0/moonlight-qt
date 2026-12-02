@@ -1,8 +1,12 @@
-// secure-desktop-stream client tests. Set SDS_TEST_ONLY to a suite name (sanitizer,
-// downloaddir, clipboard, controller, client) to run just that suite.
+// secure-desktop-stream client tests. Set SDS_TEST_ONLY to a suite name to run one suite.
 
 #include <QByteArray>
+#include <QtGlobal>
+#if defined(Q_OS_DARWIN)
 #include <QCoreApplication>
+#else
+#include <QGuiApplication>
+#endif
 
 int runSanitizerTests(int argc, char** argv);
 int runDownloadDirTests(int argc, char** argv);
@@ -13,7 +17,12 @@ int runSdsClientTests(int argc, char** argv);
 
 int main(int argc, char** argv)
 {
+#if defined(Q_OS_DARWIN)
     QCoreApplication app(argc, argv);
+#else
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
+    QGuiApplication app(argc, argv);
+#endif
 
     const QByteArray only = qgetenv("SDS_TEST_ONLY");
     struct Suite

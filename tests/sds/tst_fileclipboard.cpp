@@ -14,6 +14,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#endif
 #ifdef Q_OS_DARWIN
 #include <sys/xattr.h>
 QStringList sdsTestPasteboardTypes(const QString& pasteboardName);
@@ -32,6 +39,11 @@ private slots:
     void codecRejects_data();
     void codecRejects();
     void sourceSnapshot();
+#ifdef Q_OS_WIN
+    void windowsRejectsUnsafePaths();
+    void windowsRejectsLinksAndHardLinks();
+    void windowsSourceHandleBlocksMutation();
+#endif
     void nativeFileUrls();
     void tmpCanonicalParentAndLazyProvider();
 };
@@ -150,10 +162,208 @@ void TestFileClipboard::sourceSnapshot()
     QCOMPARE(nfdDecoded.size(), 1);
     QCOMPARE(nfdDecoded[0].name, QStringLiteral("été.txt"));
     QCOMPARE(nfdDecoded[0].data, QByteArray("nfd-data"));
+#elif defined(Q_OS_WIN)
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = QDir::toNativeSeparators(temp.path() + QStringLiteral("/binary.txt"));
+    QByteArray contents = QByteArrayLiteral("first\r\n");
+    contents.append('\0');
+    contents.append(char(0x1a));
+    contents.append("last");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(contents), qint64(contents.size()));
+    file.close();
+
+    QString error;
+    const QByteArray json = snapshotClipboardFiles({path}, &error);
+    QVERIFY2(!json.isEmpty(), qPrintable(error));
+    QVERIFY(error.isEmpty());
+    QList<ClipboardFile> decoded;
+    QVERIFY(decodeFileClipboard(json, &decoded));
+    QCOMPARE(decoded.size(), 1);
+    QCOMPARE(decoded[0].name, QStringLiteral("binary.txt"));
+    QCOMPARE(decoded[0].data, contents);
+
+    QList<ClipboardEntryMeta> metadata;
+    QVERIFY2(inspectClipboardFiles({path}, kFileClipboardBytesMax, &metadata, &error), qPrintable(error));
+    QCOMPARE(metadata.size(), 1);
+    QCOMPARE(metadata[0].name, QStringLiteral("binary.txt"));
+    QCOMPARE(metadata[0].size, qint64(contents.size()));
+    QVERIFY(!inspectClipboardFiles({path}, contents.size() - 1, &metadata, &error));
+    QVERIFY(metadata.isEmpty());
+    QVERIFY(snapshotClipboardFiles({path, path}, &error).isEmpty());
+    QVERIFY(snapshotClipboardFiles({path}, nullptr) == json);
+
+    const QString nfdName = QString::fromUtf8("e\xCC\x81te\xCC\x81.txt");
+    const QString nfdPath = QDir::toNativeSeparators(temp.path() + QLatin1Char('/') + nfdName);
+    QFile nfdFile(nfdPath);
+    QVERIFY(nfdFile.open(QIODevice::WriteOnly));
+    QCOMPARE(nfdFile.write("nfd-data"), qint64(8));
+    nfdFile.close();
+    const QByteArray nfdJson = snapshotClipboardFiles({nfdPath}, &error);
+    QVERIFY2(!nfdJson.isEmpty(), qPrintable(error));
+    QList<ClipboardFile> nfdDecoded;
+    QVERIFY(decodeFileClipboard(nfdJson, &nfdDecoded));
+    QCOMPARE(nfdDecoded.size(), 1);
+    QCOMPARE(nfdDecoded[0].name, QStringLiteral("été.txt"));
+    QCOMPARE(nfdDecoded[0].data, QByteArray("nfd-data"));
+
+    const QString firstDirectory = QDir::toNativeSeparators(temp.path() + QStringLiteral("/first"));
+    const QString secondDirectory = QDir::toNativeSeparators(temp.path() + QStringLiteral("/second"));
+    QVERIFY(QDir().mkpath(firstDirectory));
+    QVERIFY(QDir().mkpath(secondDirectory));
+    const QString firstDuplicate = firstDirectory + QStringLiteral("/same.txt");
+    const QString secondDuplicate = secondDirectory + QStringLiteral("/same.txt");
+    for (const QString& duplicatePath : {firstDuplicate, secondDuplicate}) {
+        QFile duplicate(duplicatePath);
+        QVERIFY(duplicate.open(QIODevice::WriteOnly));
+        QCOMPARE(duplicate.write("same-name"), qint64(9));
+    }
+    QVERIFY(!inspectClipboardFiles({firstDuplicate, secondDuplicate}, kFileClipboardBytesMax,
+                                   &metadata, &error));
+    QVERIFY(metadata.isEmpty());
+    QVERIFY(snapshotClipboardFiles({firstDuplicate, secondDuplicate}, &error).isEmpty());
 #else
     QSKIP("POSIX source snapshot test");
 #endif
 }
+
+#ifdef Q_OS_WIN
+void TestFileClipboard::windowsRejectsUnsafePaths()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = QDir::toNativeSeparators(temp.path() + QStringLiteral("/source.txt"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("synthetic"), qint64(9));
+    file.close();
+
+    QString error;
+    QString normalizedName;
+    qint64 size = -1;
+    const QString driveRelative = path.left(2) + path.mid(3);
+    const QStringList rejected{
+        QStringLiteral("relative.txt"),
+        QStringLiteral("\\\\server\\share\\source.txt"),
+        QStringLiteral("\\\\?\\") + path,
+        QStringLiteral("\\\\.\\") + path,
+        driveRelative,
+        path + QStringLiteral(":alternate"),
+        path + QLatin1Char('.'),
+        path + QLatin1Char(' '),
+        path.left(3) + QStringLiteral("CON\\source.txt"),
+        path.left(3) + QStringLiteral("CON .txt\\source.txt"),
+        path.left(3) + QStringLiteral("NUL.txt"),
+        temp.path(),
+    };
+    for (const QString& rejectedPath : rejected) {
+        QVERIFY2(openVerifiedSourceFile(rejectedPath, &normalizedName, &size, false, &error) < 0,
+                 qPrintable(rejectedPath));
+        QVERIFY(!error.isEmpty());
+    }
+
+    const QString slashPath = QString(path).replace(QLatin1Char('\\'), QLatin1Char('/'));
+    const int descriptor = openVerifiedSourceFile(slashPath, &normalizedName, &size, true, &error);
+    QVERIFY2(descriptor >= 0, qPrintable(error));
+    QCOMPARE(normalizedName, QStringLiteral("source.txt"));
+    QCOMPARE(size, qint64(9));
+    QCOMPARE(_close(descriptor), 0);
+}
+
+void TestFileClipboard::windowsRejectsLinksAndHardLinks()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString target = QDir::toNativeSeparators(temp.path() + QStringLiteral("/target.txt"));
+    QFile file(target);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("synthetic"), qint64(9));
+    file.close();
+    QString error;
+
+    const QString hardLink = QDir::toNativeSeparators(temp.path() + QStringLiteral("/hard-link.txt"));
+    if (CreateHardLinkW(reinterpret_cast<const wchar_t*>(hardLink.utf16()),
+                        reinterpret_cast<const wchar_t*>(target.utf16()), nullptr)) {
+        QVERIFY(openVerifiedSourceFile(hardLink, nullptr, nullptr, false, &error) < 0);
+        QList<ClipboardEntryMeta> metadata;
+        QVERIFY(!inspectClipboardFiles({target}, kFileClipboardBytesMax, &metadata, &error));
+        QVERIFY(snapshotClipboardFiles({target}, &error).isEmpty());
+        QVERIFY(QFile::remove(hardLink));
+    }
+    else {
+        QWARN("The temporary volume does not support hard links; checking reparse points instead");
+    }
+
+    QList<ClipboardEntryMeta> metadata;
+
+    const QString leafLink = QDir::toNativeSeparators(temp.path() + QStringLiteral("/leaf-link.txt"));
+    const DWORD symlinkFlags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if (CreateSymbolicLinkW(reinterpret_cast<const wchar_t*>(leafLink.utf16()),
+                            reinterpret_cast<const wchar_t*>(target.utf16()), symlinkFlags)) {
+        QVERIFY(openVerifiedSourceFile(leafLink, nullptr, nullptr, false, &error) < 0);
+        QVERIFY(!inspectClipboardFiles({leafLink}, kFileClipboardBytesMax, &metadata, &error));
+        QVERIFY(snapshotClipboardFiles({leafLink}, &error).isEmpty());
+        QVERIFY(DeleteFileW(reinterpret_cast<const wchar_t*>(leafLink.utf16())));
+    }
+    else {
+        QWARN("Windows leaf symbolic links are unavailable; leaf reparse assertions were not exercised");
+    }
+
+    const QString directoryLink = QDir::toNativeSeparators(temp.path() + QStringLiteral("/directory-link"));
+    if (!CreateSymbolicLinkW(reinterpret_cast<const wchar_t*>(directoryLink.utf16()),
+                             reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(temp.path()).utf16()),
+                             SYMBOLIC_LINK_FLAG_DIRECTORY | symlinkFlags)) {
+        QWARN("Windows directory symlink creation is unavailable; leaf-link checks still ran");
+        return;
+    }
+    const QString throughLink = directoryLink + QStringLiteral("\\target.txt");
+    QVERIFY(openVerifiedSourceFile(throughLink, nullptr, nullptr, false, &error) < 0);
+    QVERIFY(!inspectClipboardFiles({throughLink}, kFileClipboardBytesMax, &metadata, &error));
+    QVERIFY(snapshotClipboardFiles({throughLink}, &error).isEmpty());
+    QVERIFY(RemoveDirectoryW(reinterpret_cast<const wchar_t*>(directoryLink.utf16())));
+}
+
+void TestFileClipboard::windowsSourceHandleBlocksMutation()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = QDir::toNativeSeparators(temp.path() + QStringLiteral("/locked.bin"));
+    QByteArray contents = QByteArrayLiteral("locked\r\n");
+    contents.append('\0');
+    contents.append(char(0x1a));
+    contents.append("bytes");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(contents), qint64(contents.size()));
+    file.close();
+
+    QString error;
+    const int descriptor = openVerifiedSourceFile(path, nullptr, nullptr, true, &error);
+    QVERIFY2(descriptor >= 0, qPrintable(error));
+    struct DescriptorGuard
+    {
+        int descriptor;
+        ~DescriptorGuard() { if (descriptor >= 0) _close(descriptor); }
+    } guard{descriptor};
+
+    HANDLE writer = CreateFileW(reinterpret_cast<const wchar_t*>(path.utf16()), GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY(writer == INVALID_HANDLE_VALUE);
+    QCOMPARE(GetLastError(), DWORD(ERROR_SHARING_VIOLATION));
+    QVERIFY(!QFile::remove(path));
+    QVERIFY(!QFile::rename(path, path + QStringLiteral(".renamed")));
+
+    QByteArray actual(contents.size(), Qt::Uninitialized);
+    QCOMPARE(_read(descriptor, actual.data(), static_cast<unsigned int>(actual.size())), actual.size());
+    QCOMPARE(actual, contents);
+    QCOMPARE(_close(descriptor), 0);
+    guard.descriptor = -1;
+    QVERIFY(QFile::remove(path));
+}
+#endif
 
 void TestFileClipboard::nativeFileUrls()
 {

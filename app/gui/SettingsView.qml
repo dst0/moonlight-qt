@@ -1811,7 +1811,7 @@ Flickable {
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
                     ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Drop files onto the stream window to send them to the host. Files the host puts in its outbox are saved to Downloads/Moonlight (Ctrl+Alt+Shift+O downloads them on demand).")
+                    ToolTip.text: qsTr("Drop files onto the stream window or press Ctrl+Alt+Shift+F to select files for the host inbox. Files in the host outbox are saved to Downloads/Moonlight (Ctrl+Alt+Shift+O downloads them on demand).")
                 }
 
                 CheckBox {

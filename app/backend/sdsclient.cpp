@@ -1537,7 +1537,6 @@ private:
             u->name = name;
             u->display = display;
 
-#ifdef Q_OS_UNIX
             QString verifiedName;
             qint64 verifiedSize = 0;
             QString openErr;
@@ -1547,24 +1546,13 @@ private:
                 continue;
             }
             if (!u->file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
-                ::close(fd);
+                closeSourceFileDescriptor(fd);
                 notice(QStringLiteral("Cannot read %1").arg(display));
                 continue;
             }
+            u->name = verifiedName;
+            u->display = elide(verifiedName);
             u->size = verifiedSize;
-#else
-            // Refuse directories and special files before open(): opening a FIFO would block
-            if (!fi.isFile()) {
-                notice(QStringLiteral("%1 is not a regular file").arg(display));
-                continue;
-            }
-            u->file.setFileName(path);
-            if (!u->file.open(QIODevice::ReadOnly)) {
-                notice(QStringLiteral("Cannot read %1").arg(display));
-                continue;
-            }
-            u->size = u->file.size();
-#endif
 
             if (u->size > m_Caps.limits.fileMax) {
                 notice(QStringLiteral("%1 is too large to send (limit %2)").arg(display, formatBytes(m_Caps.limits.fileMax)));

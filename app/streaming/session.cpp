@@ -676,6 +676,41 @@ void Session::clearStreamSecrets()
     OPENSSL_cleanse(m_StreamConfig.remoteInputAesIv, sizeof(m_StreamConfig.remoteInputAesIv));
 }
 
+void Session::requestSdsFilePicker()
+{
+    if (m_SdsFilePickerActive || m_Sds == nullptr || !m_Sds->requestFilePicker()) {
+        return;
+    }
+
+    if (m_InputHandler != nullptr) {
+        m_InputHandler->releaseInputForModalDialog();
+    }
+    m_SdsFilePickerActive = true;
+    emit sdsFilePickerRequested();
+}
+
+void Session::finishSdsFilePicker()
+{
+    m_SdsFilePickerActive = false;
+}
+
+void Session::sendFilesToHost(const QList<QUrl>& fileUrls)
+{
+    if (m_Sds == nullptr) {
+        return;
+    }
+
+    QStringList paths;
+    paths.reserve(fileUrls.size());
+    for (const QUrl& url : fileUrls) {
+        if (!url.isLocalFile()) {
+            return;
+        }
+        paths.append(url.toLocalFile());
+    }
+    m_Sds->sendFiles(paths);
+}
+
 bool Session::initialize(QQuickWindow* qtWindow)
 {
     m_QtWindow = qtWindow;
@@ -2451,6 +2486,32 @@ void Session::exec()
 
     // Hijack this thread to be the SDL main thread. We have to do this
     // because we want to suspend all Qt processing until the stream is over.
+    const auto isSdsFilePickerInputEvent = [](Uint32 type) {
+        switch (type) {
+        case SDL_KEYDOWN:
+        case SDL_KEYUP:
+        case SDL_MOUSEMOTION:
+        case SDL_MOUSEBUTTONDOWN:
+        case SDL_MOUSEBUTTONUP:
+        case SDL_MOUSEWHEEL:
+        case SDL_CONTROLLERAXISMOTION:
+        case SDL_CONTROLLERBUTTONDOWN:
+        case SDL_CONTROLLERBUTTONUP:
+        case SDL_FINGERDOWN:
+        case SDL_FINGERMOTION:
+        case SDL_FINGERUP:
+            return true;
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        case SDL_CONTROLLERSENSORUPDATE:
+        case SDL_CONTROLLERTOUCHPADDOWN:
+        case SDL_CONTROLLERTOUCHPADUP:
+        case SDL_CONTROLLERTOUCHPADMOTION:
+            return true;
+#endif
+        default:
+            return false;
+        }
+    };
     SDL_Event event;
     for (;;) {
         const auto overlays = m_PendingOverlays.take();
@@ -2466,6 +2527,9 @@ void Session::exec()
                 m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
             }
         }
+        if (m_SdsFilePickerActive) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        }
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
         // support to block on events rather than polling on Windows, macOS, X11,
@@ -2476,7 +2540,7 @@ void Session::exec()
         // NB: This behavior was introduced in SDL 2.0.16, but had a few critical
         // issues that could cause indefinite timeouts, delayed joystick detection,
         // and other problems.
-        if (!SDL_WaitEventTimeout(&event, 1000)) {
+        if (!SDL_WaitEventTimeout(&event, m_SdsFilePickerActive ? 10 : 1000)) {
             continue;
         }
 #else
@@ -2495,6 +2559,13 @@ void Session::exec()
             continue;
         }
 #endif
+        if (m_SdsFilePickerActive && (event.type == SDL_DROPFILE || event.type == SDL_DROPTEXT)) {
+            SDL_free(event.drop.file);
+            continue;
+        }
+        if (m_SdsFilePickerActive && isSdsFilePickerInputEvent(event.type)) {
+            continue;
+        }
         switch (event.type) {
         case SDL_QUIT:
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -2881,6 +2952,7 @@ DispatchDeferredCleanup:
         m_RefinementInbox->clear();
     }
     m_Sds = nullptr;
+    m_SdsFilePickerActive = false;
     sds.reset();
     // secure-desktop-stream: stop capturing before LiStopConnection() in the cleanup task
     if (m_Mic != nullptr) {

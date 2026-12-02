@@ -243,7 +243,7 @@ CenteredGridView {
                     }
                 }
                 NavigableMenuItem {
-                    visible: model.paired
+                    visible: model.paired && SystemProperties.isDarwin
                     text: model.fileClipboardApproved ? qsTr("Revoke File Clipboard") : qsTr("Approve File Clipboard")
                     onTriggered: {
                         var fingerprint = computerModel.fileClipboardFingerprint(index)

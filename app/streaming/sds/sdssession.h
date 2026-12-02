@@ -49,6 +49,8 @@ public:
     void handleUserEvent(int code);
     void handleDropFile(const char* path);
     void handleDropFiles(double nx, double ny, const QStringList& paths);
+    bool requestFilePicker();
+    void sendFiles(const QStringList& paths);
     void downloadOutboxNow();
 
 private:

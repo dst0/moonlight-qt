@@ -11,15 +11,29 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#ifdef Q_OS_UNIX
 #include <cerrno>
 #include <fcntl.h>
-#include <pwd.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
+#ifdef Q_OS_DARWIN
+#include <pwd.h>
+#include <sys/time.h>
+#endif
+#endif
 
 #ifdef Q_OS_DARWIN
 #include <sys/xattr.h>
+#endif
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <io.h>
 #endif
 
 using namespace Sds;
@@ -47,6 +61,17 @@ QByteArray quarantineOf(const QString& path)
     char buf[512];
     ssize_t n = getxattr(QFile::encodeName(path).constData(), "com.apple.quarantine", buf, sizeof(buf), 0, XATTR_NOFOLLOW);
     return n > 0 ? QByteArray(buf, static_cast<int>(n)) : QByteArray();
+#elif defined(Q_OS_WIN)
+    const QString streamPath = path + QStringLiteral(":Zone.Identifier");
+    HANDLE stream = ::CreateFileW(reinterpret_cast<LPCWSTR>(streamPath.utf16()), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (stream == INVALID_HANDLE_VALUE) return QByteArray();
+    char buffer[256];
+    DWORD bytesRead = 0;
+    const bool read = ::ReadFile(stream, buffer, sizeof(buffer), &bytesRead, nullptr) != FALSE;
+    ::CloseHandle(stream);
+    return read ? QByteArray(buffer, static_cast<int>(bytesRead)) : QByteArray();
 #else
     Q_UNUSED(path);
     return QByteArray();
@@ -63,6 +88,7 @@ private slots:
     void init();
     void cleanup();
 
+#ifdef Q_OS_UNIX
     void opensAndCreatesPrivateFolder();
     void refusesSymlinkedFolder();
     void refusesFileAsFolder();
@@ -82,6 +108,23 @@ private slots:
     void refusesUnsanitizedName();
     void discardRemovesPart();
     void removesStalePartFiles();
+#elif defined(Q_OS_WIN)
+    void opensAndCreatesPrivateFolder();
+    void refusesSymlinkedFolder();
+    void refusesFileAsFolder();
+    void refusesUntrustedFolderAcl();
+    void refusesWritableAncestorAcl();
+    void refusesPathSwapWhileOpen();
+    void partFileIsExclusiveAndPrivate();
+    void refusesPartFilePathSwap();
+    void finalizeSetsZoneIdentifier();
+    void collisionNeverOverwrites();
+    void renameNoReplaceIsExclusive();
+    void refusesUnsanitizedName();
+    void refusesReservedWindowsName();
+    void discardRemovesPart();
+    void removesStalePartFiles();
+#endif
     void quarantineValueFormat();
 
 private:
@@ -102,6 +145,7 @@ void TestDownloadDir::cleanup()
     m_Tmp = nullptr;
 }
 
+#ifdef Q_OS_UNIX
 void TestDownloadDir::opensAndCreatesPrivateFolder()
 {
     DownloadDir dir(m_Folder);
@@ -399,6 +443,265 @@ void TestDownloadDir::removesStalePartFiles()
     QVERIFY(QFile::exists(fresh));
     QVERIFY(QFile::exists(other));
 }
+#elif defined(Q_OS_WIN)
+void TestDownloadDir::opensAndCreatesPrivateFolder()
+{
+    DownloadDir dir(m_Folder);
+    QString error;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    QVERIFY(dir.isOpen());
+    QVERIFY(QFileInfo(m_Folder).isDir());
+    QVERIFY(!QFileInfo(m_Folder).isSymLink());
+
+    DownloadDir again(m_Folder);
+    QVERIFY2(again.open(&error), qPrintable(error));
+}
+
+void TestDownloadDir::refusesSymlinkedFolder()
+{
+    const QString target = m_Tmp->path();
+    const QString link = m_Tmp->filePath(QStringLiteral("linked-parent"));
+    DWORD flags = SYMBOLIC_LINK_FLAG_DIRECTORY;
+#ifdef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+    flags |= SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+#endif
+    if (!::CreateSymbolicLinkW(reinterpret_cast<LPCWSTR>(link.utf16()),
+                               reinterpret_cast<LPCWSTR>(target.utf16()), flags)) {
+        const DWORD code = ::GetLastError();
+        if (code == ERROR_PRIVILEGE_NOT_HELD || code == ERROR_INVALID_PARAMETER || code == ERROR_NOT_SUPPORTED) {
+            QSKIP("Windows directory symlink creation is unavailable to this test account");
+        }
+        QFAIL(qPrintable(QStringLiteral("cannot create synthetic directory symlink (%1)").arg(code)));
+    }
+
+    DownloadDir dir(QDir(link).filePath(QStringLiteral("Moonlight")));
+    QString error;
+    QVERIFY2(!dir.open(&error), "reparse-point ancestors must be refused");
+}
+
+void TestDownloadDir::refusesFileAsFolder()
+{
+    const QString filePath = m_Tmp->filePath(QStringLiteral("not-a-folder"));
+    QVERIFY(writeFile(filePath, QByteArrayLiteral("synthetic")));
+    DownloadDir dir(filePath);
+    QString error;
+    QVERIFY2(!dir.open(&error), "a regular file must not be accepted as a directory");
+}
+
+void TestDownloadDir::refusesUntrustedFolderAcl()
+{
+    QVERIFY(QDir().mkpath(m_Folder));
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    QVERIFY(::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+                SDDL_REVISION_1, &descriptor, nullptr));
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL dacl = nullptr;
+    QVERIFY(::GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted));
+    QVERIFY(present && dacl != nullptr);
+    const DWORD result = ::SetNamedSecurityInfoW(reinterpret_cast<LPWSTR>(const_cast<ushort*>(m_Folder.utf16())),
+                                                 SE_FILE_OBJECT,
+                                                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                                 nullptr, nullptr, dacl, nullptr);
+    ::LocalFree(descriptor);
+    QCOMPARE(result, DWORD(ERROR_SUCCESS));
+
+    DownloadDir dir(m_Folder);
+    QString error;
+    QVERIFY2(!dir.open(&error), "a folder granting other users full control must be refused");
+}
+
+void TestDownloadDir::refusesWritableAncestorAcl()
+{
+    const QString ancestor = m_Tmp->filePath(QStringLiteral("Downloads"));
+    QVERIFY(QDir().mkpath(ancestor));
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    QVERIFY(::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+                SDDL_REVISION_1, &descriptor, nullptr));
+    BOOL present = FALSE;
+    BOOL defaulted = FALSE;
+    PACL dacl = nullptr;
+    QVERIFY(::GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted));
+    QVERIFY(present && dacl != nullptr);
+    const DWORD result = ::SetNamedSecurityInfoW(reinterpret_cast<LPWSTR>(const_cast<ushort*>(ancestor.utf16())),
+                                                 SE_FILE_OBJECT,
+                                                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                                 nullptr, nullptr, dacl, nullptr);
+    ::LocalFree(descriptor);
+    QCOMPARE(result, DWORD(ERROR_SUCCESS));
+
+    DownloadDir dir(m_Folder);
+    QString error;
+    QVERIFY2(!dir.open(&error), "an ancestor granting other users mutation access must be refused");
+    QVERIFY(!QFileInfo::exists(m_Folder));
+}
+
+void TestDownloadDir::refusesPathSwapWhileOpen()
+{
+    DownloadDir dir(m_Folder);
+    QString error;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    const QString moved = m_Tmp->filePath(QStringLiteral("Moonlight-moved"));
+    QVERIFY(!::MoveFileExW(reinterpret_cast<LPCWSTR>(m_Folder.utf16()),
+                           reinterpret_cast<LPCWSTR>(moved.utf16()), MOVEFILE_REPLACE_EXISTING));
+    QVERIFY(!QFileInfo::exists(moved));
+}
+
+void TestDownloadDir::partFileIsExclusiveAndPrivate()
+{
+    DownloadDir dir(m_Folder);
+    QString error, part;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    const int fd = dir.createPartFile(&part, &error);
+    QVERIFY2(fd >= 0, qPrintable(error));
+    QVERIFY(QRegularExpression(QStringLiteral("^\\.[0-9a-f]{32}\\.part$")).match(part).hasMatch());
+    QCOMPARE(::_write(fd, "synthetic", 9), 9);
+
+    const QString path = QDir(m_Folder).filePath(part);
+    HANDLE duplicate = ::CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_WRITE,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                     CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY(duplicate == INVALID_HANDLE_VALUE);
+    dir.discardPartFile(fd, part);
+    QVERIFY(!QFileInfo::exists(path));
+}
+
+void TestDownloadDir::refusesPartFilePathSwap()
+{
+    DownloadDir dir(m_Folder);
+    QString error, part;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    const int fd = dir.createPartFile(&part, &error);
+    QVERIFY2(fd >= 0, qPrintable(error));
+    const QString path = QDir(m_Folder).filePath(part);
+    const QString replacement = QDir(m_Folder).filePath(QStringLiteral("replacement.part"));
+    QVERIFY(!::MoveFileExW(reinterpret_cast<LPCWSTR>(path.utf16()),
+                           reinterpret_cast<LPCWSTR>(replacement.utf16()), MOVEFILE_REPLACE_EXISTING));
+    dir.discardPartFile(fd, part);
+    QVERIFY(!QFileInfo::exists(path));
+    QVERIFY(!QFileInfo::exists(replacement));
+}
+
+void TestDownloadDir::finalizeSetsZoneIdentifier()
+{
+    DownloadDir dir(m_Folder);
+    QString error, part, finalName;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    const int fd = dir.createPartFile(&part, &error);
+    QVERIFY2(fd >= 0, qPrintable(error));
+    QCOMPARE(::_write(fd, "synthetic payload", 17), 17);
+    QVERIFY2(dir.finalizePartFile(fd, part, QStringLiteral("received.txt"), &finalName, &error), qPrintable(error));
+    QCOMPARE(finalName, QStringLiteral("received.txt"));
+    QCOMPARE(quarantineOf(QDir(m_Folder).filePath(finalName)),
+             QByteArrayLiteral("[ZoneTransfer]\r\nZoneId=3\r\n"));
+    QCOMPARE(readFile(QDir(m_Folder).filePath(finalName)), QByteArrayLiteral("synthetic payload"));
+}
+
+void TestDownloadDir::collisionNeverOverwrites()
+{
+    DownloadDir dir(m_Folder);
+    QString error, part, finalName;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    const QString existing = QDir(m_Folder).filePath(QStringLiteral("same.txt"));
+    QVERIFY(writeFile(existing, QByteArrayLiteral("original")));
+    const int fd = dir.createPartFile(&part, &error);
+    QVERIFY2(fd >= 0, qPrintable(error));
+    QCOMPARE(::_write(fd, "new", 3), 3);
+    QVERIFY2(dir.finalizePartFile(fd, part, QStringLiteral("same.txt"), &finalName, &error), qPrintable(error));
+    QCOMPARE(finalName, QStringLiteral("same (1).txt"));
+    QCOMPARE(readFile(existing), QByteArrayLiteral("original"));
+    QCOMPARE(readFile(QDir(m_Folder).filePath(finalName)), QByteArrayLiteral("new"));
+}
+
+void TestDownloadDir::renameNoReplaceIsExclusive()
+{
+    DownloadDir dir(m_Folder);
+    QString error, part;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    const QString existing = QDir(m_Folder).filePath(QStringLiteral("existing.txt"));
+    QVERIFY(writeFile(existing, QByteArrayLiteral("original")));
+    const int fd = dir.createPartFile(&part, &error);
+    QVERIFY2(fd >= 0, qPrintable(error));
+    QCOMPARE(::_write(fd, "new", 3), 3);
+    QCOMPARE(dir.renameNoReplace(part, QStringLiteral("existing.txt")), EEXIST);
+    QCOMPARE(readFile(existing), QByteArrayLiteral("original"));
+    dir.discardPartFile(fd, part);
+}
+
+void TestDownloadDir::refusesUnsanitizedName()
+{
+    DownloadDir dir(m_Folder);
+    QString error, part, finalName;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    const int fd = dir.createPartFile(&part, &error);
+    QVERIFY2(fd >= 0, qPrintable(error));
+    QVERIFY(!dir.finalizePartFile(fd, part, QStringLiteral("../unsafe.txt"), &finalName, &error));
+    QVERIFY(QDir(m_Folder).entryList({QStringLiteral(".*.part")}, QDir::Files | QDir::Hidden).isEmpty());
+}
+
+void TestDownloadDir::refusesReservedWindowsName()
+{
+    DownloadDir dir(m_Folder);
+    QString error, part, finalName;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    const int fd = dir.createPartFile(&part, &error);
+    QVERIFY2(fd >= 0, qPrintable(error));
+    QVERIFY(!dir.finalizePartFile(fd, part, QStringLiteral("CON.txt"), &finalName, &error));
+    QVERIFY(!QFileInfo::exists(QDir(m_Folder).filePath(QStringLiteral("CON.txt"))));
+}
+
+void TestDownloadDir::discardRemovesPart()
+{
+    DownloadDir dir(m_Folder);
+    QString error, part;
+    QVERIFY2(dir.open(&error), qPrintable(error));
+    const int fd = dir.createPartFile(&part, &error);
+    QVERIFY2(fd >= 0, qPrintable(error));
+    const QString path = QDir(m_Folder).filePath(part);
+    QCOMPARE(::_write(fd, "synthetic", 9), 9);
+    dir.discardPartFile(fd, part);
+    QVERIFY(!QFileInfo::exists(path));
+}
+
+void TestDownloadDir::removesStalePartFiles()
+{
+    DownloadDir setup(m_Folder);
+    QString error;
+    QVERIFY2(setup.open(&error), qPrintable(error));
+
+    const QString staleName = QStringLiteral(".0123456789abcdef0123456789abcdef.part");
+    const QString stalePath = QDir(m_Folder).filePath(staleName);
+    QVERIFY(writeFile(stalePath, QByteArrayLiteral("synthetic stale data")));
+    const QString freshName = QStringLiteral(".abcdef0123456789abcdef0123456789.part");
+    const QString freshPath = QDir(m_Folder).filePath(freshName);
+    QVERIFY(writeFile(freshPath, QByteArrayLiteral("synthetic fresh data")));
+    const QString unrelatedPath = QDir(m_Folder).filePath(QStringLiteral("keep.txt"));
+    QVERIFY(writeFile(unrelatedPath, QByteArrayLiteral("synthetic unrelated data")));
+
+    HANDLE stale = ::CreateFileW(reinterpret_cast<LPCWSTR>(stalePath.utf16()), FILE_WRITE_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    QVERIFY(stale != INVALID_HANDLE_VALUE);
+    FILETIME currentTime{};
+    ::GetSystemTimeAsFileTime(&currentTime);
+    ULARGE_INTEGER oldValue{};
+    oldValue.HighPart = currentTime.dwHighDateTime;
+    oldValue.LowPart = currentTime.dwLowDateTime;
+    oldValue.QuadPart -= 2ULL * 24 * 60 * 60 * 10000000;
+    FILETIME oldTime{oldValue.LowPart, oldValue.HighPart};
+    const BOOL timeSet = ::SetFileTime(stale, nullptr, nullptr, &oldTime);
+    ::CloseHandle(stale);
+    QVERIFY(timeSet);
+
+    DownloadDir reopened(m_Folder);
+    QVERIFY2(reopened.open(&error), qPrintable(error));
+    QVERIFY(!QFileInfo::exists(stalePath));
+    QVERIFY(QFileInfo::exists(freshPath));
+    QVERIFY(QFileInfo::exists(unrelatedPath));
+}
+#endif
 
 void TestDownloadDir::quarantineValueFormat()
 {

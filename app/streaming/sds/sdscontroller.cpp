@@ -23,6 +23,7 @@ return name;
 }
 
 constexpr qint64 kLazyImageThresholdBytes = 256 * 1024;
+constexpr int kMaxPickerFiles = 16;
 
 } // namespace
 
@@ -645,6 +646,65 @@ void SdsController::filesDropped(double nx, double ny, const QStringList& paths,
             ? displayName(paths.first())
             : QStringLiteral("%1 files").arg(paths.size());
     showMessage(QStringLiteral("Sending %1").arg(label), nowMs, kProgressStaleMs);
+}
+
+bool SdsController::requestFilePicker(quint64 nowMs)
+{
+    if (!m_Options.files) {
+        showMessage(m_Options.unavailableReason.isEmpty() ? QStringLiteral("File transfer is not available") :
+                                                            m_Options.unavailableReason,
+                    nowMs, kMessageMs);
+        return false;
+    }
+    if (m_Stopped || !m_Client) {
+        showMessage(m_StopReason.isEmpty() ? QStringLiteral("File transfer is not available") : m_StopReason,
+                    nowMs, kMessageMs);
+        return false;
+    }
+    if (!m_Ready) {
+        showMessage(QStringLiteral("File transfer is still starting"), nowMs, kMessageMs);
+        return false;
+    }
+    if (!m_Caps.has(kPermFileUpload)) {
+        showMessage(QStringLiteral("The host does not allow sending files"), nowMs, kMessageMs);
+        return false;
+    }
+    return true;
+}
+
+void SdsController::sendFiles(const QStringList& paths, quint64 nowMs)
+{
+    if (paths.isEmpty()) {
+        return;
+    }
+    if (!requestFilePicker(nowMs)) {
+        return;
+    }
+    if (paths.size() > kMaxPickerFiles) {
+        showMessage(QStringLiteral("Select no more than %1 files").arg(kMaxPickerFiles), nowMs, kMessageMs);
+        return;
+    }
+
+    const qint64 fileMax = m_Caps.limits.fileMax;
+    for (const QString& path : paths) {
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isFile() || info.isSymLink() || !info.isReadable() || info.size() < 0) {
+            showMessage(QStringLiteral("Only readable regular files can be sent"), nowMs, kMessageMs);
+            return;
+        }
+        if (fileMax <= 0 || info.size() > fileMax) {
+            showMessage(QStringLiteral("A selected file exceeds the host per-file limit"), nowMs, kMessageMs);
+            return;
+        }
+    }
+
+    for (const QString& path : paths) {
+        m_Client->sendFile(path);
+    }
+    const QString label = paths.size() == 1
+            ? displayName(paths.first())
+            : QStringLiteral("%1 files").arg(paths.size());
+    showMessage(QStringLiteral("Sending %1 to the host inbox").arg(label), nowMs, kProgressStaleMs);
 }
 
 void SdsController::downloadOutboxNow(quint64 nowMs)

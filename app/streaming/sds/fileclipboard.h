@@ -31,6 +31,7 @@ int openVerifiedSourceFile(const QString& path,
                            qint64* sizeOut,
                            bool requireSameUid,
                            QString* error);
+void closeSourceFileDescriptor(int descriptor);
 
 // Inspects regular file metadata (name + byte size) without reading file payloads.
 bool inspectClipboardFiles(const QStringList& paths,

@@ -6,6 +6,7 @@
 #include "testutil.h"
 
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -210,6 +211,7 @@ private slots:
     void nativeFilePermissionConjunction();
     void lazyClipboardHostAndClientFlow();
     void multiFileCoordinateDropAndMapping();
+    void pickerFilesUploadToInbox();
 
 private:
     void make(bool clipboard = true, bool files = true, const QString& reason = QString(), bool nativeFiles = false);
@@ -703,6 +705,94 @@ void TestController::multiFileCoordinateDropAndMapping()
     done.message = QStringLiteral("Dropped 2 files");
     deliver(done, 1400);
     QCOMPARE(m_Ctl->currentStatus(), QStringLiteral("Dropped 2 files"));
+}
+
+void TestController::pickerFilesUploadToInbox()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString first = tmp.filePath(QStringLiteral("first.txt"));
+    const QString second = tmp.filePath(QStringLiteral("second.txt"));
+    const QString empty = tmp.filePath(QStringLiteral("empty.txt"));
+    for (const QString& path : {first, second}) {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("synthetic"), qint64(9));
+    }
+    QFile emptyFile(empty);
+    QVERIFY(emptyFile.open(QIODevice::WriteOnly));
+    emptyFile.close();
+
+    make(false, true);
+    m_Ctl->start(1000);
+    QVERIFY(!m_Ctl->requestFilePicker(1100));
+    Capabilities uploadCaps = caps({kPermFileUpload});
+    uploadCaps.limits.fileMax = 18;
+    deliver(ready(uploadCaps, false));
+    QVERIFY(m_Ctl->requestFilePicker(1250));
+    m_Ctl->sendFiles({first, second, empty}, 1300);
+    QCOMPARE(m_Client->files, (QStringList{first, second, empty}));
+    QCOMPARE(m_Client->droppedBatches.size(), 0);
+    QCOMPARE(m_Ctl->currentStatus(), QStringLiteral("Sending 3 files to the host inbox"));
+
+    m_Client->files.clear();
+    QStringList atCountLimit;
+    for (int index = 0; index < 16; ++index) {
+        atCountLimit.append(empty);
+    }
+    m_Ctl->sendFiles(atCountLimit, 1325);
+    QCOMPARE(m_Client->files, atCountLimit);
+
+    m_Client->files.clear();
+    QStringList tooMany;
+    for (int index = 0; index < 17; ++index) {
+        tooMany.append(first);
+    }
+    m_Ctl->sendFiles(tooMany, 1350);
+    QVERIFY(m_Client->files.isEmpty());
+
+#ifdef Q_OS_UNIX
+    const QString symlink = tmp.filePath(QStringLiteral("first-link.txt"));
+    QVERIFY(QFile::link(first, symlink));
+    QVERIFY(QFileInfo(symlink).isSymLink());
+    m_Ctl->sendFiles({first, symlink}, 1360);
+    QVERIFY(m_Client->files.isEmpty());
+#endif
+
+    Capabilities perFileLimit = caps({kPermFileUpload});
+    perFileLimit.limits.fileMax = 17;
+    deliver(ready(perFileLimit, false), 1365);
+    m_Ctl->sendFiles({first, second}, 1368);
+    QCOMPARE(m_Client->files, (QStringList{first, second}));
+
+    m_Client->files.clear();
+    Capabilities exactFileLimit = caps({kPermFileUpload});
+    exactFileLimit.limits.fileMax = 9;
+    deliver(ready(exactFileLimit, false), 1372);
+    m_Ctl->sendFiles({first}, 1374);
+    QCOMPARE(m_Client->files, QStringList{first});
+
+    m_Client->files.clear();
+    Capabilities smallerLimit = caps({kPermFileUpload});
+    smallerLimit.limits.fileMax = 8;
+    deliver(ready(smallerLimit, false), 1378);
+    m_Ctl->sendFiles({first}, 1380);
+    QVERIFY(m_Client->files.isEmpty());
+
+    m_Ctl->sendFiles({tmp.path()}, 1400);
+    QVERIFY(m_Client->files.isEmpty());
+
+    m_Ctl->sendFiles({}, 1425);
+    QVERIFY(m_Client->files.isEmpty());
+
+    ClientEvent denied;
+    denied.type = ClientEvent::Ready;
+    denied.caps = caps({kPermFileDownload});
+    deliver(denied, 1500);
+    QVERIFY(!m_Ctl->requestFilePicker(1550));
+    m_Ctl->sendFiles({first}, 1600);
+    QVERIFY(m_Client->files.isEmpty());
+    QCOMPARE(m_Ctl->currentStatus(), QStringLiteral("The host does not allow sending files"));
 }
 
 int runControllerTests(int argc, char** argv)

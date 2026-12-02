@@ -1,11 +1,12 @@
 #pragma once
 
 // secure-desktop-stream: factory for the platform clipboard backend.
-// macOS: NSPasteboard (clipboard_mac.mm). Other platforms: unavailable (clipboard_null.cpp).
+// macOS uses NSPasteboard. Other platforms use the explicit SDS file-transfer fallback.
 
 #include "sdstypes.h"
 
 #include <QString>
+#include <QtGlobal>
 
 #include <memory>
 
@@ -15,5 +16,19 @@ namespace Sds {
 // never touch the user's clipboard; such a pasteboard is released when the backend is
 // destroyed.
 std::unique_ptr<IClipboardBackend> createPlatformClipboard(const QString& privatePasteboardName = QString());
+
+inline bool platformClipboardSupportsNativeFileClipboard()
+{
+#if defined(Q_OS_DARWIN)
+    return true;
+#else
+    return false;
+#endif
+}
+
+inline bool platformClipboardSupportsLazyFileClipboard()
+{
+    return platformClipboardSupportsNativeFileClipboard();
+}
 
 } // namespace Sds

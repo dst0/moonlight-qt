@@ -5,7 +5,6 @@
 # The integration suite starts tests/sds/mock_sds_host.py with `python3 -I`.
 
 QT += core network testlib
-QT -= gui
 CONFIG += console c++17 testcase
 CONFIG -= app_bundle debug_and_release
 TEMPLATE = app
@@ -51,12 +50,14 @@ macx {
     SOURCES += $$APP_DIR/streaming/sds/clipboard_mac.mm pasteboard_helper.mm
     LIBS += -framework AppKit -lobjc
 } else {
+    QT += gui
     SOURCES += $$APP_DIR/streaming/sds/clipboard_null.cpp
 }
 
 CONFIG += link_pkgconfig
 PKGCONFIG += openssl
 LIBS += -lz
+win32: LIBS += advapi32.lib
 
 QMAKE_CFLAGS += $$(CFLAGS)
 QMAKE_CXXFLAGS += $$(CXXFLAGS)

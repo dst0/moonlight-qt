@@ -138,6 +138,8 @@ public:
 
     void notifyFocusLost();
 
+    void releaseInputForModalDialog();
+
     void notifyFocusGained();
 
     bool isCaptureActive();
@@ -169,6 +171,7 @@ private:
         KeyComboQuitAndExit,
         KeyComboToggleKeyboardGrab,
         KeyComboSdsDownloadOutbox, // secure-desktop-stream
+        KeyComboSdsSendFiles, // secure-desktop-stream
         KeyComboToggleMicMute, // secure-desktop-stream
         KeyComboMax
     };
@@ -247,6 +250,7 @@ private:
     bool m_DisabledTouchFeedback;
 
     SDL_TouchFingerEvent m_TouchDownEvent[MAX_FINGERS];
+    QSet<uint32_t> m_ActiveTouchPointerIds;
     SDL_TimerID m_LeftButtonReleaseTimer;
     SDL_TimerID m_RightButtonReleaseTimer;
     SDL_TimerID m_DragTimer;

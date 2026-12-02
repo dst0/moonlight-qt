@@ -135,6 +135,12 @@ void SdlInputHandler::handleAbsoluteFingerEvent(SDL_TouchFingerEvent* event)
         {
             LiSendTouchEvent(eventType, pointerId, vidrelx / dst.w, vidrely / dst.h, event->pressure,
                              0.0f, 0.0f, LI_ROT_UNKNOWN);
+            if (eventType == LI_TOUCH_EVENT_DOWN) {
+                m_ActiveTouchPointerIds.insert(pointerId);
+            }
+            else if (eventType == LI_TOUCH_EVENT_UP) {
+                m_ActiveTouchPointerIds.remove(pointerId);
+            }
         }
 
         if (!m_DisabledTouchFeedback) {

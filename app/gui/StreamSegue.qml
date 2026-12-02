@@ -1,6 +1,7 @@
 import QtQuick 2.0
 import QtQuick.Controls 2.2
 import QtQuick.Window 2.2
+import QtQuick.Dialogs
 
 import SdlGamepadKeyNavigation 1.0
 import Session 1.0
@@ -13,6 +14,49 @@ Item {
                                            qsTr("Starting %1...").arg(appName)
     property bool isResume : false
     property bool quitAfter : false
+
+    Connections {
+        target: session
+        onSdsFilePickerRequested: {
+            window.visible = true
+            sdsSendFileDialog.open()
+        }
+
+        onSessionFinished: {
+            sdsSendFileDialog.close()
+        }
+    }
+
+    FileDialog {
+        id: sdsSendFileDialog
+        title: qsTr("Send files to the host")
+        nameFilters: [qsTr("All files (*)")]
+
+        Component.onCompleted: {
+            if (typeof sdsSendFileDialog.fileMode !== "undefined") {
+                sdsSendFileDialog.fileMode = FileDialog.OpenFiles
+                sdsSendFileDialog.options = FileDialog.DontResolveSymlinks
+            }
+            else if (typeof sdsSendFileDialog.selectMultiple !== "undefined") {
+                sdsSendFileDialog["selectMultiple"] = true
+            }
+        }
+
+        onAccepted: {
+            var selected = typeof sdsSendFileDialog.selectedFiles !== "undefined" ?
+                        sdsSendFileDialog["selectedFiles"] : sdsSendFileDialog["fileUrls"]
+            if (selected && selected.length > 0) {
+                session.sendFilesToHost(selected)
+            }
+            session.finishSdsFilePicker()
+            window.visible = false
+        }
+
+        onRejected: {
+            session.finishSdsFilePicker()
+            window.visible = false
+        }
+    }
 
     function stageStarting(stage)
     {

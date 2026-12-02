@@ -56,6 +56,8 @@ public:
     void processPendingEvents(quint64 nowMs);
     void fileDropped(const QString& path, quint64 nowMs);
     void filesDropped(double nx, double ny, const QStringList& paths, quint64 nowMs);
+    bool requestFilePicker(quint64 nowMs);
+    void sendFiles(const QStringList& paths, quint64 nowMs);
     void downloadOutboxNow(quint64 nowMs);
 
     // Sds::ClientListener, called on the client's worker thread

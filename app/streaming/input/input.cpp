@@ -9,6 +9,8 @@
 #include <QDir>
 #include <QGuiApplication>
 
+#include <utility>
+
 SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, int streamHeight)
     : m_MultiController(prefs.multiController),
       m_GamepadMouse(prefs.gamepadMouse),
@@ -145,6 +147,11 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     m_SpecialKeyCombos[KeyComboSdsDownloadOutbox].keyCode = SDLK_o;
     m_SpecialKeyCombos[KeyComboSdsDownloadOutbox].scanCode = SDL_SCANCODE_O;
     m_SpecialKeyCombos[KeyComboSdsDownloadOutbox].enabled = true;
+    // secure-desktop-stream: select local files to send to the remote host (Ctrl+Alt+Shift+F)
+    m_SpecialKeyCombos[KeyComboSdsSendFiles].keyCombo = KeyComboSdsSendFiles;
+    m_SpecialKeyCombos[KeyComboSdsSendFiles].keyCode = SDLK_f;
+    m_SpecialKeyCombos[KeyComboSdsSendFiles].scanCode = SDL_SCANCODE_F;
+    m_SpecialKeyCombos[KeyComboSdsSendFiles].enabled = true;
     // secure-desktop-stream: mute/unmute microphone passthrough (Ctrl+Alt+Shift+U)
     m_SpecialKeyCombos[KeyComboToggleMicMute].keyCombo = KeyComboToggleMicMute;
     m_SpecialKeyCombos[KeyComboToggleMicMute].keyCode = SDLK_u;
@@ -299,6 +306,68 @@ void SdlInputHandler::notifyFocusLost()
     // Raise all keys that are currently pressed. If we don't do this, certain keys
     // used in shortcuts that cause focus loss (such as Alt+Tab) may get stuck down.
     raiseAllKeys();
+}
+
+void SdlInputHandler::releaseInputForModalDialog()
+{
+    raiseAllKeys();
+
+    for (int button : {BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2}) {
+        LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, button);
+    }
+
+    SDL_RemoveTimer(m_LongPressTimer);
+    SDL_RemoveTimer(m_LeftButtonReleaseTimer);
+    SDL_RemoveTimer(m_RightButtonReleaseTimer);
+    SDL_RemoveTimer(m_DragTimer);
+    m_LongPressTimer = 0;
+    m_LeftButtonReleaseTimer = 0;
+    m_RightButtonReleaseTimer = 0;
+    m_DragTimer = 0;
+    m_NumFingersDown = 0;
+    SDL_zero(m_TouchDownEvent);
+    for (uint32_t pointerId : std::as_const(m_ActiveTouchPointerIds)) {
+        LiSendTouchEvent(LI_TOUCH_EVENT_UP, pointerId, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, LI_ROT_UNKNOWN);
+    }
+    m_ActiveTouchPointerIds.clear();
+
+    bool gamepadMouseWasActive = false;
+    for (GamepadState& state : m_GamepadState) {
+        if (state.mouseEmulationTimer != 0) {
+            SDL_RemoveTimer(state.mouseEmulationTimer);
+            state.mouseEmulationTimer = 0;
+            gamepadMouseWasActive = true;
+        }
+        state.buttons = 0;
+        state.lsX = 0;
+        state.lsY = 0;
+        state.rsX = 0;
+        state.rsY = 0;
+        state.lt = 0;
+        state.rt = 0;
+        state.emulatedClickpadButtonDown = false;
+    }
+    if (gamepadMouseWasActive) {
+        Session::get()->notifyMouseEmulationMode(false);
+    }
+
+    if (m_GamepadMask == 0) {
+        return;
+    }
+    if (!m_MultiController) {
+        for (GamepadState& state : m_GamepadState) {
+            if (state.controller != nullptr) {
+                sendGamepadState(&state);
+                break;
+            }
+        }
+        return;
+    }
+    for (GamepadState& state : m_GamepadState) {
+        if (state.controller != nullptr) {
+            sendGamepadState(&state);
+        }
+    }
 }
 
 void SdlInputHandler::notifyFocusGained()
