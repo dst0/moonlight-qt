@@ -27,6 +27,7 @@ int main(int argc, char** argv)
     failures += runNvHttpTests(argc, argv) != 0;
     failures += runBoxArtTests(argc, argv) != 0;
     failures += runPreferencesTests(argc, argv) != 0;
+    failures += runStreamSessionManagerTests(argc, argv) != 0;
     failures += runPacked444Tests(argc, argv) != 0;
     failures += runAdaptiveRefinementTests(argc, argv) != 0;
     failures += runLosslessCodecTests(argc, argv) != 0;

@@ -5,6 +5,9 @@ import QtQuick.Controls.Material 2.2
 import AppModel 1.0
 import ComputerManager 1.0
 import SdlGamepadKeyNavigation 1.0
+import StreamingPreferences 1.0
+import StreamSessionManager 1.0
+import SystemProperties 1.0
 
 CenteredGridView {
     property int computerIndex
@@ -19,6 +22,13 @@ CenteredGridView {
     topMargin: 20
     bottomMargin: 5
     cellWidth: 230; cellHeight: 297;
+
+    function useSeparateWindow()
+    {
+        return isGuiLaunch &&
+               StreamingPreferences.effectiveSeparateStreamWindow(SystemProperties.hasDesktopEnvironment,
+                                                                  SystemProperties.rendererAlwaysFullScreen)
+    }
 
     function computerLost()
     {
@@ -46,12 +56,19 @@ CenteredGridView {
             // Check if there's a direct launch app
             var directLaunchAppIndex = model.getDirectLaunchAppIndex();
             if (directLaunchAppIndex >= 0) {
+                // Set showGames so we will not loop when returning
+                showGames = true
+
                 // Start the direct launch app if nothing else is running
                 currentIndex = directLaunchAppIndex
-                currentItem.launchOrResumeSelectedApp(false)
-
-                // Set showGames so we will not loop when the stream ends
-                showGames = true
+                var launched = currentItem.launchOrResumeSelectedApp(false)
+                if (launched && useSeparateWindow()) {
+                    Qt.callLater(function() {
+                        if (stackView.currentItem === appGrid) {
+                            stackView.pop()
+                        }
+                    })
+                }
             }
         }
     }
@@ -207,6 +224,10 @@ CenteredGridView {
 
         function launchOrResumeSelectedApp(quitExistingApp)
         {
+            if (useSeparateWindow() && StreamSessionManager.isComputerStreaming(appModel.computerUuid())) {
+                return StreamSessionManager.launchStream(appModel.computerUuid(), appModel.computerName(), model.name)
+            }
+
             var runningId = appModel.getRunningAppId()
             if (runningId !== 0 && runningId !== model.appid) {
                 if (quitExistingApp) {
@@ -217,7 +238,11 @@ CenteredGridView {
                     quitAppDialog.open()
                 }
 
-                return
+                return false
+            }
+
+            if (useSeparateWindow()) {
+                return StreamSessionManager.launchStream(appModel.computerUuid(), appModel.computerName(), model.name)
             }
 
             var component = Qt.createComponent("StreamSegue.qml")
@@ -227,6 +252,7 @@ CenteredGridView {
                                                    "isResume": runningId === model.appid
                                                })
             stackView.push(segue)
+            return true
         }
 
         onClicked: {
@@ -363,7 +389,14 @@ CenteredGridView {
                 // Store the session and app name if we're going to stream after
                 // successfully quitting the old app.
                 params.nextAppName = nextAppName
-                params.nextSession = appModel.createSessionForApp(nextAppIndex)
+                if (useSeparateWindow()) {
+                    params.nextLaunchSeparateWindow = true
+                    params.nextComputerUuid = appModel.computerUuid()
+                    params.nextComputerName = appModel.computerName()
+                    params.nextSession = null
+                } else {
+                    params.nextSession = appModel.createSessionForApp(nextAppIndex)
+                }
             }
             else {
                 params.nextAppName = null

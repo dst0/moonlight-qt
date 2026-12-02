@@ -31,6 +31,7 @@ SOURCES += \
     tst_sourcepolicy.cpp \
     tst_nvhttp.cpp \
     tst_preferences.cpp \
+    tst_streamsessionmanager.cpp \
     test_adaptiverefinement.cpp \
     test_connectionframestats.cpp \
     test_lossless_codec.cpp \
@@ -43,6 +44,7 @@ SOURCES += \
     $$APP_DIR/backend/certpinning.cpp \
     $$APP_DIR/backend/lanpolicy.cpp \
     $$APP_DIR/backend/identitymanager.cpp \
+    $$APP_DIR/backend/streamsessionmanager.cpp \
     $$APP_DIR/settings/streamingpreferences.cpp \
     $$APP_DIR/path.cpp \
     $$APP_DIR/streaming/input/keymapping.cpp \
@@ -58,6 +60,7 @@ HEADERS += \
     $$APP_DIR/backend/boxartmanager.h \
     $$APP_DIR/backend/nvcomputer.h \
     $$APP_DIR/backend/nvhttp.h \
+    $$APP_DIR/backend/streamsessionmanager.h \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
     $$APP_DIR/streaming/video/adaptiverefinement.h \

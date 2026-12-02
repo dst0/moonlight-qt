@@ -500,10 +500,26 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     preferences->showPerformanceOverlay = parser.getToggleOptionValue("performance-overlay", preferences->showPerformanceOverlay);
 
     // Resolve --hdr and --no-hdr options
-    preferences->enableHdr = parser.getToggleOptionValue("hdr", preferences->enableHdr);
+    if (parser.isSet("hdr") || parser.isSet("no-hdr")) {
+        preferences->enableHdr = parser.getToggleOptionValue("hdr", preferences->enableHdr);
+        preferences->hostHdrOverrides.clear();
+        preferences->hostLosslessModeOverrides.clear();
+        preferences->hostAdaptiveRefinement.clear();
+        if (preferences->enableHdr) {
+            preferences->enableLosslessMode = false;
+        }
+    }
 
     // Resolve --yuv444 and --no-yuv444 options
-    preferences->enableYUV444 = parser.getToggleOptionValue("yuv444", preferences->enableYUV444);
+    if (parser.isSet("yuv444") || parser.isSet("no-yuv444")) {
+        preferences->enableYUV444 = parser.getToggleOptionValue("yuv444", preferences->enableYUV444);
+        preferences->hostYuv444Overrides.clear();
+        preferences->hostLosslessModeOverrides.clear();
+        preferences->hostAdaptiveRefinement.clear();
+        if (preferences->enableYUV444) {
+            preferences->enableLosslessMode = false;
+        }
+    }
     
     // Resolve --capture-system-keys option
     if (parser.isSet("capture-system-keys")) {
@@ -513,11 +529,13 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     // Resolve --video-codec option
     if (parser.isSet("video-codec")) {
         preferences->videoCodecConfig = mapValue(m_VideoCodecMap, parser.getChoiceOptionValue("video-codec"));
+        preferences->hostVideoCodecOverrides.clear();
     }
 
     // Resolve --video-decoder option
     if (parser.isSet("video-decoder")) {
         preferences->videoDecoderSelection = mapValue(m_VideoDecoderMap, parser.getChoiceOptionValue("video-decoder"));
+        preferences->hostVideoDecoderOverrides.clear();
     }
 
     // This method will not return and terminates the process if --version or

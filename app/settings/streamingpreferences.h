@@ -156,6 +156,49 @@ public:
     };
     Q_ENUM(CaptureSysKeysMode);
 
+    enum VideoMode
+    {
+        VM_STANDARD = 0,
+        VM_YUV444 = 1,
+        VM_ADAPTIVE_REFINEMENT = 2,
+        VM_HDR = 3,
+        VM_HDR_YUV444 = 4,
+        VM_LOSSLESS = 5
+    };
+    Q_ENUM(VideoMode)
+
+    enum VsyncMode
+    {
+        VSM_OFF = 0,
+        VSM_VSYNC = 1,
+        VSM_VSYNC_FRAME_PACING = 2
+    };
+    Q_ENUM(VsyncMode)
+
+    enum HostResolutionMode
+    {
+        HRM_OFF = 0,
+        HRM_MATCH_KEEP = 1,
+        HRM_MATCH_REVERT = 2
+    };
+    Q_ENUM(HostResolutionMode)
+
+    enum MicMode
+    {
+        MM_OFF = 0,
+        MM_ON_ECHO_CANCEL = 1,
+        MM_ON_RAW = 2
+    };
+    Q_ENUM(MicMode)
+
+    enum FileTransferMode
+    {
+        FTM_OFF = 0,
+        FTM_MANUAL = 1,
+        FTM_AUTO_DOWNLOAD = 2
+    };
+    Q_ENUM(FileTransferMode)
+
     Q_PROPERTY(int width MEMBER width NOTIFY displayModeChanged)
     Q_PROPERTY(int height MEMBER height NOTIFY displayModeChanged)
     Q_PROPERTY(int fps MEMBER fps NOTIFY displayModeChanged)
@@ -184,6 +227,7 @@ public:
     Q_PROPERTY(WindowMode windowMode MEMBER windowMode NOTIFY windowModeChanged)
     Q_PROPERTY(WindowMode recommendedFullScreenMode MEMBER recommendedFullScreenMode CONSTANT)
     Q_PROPERTY(UIDisplayMode uiDisplayMode MEMBER uiDisplayMode NOTIFY uiDisplayModeChanged)
+    Q_PROPERTY(bool separateStreamWindow MEMBER separateStreamWindow NOTIFY separateStreamWindowChanged)
     Q_PROPERTY(bool swapMouseButtons MEMBER swapMouseButtons NOTIFY mouseButtonsChanged)
     Q_PROPERTY(bool swapCmdCtrl MEMBER swapCmdCtrl NOTIFY swapCmdCtrlChanged)
     Q_PROPERTY(bool muteOnFocusLoss MEMBER muteOnFocusLoss NOTIFY muteOnFocusLossChanged)
@@ -225,6 +269,12 @@ public:
     Q_PROPERTY(LosslessHashMode losslessHashMode MEMBER losslessHashMode NOTIFY losslessHashModeChanged)
     Q_PROPERTY(LosslessHostEncoderMode losslessHostEncoderMode MEMBER losslessHostEncoderMode NOTIFY losslessHostEncoderModeChanged)
     Q_PROPERTY(QVariantMap hostLosslessModeOverrides MEMBER hostLosslessModeOverrides NOTIFY hostLosslessModeOverridesChanged)
+    Q_PROPERTY(QVariantMap hostVideoDecoderOverrides MEMBER hostVideoDecoderOverrides NOTIFY hostVideoDecoderOverridesChanged)
+    Q_PROPERTY(QVariantMap hostVideoCodecOverrides MEMBER hostVideoCodecOverrides NOTIFY hostVideoCodecOverridesChanged)
+    Q_PROPERTY(QVariantMap hostRendererOverrides MEMBER hostRendererOverrides NOTIFY hostRendererOverridesChanged)
+    Q_PROPERTY(QVariantMap hostLosslessDecoderOverrides MEMBER hostLosslessDecoderOverrides NOTIFY hostLosslessDecoderOverridesChanged)
+    Q_PROPERTY(QVariantMap hostHdrOverrides MEMBER hostHdrOverrides NOTIFY hostHdrOverridesChanged)
+    Q_PROPERTY(QVariantMap hostYuv444Overrides MEMBER hostYuv444Overrides NOTIFY hostYuv444OverridesChanged)
 
     Q_INVOKABLE bool retranslate();
     Q_INVOKABLE HostEncoderConfig hostEncoderForHost(const QString& fingerprint) const;
@@ -258,6 +308,24 @@ public:
     Q_INVOKABLE int losslessModeOverrideState(const QString& fingerprint) const;
     Q_INVOKABLE void setLosslessModeOverride(const QString& fingerprint, int state);
     Q_INVOKABLE bool losslessModeForHost(const QString& fingerprint) const;
+    Q_INVOKABLE int videoDecoderOverrideState(const QString& fingerprint) const;
+    Q_INVOKABLE void setVideoDecoderOverride(const QString& fingerprint, int state);
+    Q_INVOKABLE VideoDecoderSelection videoDecoderForHost(const QString& fingerprint) const;
+    Q_INVOKABLE int videoCodecOverrideState(const QString& fingerprint) const;
+    Q_INVOKABLE void setVideoCodecOverride(const QString& fingerprint, int state);
+    Q_INVOKABLE VideoCodecConfig videoCodecForHost(const QString& fingerprint) const;
+    Q_INVOKABLE int rendererOverrideState(const QString& fingerprint) const;
+    Q_INVOKABLE void setRendererOverride(const QString& fingerprint, int state);
+    Q_INVOKABLE RendererSelection rendererForHost(const QString& fingerprint) const;
+    Q_INVOKABLE int losslessDecoderOverrideState(const QString& fingerprint) const;
+    Q_INVOKABLE void setLosslessDecoderOverride(const QString& fingerprint, int state);
+    Q_INVOKABLE LosslessDecoderMode losslessDecoderForHost(const QString& fingerprint) const;
+    Q_INVOKABLE int hdrOverrideState(const QString& fingerprint) const;
+    Q_INVOKABLE void setHdrOverride(const QString& fingerprint, int state);
+    Q_INVOKABLE bool hdrForHost(const QString& fingerprint) const;
+    Q_INVOKABLE int yuv444OverrideState(const QString& fingerprint) const;
+    Q_INVOKABLE void setYuv444Override(const QString& fingerprint, int state);
+    Q_INVOKABLE bool yuv444ForHost(const QString& fingerprint) const;
     Q_INVOKABLE static QString losslessHashQueryValue(LosslessHashMode mode)
     {
         switch (mode) {
@@ -298,6 +366,26 @@ public:
         }
     }
     Q_INVOKABLE bool effectiveRevertHostResolution() const { return matchHostResolution && revertHostResolution; }
+    Q_INVOKABLE bool effectiveSeparateStreamWindow(bool hasDesktopEnvironment, bool rendererAlwaysFullScreen) const;
+
+    // Composite mode getters/setters (single source of truth for mutually exclusive UI dropdowns)
+    Q_INVOKABLE VideoMode videoMode() const;
+    Q_INVOKABLE void setVideoMode(VideoMode mode);
+    Q_INVOKABLE VsyncMode vsyncMode() const;
+    Q_INVOKABLE void setVsyncMode(VsyncMode mode);
+    Q_INVOKABLE HostResolutionMode hostResolutionMode() const;
+    Q_INVOKABLE void setHostResolutionMode(HostResolutionMode mode);
+    Q_INVOKABLE MicMode micMode() const;
+    Q_INVOKABLE void setMicMode(MicMode mode);
+    Q_INVOKABLE FileTransferMode fileTransferMode() const;
+    Q_INVOKABLE void setFileTransferMode(FileTransferMode mode);
+
+    // Per-host composite override helpers (-1 = Global Default)
+    Q_INVOKABLE int videoModeOverrideState(const QString& fingerprint) const;
+    Q_INVOKABLE VideoMode effectiveVideoModeForHost(const QString& fingerprint) const;
+    Q_INVOKABLE void setVideoModeForHost(const QString& fingerprint, int state);
+    Q_INVOKABLE int hostResolutionModeOverrideState(const QString& fingerprint) const;
+    Q_INVOKABLE void setHostResolutionModeForHost(const QString& fingerprint, int state);
 
     // secure-desktop-stream: asks for macOS microphone access (no-op if already decided)
     Q_INVOKABLE void requestMicrophonePermission();
@@ -342,6 +430,7 @@ public:
     WindowMode windowMode;
     WindowMode recommendedFullScreenMode;
     UIDisplayMode uiDisplayMode;
+    bool separateStreamWindow;
     Language language;
     CaptureSysKeysMode captureSysKeysMode;
     RendererSelection rendererSelection;
@@ -375,6 +464,12 @@ public:
     LosslessHashMode losslessHashMode;
     LosslessHostEncoderMode losslessHostEncoderMode;
     QVariantMap hostLosslessModeOverrides;
+    QVariantMap hostVideoDecoderOverrides;
+    QVariantMap hostVideoCodecOverrides;
+    QVariantMap hostRendererOverrides;
+    QVariantMap hostLosslessDecoderOverrides;
+    QVariantMap hostHdrOverrides;
+    QVariantMap hostYuv444Overrides;
 
 signals:
     void displayModeChanged();
@@ -396,6 +491,7 @@ signals:
     void enableYUV444Changed();
     void videoDecoderSelectionChanged();
     void uiDisplayModeChanged();
+    void separateStreamWindowChanged();
     void windowModeChanged();
     void framePacingChanged();
     void connectionWarningsChanged();
@@ -441,6 +537,12 @@ signals:
     void losslessHashModeChanged();
     void losslessHostEncoderModeChanged();
     void hostLosslessModeOverridesChanged();
+    void hostVideoDecoderOverridesChanged();
+    void hostVideoCodecOverridesChanged();
+    void hostRendererOverridesChanged();
+    void hostLosslessDecoderOverridesChanged();
+    void hostHdrOverridesChanged();
+    void hostYuv444OverridesChanged();
 
 private:
     explicit StreamingPreferences(QQmlEngine *qmlEngine);

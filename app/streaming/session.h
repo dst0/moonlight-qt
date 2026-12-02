@@ -283,6 +283,12 @@ private:
     int drSubmitDecodeUnit(PDECODE_UNIT du);
 
     StreamingPreferences* m_Preferences;
+    StreamingPreferences::VideoDecoderSelection m_VideoDecoderSelection;
+    StreamingPreferences::VideoCodecConfig m_VideoCodecConfig;
+    StreamingPreferences::RendererSelection m_RendererSelection;
+    StreamingPreferences::LosslessDecoderMode m_LosslessDecoderMode;
+    bool m_EnableHdr;
+    bool m_EnableYUV444;
     bool m_IsFullScreen;
     SupportedVideoFormatList m_SupportedVideoFormats; // Sorted in order of descending priority
     STREAM_CONFIGURATION m_StreamConfig;

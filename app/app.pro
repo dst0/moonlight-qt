@@ -179,6 +179,7 @@ SOURCES += \
     backend/nvhttp.cpp \
     backend/nvpairingmanager.cpp \
     backend/computermanager.cpp \
+    backend/streamsessionmanager.cpp \
     backend/boxartmanager.cpp \
     backend/certpinning.cpp \
     backend/lanpolicy.cpp \
@@ -224,6 +225,7 @@ HEADERS += \
     backend/sdslaunchparams.h \
     backend/nvpairingmanager.h \
     backend/computermanager.h \
+    backend/streamsessionmanager.h \
     backend/boxartmanager.h \
     backend/certpinning.h \
     backend/lanpolicy.h \

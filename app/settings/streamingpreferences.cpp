@@ -38,6 +38,7 @@
 #define SER_CONNWARNINGS "connwarnings"
 #define SER_CONFWARNINGS "confwarnings"
 #define SER_UIDISPLAYMODE "uidisplaymode"
+#define SER_SEPARATESTREAMWINDOW "separatestreamwindow"
 #define SER_GAMEPADMOUSE "gamepadmouse"
 #define SER_DEFAULTVER "defaultver"
 #define SER_PACKETSIZE "packetsize"
@@ -81,6 +82,12 @@
 #define SER_SDSLOSSLESSHASH "sdslosslesshash"
 #define SER_SDSLOSSLESSHOSTENC "sdslosslesshostenc"
 #define SER_SDSHOSTLOSSLESSOVERRIDES "sdshostlosslessoverrides"
+#define SER_HOSTVIDEODEC "hostvideodec"
+#define SER_HOSTVIDEOCODEC "hostvideocodec"
+#define SER_HOSTRENDERER "hostrenderer"
+#define SER_HOSTLOSSLESSDEC "hostlosslessdec"
+#define SER_HOSTHDR "hosthdr"
+#define SER_HOSTYUV444 "hostyuv444"
 
 #define CURRENT_DEFAULT_VER 2
 
@@ -200,6 +207,7 @@ void StreamingPreferences::reload()
     uiDisplayMode = static_cast<UIDisplayMode>(settings.value(SER_UIDISPLAYMODE,
                                                static_cast<int>(settings.value(SER_STARTWINDOWED, true).toBool() ? UIDisplayMode::UI_WINDOWED
                                                                                                                  : UIDisplayMode::UI_MAXIMIZED)).toInt());
+    separateStreamWindow = settings.value(SER_SEPARATESTREAMWINDOW, true).toBool();
     language = static_cast<Language>(settings.value(SER_LANGUAGE,
                                                     static_cast<int>(Language::LANG_AUTO)).toInt());
 
@@ -247,6 +255,12 @@ void StreamingPreferences::reload()
     }
     losslessHostEncoderMode = static_cast<LosslessHostEncoderMode>(rawLosslessHostEnc);
     hostLosslessModeOverrides = settings.value(SER_SDSHOSTLOSSLESSOVERRIDES, QVariantMap()).toMap();
+    hostVideoDecoderOverrides = settings.value(SER_HOSTVIDEODEC, QVariantMap()).toMap();
+    hostVideoCodecOverrides = settings.value(SER_HOSTVIDEOCODEC, QVariantMap()).toMap();
+    hostRendererOverrides = settings.value(SER_HOSTRENDERER, QVariantMap()).toMap();
+    hostLosslessDecoderOverrides = settings.value(SER_HOSTLOSSLESSDEC, QVariantMap()).toMap();
+    hostHdrOverrides = settings.value(SER_HOSTHDR, QVariantMap()).toMap();
+    hostYuv444Overrides = settings.value(SER_HOSTYUV444, QVariantMap()).toMap();
 
 
     // Perform default settings updates as required based on last default version
@@ -430,6 +444,7 @@ void StreamingPreferences::save()
     settings.setValue(SER_RENDERER, static_cast<int>(rendererSelection));
     settings.setValue(SER_WINDOWMODE, static_cast<int>(windowMode));
     settings.setValue(SER_UIDISPLAYMODE, static_cast<int>(uiDisplayMode));
+    settings.setValue(SER_SEPARATESTREAMWINDOW, separateStreamWindow);
     settings.setValue(SER_LANGUAGE, static_cast<int>(language));
     settings.setValue(SER_DEFAULTVER, CURRENT_DEFAULT_VER);
     settings.setValue(SER_SWAPMOUSEBUTTONS, swapMouseButtons);
@@ -469,6 +484,12 @@ void StreamingPreferences::save()
     settings.setValue(SER_SDSLOSSLESSHASH, static_cast<int>(losslessHashMode));
     settings.setValue(SER_SDSLOSSLESSHOSTENC, static_cast<int>(losslessHostEncoderMode));
     settings.setValue(SER_SDSHOSTLOSSLESSOVERRIDES, hostLosslessModeOverrides);
+    settings.setValue(SER_HOSTVIDEODEC, hostVideoDecoderOverrides);
+    settings.setValue(SER_HOSTVIDEOCODEC, hostVideoCodecOverrides);
+    settings.setValue(SER_HOSTRENDERER, hostRendererOverrides);
+    settings.setValue(SER_HOSTLOSSLESSDEC, hostLosslessDecoderOverrides);
+    settings.setValue(SER_HOSTHDR, hostHdrOverrides);
+    settings.setValue(SER_HOSTYUV444, hostYuv444Overrides);
 }
 
 namespace {
@@ -534,6 +555,74 @@ bool updateBoolOverrideState(QVariantMap& map, const QString& fingerprint, int s
     }
     map.insert(fingerprint, value);
     return true;
+}
+
+template <typename Validator>
+int lookupEnumOverrideState(const QVariantMap& map, const QString& fingerprint, Validator isValid)
+{
+    if (fingerprint.isEmpty() || !map.contains(fingerprint)) {
+        return -1;
+    }
+    bool ok = false;
+    const int value = map.value(fingerprint).toInt(&ok);
+    return (ok && isValid(value)) ? value : -1;
+}
+
+template <typename Validator>
+bool updateEnumOverrideState(QVariantMap& map, const QString& fingerprint, int state, int fallbackValue, Validator isValid)
+{
+    if (fingerprint.isEmpty()) {
+        return false;
+    }
+    if (state < 0) {
+        if (!map.contains(fingerprint)) {
+            return false;
+        }
+        map.remove(fingerprint);
+        return true;
+    }
+    const int normalized = isValid(state) ? state : fallbackValue;
+    if (map.contains(fingerprint)) {
+        bool ok = false;
+        if (map.value(fingerprint).toInt(&ok) == normalized && ok) {
+            return false;
+        }
+    }
+    map.insert(fingerprint, normalized);
+    return true;
+}
+
+template <typename EnumType, typename Validator>
+EnumType resolveEnumOverride(const QVariantMap& map, const QString& fingerprint, EnumType globalDefault, Validator isValid)
+{
+    const int state = lookupEnumOverrideState(map, fingerprint, isValid);
+    return state >= 0 ? static_cast<EnumType>(state) : globalDefault;
+}
+
+bool isValidVideoDecoder(int value)
+{
+    return value >= static_cast<int>(StreamingPreferences::VDS_AUTO) &&
+           value <= static_cast<int>(StreamingPreferences::VDS_FORCE_SOFTWARE);
+}
+
+bool isValidVideoCodec(int value)
+{
+    return value == static_cast<int>(StreamingPreferences::VCC_AUTO) ||
+           value == static_cast<int>(StreamingPreferences::VCC_FORCE_H264) ||
+           value == static_cast<int>(StreamingPreferences::VCC_FORCE_HEVC) ||
+           value == static_cast<int>(StreamingPreferences::VCC_FORCE_AV1);
+}
+
+bool isValidRenderer(int value)
+{
+    return value >= static_cast<int>(StreamingPreferences::RS_AUTO) &&
+           value <= static_cast<int>(StreamingPreferences::RS_AVSBDL);
+}
+
+bool isValidLosslessDecoder(int value)
+{
+    return value >= static_cast<int>(StreamingPreferences::LDM_AUTO) &&
+           value <= static_cast<int>(StreamingPreferences::LDM_CPU);
 }
 } // namespace
 
@@ -783,6 +872,12 @@ bool StreamingPreferences::clearHostOverrides(const QString& fingerprint)
     removeMapEntry(hostQuitAppAfterOverrides, [this]() { emit hostQuitAppAfterOverridesChanged(); });
     removeMapEntry(hostPlayAudioOverrides, [this]() { emit hostPlayAudioOverridesChanged(); });
     removeMapEntry(hostLosslessModeOverrides, [this]() { emit hostLosslessModeOverridesChanged(); });
+    removeMapEntry(hostVideoDecoderOverrides, [this]() { emit hostVideoDecoderOverridesChanged(); });
+    removeMapEntry(hostVideoCodecOverrides, [this]() { emit hostVideoCodecOverridesChanged(); });
+    removeMapEntry(hostRendererOverrides, [this]() { emit hostRendererOverridesChanged(); });
+    removeMapEntry(hostLosslessDecoderOverrides, [this]() { emit hostLosslessDecoderOverridesChanged(); });
+    removeMapEntry(hostHdrOverrides, [this]() { emit hostHdrOverridesChanged(); });
+    removeMapEntry(hostYuv444Overrides, [this]() { emit hostYuv444OverridesChanged(); });
     return changed;
 }
 
@@ -801,6 +896,411 @@ void StreamingPreferences::setLosslessModeOverride(const QString& fingerprint, i
 bool StreamingPreferences::losslessModeForHost(const QString& fingerprint) const
 {
     return resolveBoolOverride(hostLosslessModeOverrides, fingerprint, enableLosslessMode);
+}
+
+int StreamingPreferences::videoDecoderOverrideState(const QString& fingerprint) const
+{
+    return lookupEnumOverrideState(hostVideoDecoderOverrides, fingerprint, isValidVideoDecoder);
+}
+
+void StreamingPreferences::setVideoDecoderOverride(const QString& fingerprint, int state)
+{
+    if (updateEnumOverrideState(hostVideoDecoderOverrides, fingerprint, state, static_cast<int>(VDS_AUTO), isValidVideoDecoder)) {
+        emit hostVideoDecoderOverridesChanged();
+    }
+}
+
+StreamingPreferences::VideoDecoderSelection StreamingPreferences::videoDecoderForHost(const QString& fingerprint) const
+{
+    return resolveEnumOverride(hostVideoDecoderOverrides, fingerprint, videoDecoderSelection, isValidVideoDecoder);
+}
+
+int StreamingPreferences::videoCodecOverrideState(const QString& fingerprint) const
+{
+    return lookupEnumOverrideState(hostVideoCodecOverrides, fingerprint, isValidVideoCodec);
+}
+
+void StreamingPreferences::setVideoCodecOverride(const QString& fingerprint, int state)
+{
+    if (updateEnumOverrideState(hostVideoCodecOverrides, fingerprint, state, static_cast<int>(VCC_AUTO), isValidVideoCodec)) {
+        emit hostVideoCodecOverridesChanged();
+    }
+}
+
+StreamingPreferences::VideoCodecConfig StreamingPreferences::videoCodecForHost(const QString& fingerprint) const
+{
+    return resolveEnumOverride(hostVideoCodecOverrides, fingerprint, videoCodecConfig, isValidVideoCodec);
+}
+
+int StreamingPreferences::rendererOverrideState(const QString& fingerprint) const
+{
+    return lookupEnumOverrideState(hostRendererOverrides, fingerprint, isValidRenderer);
+}
+
+void StreamingPreferences::setRendererOverride(const QString& fingerprint, int state)
+{
+    if (updateEnumOverrideState(hostRendererOverrides, fingerprint, state, static_cast<int>(RS_AUTO), isValidRenderer)) {
+        emit hostRendererOverridesChanged();
+    }
+}
+
+StreamingPreferences::RendererSelection StreamingPreferences::rendererForHost(const QString& fingerprint) const
+{
+    return resolveEnumOverride(hostRendererOverrides, fingerprint, rendererSelection, isValidRenderer);
+}
+
+int StreamingPreferences::losslessDecoderOverrideState(const QString& fingerprint) const
+{
+    return lookupEnumOverrideState(hostLosslessDecoderOverrides, fingerprint, isValidLosslessDecoder);
+}
+
+void StreamingPreferences::setLosslessDecoderOverride(const QString& fingerprint, int state)
+{
+    if (updateEnumOverrideState(hostLosslessDecoderOverrides, fingerprint, state, static_cast<int>(LDM_AUTO), isValidLosslessDecoder)) {
+        emit hostLosslessDecoderOverridesChanged();
+    }
+}
+
+StreamingPreferences::LosslessDecoderMode StreamingPreferences::losslessDecoderForHost(const QString& fingerprint) const
+{
+    return resolveEnumOverride(hostLosslessDecoderOverrides, fingerprint, losslessDecoderMode, isValidLosslessDecoder);
+}
+
+int StreamingPreferences::hdrOverrideState(const QString& fingerprint) const
+{
+    return lookupBoolOverrideState(hostHdrOverrides, fingerprint);
+}
+
+void StreamingPreferences::setHdrOverride(const QString& fingerprint, int state)
+{
+    if (updateBoolOverrideState(hostHdrOverrides, fingerprint, state)) {
+        emit hostHdrOverridesChanged();
+    }
+}
+
+bool StreamingPreferences::hdrForHost(const QString& fingerprint) const
+{
+    return resolveBoolOverride(hostHdrOverrides, fingerprint, enableHdr);
+}
+
+int StreamingPreferences::yuv444OverrideState(const QString& fingerprint) const
+{
+    return lookupBoolOverrideState(hostYuv444Overrides, fingerprint);
+}
+
+void StreamingPreferences::setYuv444Override(const QString& fingerprint, int state)
+{
+    if (updateBoolOverrideState(hostYuv444Overrides, fingerprint, state)) {
+        emit hostYuv444OverridesChanged();
+    }
+}
+
+bool StreamingPreferences::yuv444ForHost(const QString& fingerprint) const
+{
+    return resolveBoolOverride(hostYuv444Overrides, fingerprint, enableYUV444);
+}
+
+bool StreamingPreferences::effectiveSeparateStreamWindow(bool hasDesktopEnvironment, bool rendererAlwaysFullScreen) const
+{
+    if (!separateStreamWindow || !hasDesktopEnvironment || rendererAlwaysFullScreen) {
+        return false;
+    }
+
+    if (windowMode == WindowMode::WM_FULLSCREEN || uiDisplayMode == UIDisplayMode::UI_FULLSCREEN) {
+        return false;
+    }
+
+    return true;
+}
+
+namespace {
+template <typename SignalFn>
+void setBoolAndNotify(bool& field, bool value, SignalFn emitSignal)
+{
+    if (field != value) {
+        field = value;
+        emitSignal();
+    }
+}
+} // namespace
+
+StreamingPreferences::VideoMode StreamingPreferences::videoMode() const
+{
+    if (enableLosslessMode) {
+        return VM_LOSSLESS;
+    }
+    if (enableHdr) {
+        return enableYUV444 ? VM_HDR_YUV444 : VM_HDR;
+    }
+    if (enableYUV444) {
+        return VM_YUV444;
+    }
+    return VM_STANDARD;
+}
+
+void StreamingPreferences::setVideoMode(VideoMode mode)
+{
+    bool lossless = false;
+    bool hdr = false;
+    bool yuv444 = false;
+
+    switch (mode) {
+    case VM_LOSSLESS:
+        lossless = true;
+        break;
+    case VM_HDR_YUV444:
+        hdr = true;
+        yuv444 = true;
+        break;
+    case VM_HDR:
+        hdr = true;
+        break;
+    case VM_YUV444:
+        yuv444 = true;
+        break;
+    case VM_ADAPTIVE_REFINEMENT:
+    case VM_STANDARD:
+    default:
+        break;
+    }
+
+    setBoolAndNotify(enableLosslessMode, lossless, [this]() { emit enableLosslessModeChanged(); });
+    setBoolAndNotify(enableHdr, hdr, [this]() { emit enableHdrChanged(); });
+    setBoolAndNotify(enableYUV444, yuv444, [this]() { emit enableYUV444Changed(); });
+}
+
+StreamingPreferences::VsyncMode StreamingPreferences::vsyncMode() const
+{
+    if (!enableVsync) {
+        return VSM_OFF;
+    }
+    return framePacing ? VSM_VSYNC_FRAME_PACING : VSM_VSYNC;
+}
+
+void StreamingPreferences::setVsyncMode(VsyncMode mode)
+{
+    bool vsync = false;
+    bool pacing = false;
+
+    switch (mode) {
+    case VSM_VSYNC_FRAME_PACING:
+        vsync = true;
+        pacing = true;
+        break;
+    case VSM_VSYNC:
+        vsync = true;
+        break;
+    case VSM_OFF:
+    default:
+        break;
+    }
+
+    setBoolAndNotify(enableVsync, vsync, [this]() { emit enableVsyncChanged(); });
+    setBoolAndNotify(framePacing, pacing, [this]() { emit framePacingChanged(); });
+}
+
+StreamingPreferences::HostResolutionMode StreamingPreferences::hostResolutionMode() const
+{
+    if (!matchHostResolution) {
+        return HRM_OFF;
+    }
+    return revertHostResolution ? HRM_MATCH_REVERT : HRM_MATCH_KEEP;
+}
+
+void StreamingPreferences::setHostResolutionMode(HostResolutionMode mode)
+{
+    bool match = false;
+    bool revert = false;
+
+    switch (mode) {
+    case HRM_MATCH_REVERT:
+        match = true;
+        revert = true;
+        break;
+    case HRM_MATCH_KEEP:
+        match = true;
+        break;
+    case HRM_OFF:
+    default:
+        break;
+    }
+
+    setBoolAndNotify(matchHostResolution, match, [this]() { emit matchHostResolutionChanged(); });
+    setBoolAndNotify(revertHostResolution, revert, [this]() { emit revertHostResolutionChanged(); });
+}
+
+StreamingPreferences::MicMode StreamingPreferences::micMode() const
+{
+    if (!micPassthrough) {
+        return MM_OFF;
+    }
+    return micEchoCancellation ? MM_ON_ECHO_CANCEL : MM_ON_RAW;
+}
+
+void StreamingPreferences::setMicMode(MicMode mode)
+{
+    switch (mode) {
+    case MM_ON_ECHO_CANCEL:
+        setBoolAndNotify(micPassthrough, true, [this]() { emit micPassthroughChanged(); });
+        setBoolAndNotify(micEchoCancellation, true, [this]() { emit micEchoCancellationChanged(); });
+        break;
+    case MM_ON_RAW:
+        setBoolAndNotify(micPassthrough, true, [this]() { emit micPassthroughChanged(); });
+        setBoolAndNotify(micEchoCancellation, false, [this]() { emit micEchoCancellationChanged(); });
+        break;
+    case MM_OFF:
+    default:
+        setBoolAndNotify(micPassthrough, false, [this]() { emit micPassthroughChanged(); });
+        break;
+    }
+}
+
+StreamingPreferences::FileTransferMode StreamingPreferences::fileTransferMode() const
+{
+    if (!fileTransfer) {
+        return FTM_OFF;
+    }
+    return autoDownloadOutbox ? FTM_AUTO_DOWNLOAD : FTM_MANUAL;
+}
+
+void StreamingPreferences::setFileTransferMode(FileTransferMode mode)
+{
+    switch (mode) {
+    case FTM_AUTO_DOWNLOAD:
+        setBoolAndNotify(fileTransfer, true, [this]() { emit fileTransferChanged(); });
+        setBoolAndNotify(autoDownloadOutbox, true, [this]() { emit autoDownloadOutboxChanged(); });
+        break;
+    case FTM_MANUAL:
+        setBoolAndNotify(fileTransfer, true, [this]() { emit fileTransferChanged(); });
+        setBoolAndNotify(autoDownloadOutbox, false, [this]() { emit autoDownloadOutboxChanged(); });
+        break;
+    case FTM_OFF:
+    default:
+        setBoolAndNotify(fileTransfer, false, [this]() { emit fileTransferChanged(); });
+        break;
+    }
+}
+
+int StreamingPreferences::videoModeOverrideState(const QString& fingerprint) const
+{
+    if (fingerprint.isEmpty()) {
+        return -1;
+    }
+    if (losslessModeOverrideState(fingerprint) < 0 &&
+        hdrOverrideState(fingerprint) < 0 &&
+        yuv444OverrideState(fingerprint) < 0 &&
+        !adaptiveRefinementForHost(fingerprint)) {
+        return -1;
+    }
+    return static_cast<int>(effectiveVideoModeForHost(fingerprint));
+}
+
+StreamingPreferences::VideoMode StreamingPreferences::effectiveVideoModeForHost(const QString& fingerprint) const
+{
+    if (losslessModeForHost(fingerprint)) {
+        return VM_LOSSLESS;
+    }
+    if (hdrForHost(fingerprint)) {
+        return yuv444ForHost(fingerprint) ? VM_HDR_YUV444 : VM_HDR;
+    }
+    if (!fingerprint.isEmpty() && adaptiveRefinementForHost(fingerprint)) {
+        return VM_ADAPTIVE_REFINEMENT;
+    }
+    if (yuv444ForHost(fingerprint)) {
+        return VM_YUV444;
+    }
+    return VM_STANDARD;
+}
+
+void StreamingPreferences::setVideoModeForHost(const QString& fingerprint, int state)
+{
+    if (fingerprint.isEmpty()) {
+        return;
+    }
+    if (state < 0) {
+        setLosslessModeOverride(fingerprint, -1);
+        setHdrOverride(fingerprint, -1);
+        setYuv444Override(fingerprint, -1);
+        setAdaptiveRefinementForHost(fingerprint, false);
+        return;
+    }
+
+    int lossless = 0;
+    int hdr = 0;
+    int yuv444 = 0;
+    bool adaptive = false;
+
+    switch (static_cast<VideoMode>(state)) {
+    case VM_LOSSLESS:
+        lossless = 1;
+        break;
+    case VM_HDR_YUV444:
+        hdr = 1;
+        yuv444 = 1;
+        break;
+    case VM_HDR:
+        hdr = 1;
+        break;
+    case VM_ADAPTIVE_REFINEMENT:
+        adaptive = true;
+        break;
+    case VM_YUV444:
+        yuv444 = 1;
+        break;
+    case VM_STANDARD:
+    default:
+        break;
+    }
+
+    setLosslessModeOverride(fingerprint, lossless);
+    setHdrOverride(fingerprint, hdr);
+    setYuv444Override(fingerprint, yuv444);
+    setAdaptiveRefinementForHost(fingerprint, adaptive);
+}
+
+int StreamingPreferences::hostResolutionModeOverrideState(const QString& fingerprint) const
+{
+    if (fingerprint.isEmpty()) {
+        return -1;
+    }
+    if (matchHostResolutionOverrideState(fingerprint) < 0 &&
+        revertHostResolutionOverrideState(fingerprint) < 0) {
+        return -1;
+    }
+    if (!matchHostResolutionForHost(fingerprint)) {
+        return static_cast<int>(HRM_OFF);
+    }
+    return static_cast<int>(effectiveRevertHostResolutionForHost(fingerprint) ? HRM_MATCH_REVERT : HRM_MATCH_KEEP);
+}
+
+void StreamingPreferences::setHostResolutionModeForHost(const QString& fingerprint, int state)
+{
+    if (fingerprint.isEmpty()) {
+        return;
+    }
+    if (state < 0) {
+        setMatchHostResolutionOverride(fingerprint, -1);
+        setRevertHostResolutionOverride(fingerprint, -1);
+        return;
+    }
+
+    int match = 0;
+    int revert = 0;
+    switch (static_cast<HostResolutionMode>(state)) {
+    case HRM_MATCH_REVERT:
+        match = 1;
+        revert = 1;
+        break;
+    case HRM_MATCH_KEEP:
+        match = 1;
+        break;
+    case HRM_OFF:
+    default:
+        break;
+    }
+
+    setMatchHostResolutionOverride(fingerprint, match);
+    setRevertHostResolutionOverride(fingerprint, revert);
 }
 
 void StreamingPreferences::requestMicrophonePermission()

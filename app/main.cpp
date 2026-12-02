@@ -52,6 +52,7 @@
 #include "gui/computermodel.h"
 #include "gui/appmodel.h"
 #include "backend/computermanager.h"
+#include "backend/streamsessionmanager.h"
 #include "backend/systemproperties.h"
 #include "streaming/session.h"
 #include "settings/streamingpreferences.h"
@@ -470,7 +471,9 @@ int main(int argc, char *argv[])
     if (IS_UNSPECIFIED_HANDLE(oldConErr))
 #endif
     {
-        s_LoggerFile = new QFile(tempDir.filePath(QString("Moonlight-%1.log").arg(QDateTime::currentSecsSinceEpoch())));
+        s_LoggerFile = new QFile(tempDir.filePath(QString("Moonlight-%1-%2.log")
+                                                  .arg(QDateTime::currentSecsSinceEpoch())
+                                                  .arg(QCoreApplication::applicationPid())));
 
         // The log directory may be shared with other users (/tmp on macOS), so
         // we must never open a file or symlink that someone else planted there.
@@ -968,6 +971,11 @@ int main(int argc, char *argv[])
                                                    "StreamingPreferences",
                                                    [](QQmlEngine* qmlEngine, QJSEngine*) -> QObject* {
                                                        return StreamingPreferences::get(qmlEngine);
+                                                   });
+    qmlRegisterSingletonType<StreamSessionManager>("StreamSessionManager", 1, 0,
+                                                   "StreamSessionManager",
+                                                   [](QQmlEngine*, QJSEngine*) -> QObject* {
+                                                       return new StreamSessionManager();
                                                    });
 
     // Create the identity manager on the main thread

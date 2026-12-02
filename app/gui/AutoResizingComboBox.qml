@@ -1,14 +1,17 @@
 import QtQuick 2.9
-import QtQuick.Controls 2.2
+import QtQuick.Controls 2.5
 
 import SdlGamepadKeyNavigation 1.0
 import SystemProperties 1.0
 
 // https://stackoverflow.com/questions/45029968/how-do-i-set-the-combobox-width-to-fit-the-largest-item
 ComboBox {
+    id: combo
     property int textWidth
     property int desiredWidth : leftPadding + textWidth + indicator.width + rightPadding
     property int maximumWidth : parent.width
+    property string enabledRole: ""
+    property int lastEnabledIndex: 0
 
     implicitWidth: desiredWidth < maximumWidth ? desiredWidth : maximumWidth
 
@@ -18,6 +21,48 @@ ComboBox {
 
     TextMetrics {
         id: textMetrics
+    }
+
+    function itemDataAt(idx) {
+        if (!model || idx < 0 || idx >= count) {
+            return null
+        }
+        if (typeof model.get === "function") {
+            return model.get(idx)
+        }
+        if (model.length !== undefined) {
+            return model[idx]
+        }
+        return null
+    }
+
+    function isIndexEnabled(idx) {
+        if (idx < 0 || idx >= count) {
+            return false
+        }
+        if (enabledRole === "") {
+            return true
+        }
+        var item = itemDataAt(idx)
+        if (item !== null && item !== undefined && typeof item === "object" && item[enabledRole] !== undefined) {
+            return !!item[enabledRole]
+        }
+        return true
+    }
+
+    function stepEnabled(delta) {
+        if (count <= 0) {
+            return
+        }
+        var idx = currentIndex + delta
+        while (idx >= 0 && idx < count) {
+            if (isIndexEnabled(idx)) {
+                currentIndex = idx
+                activated(idx)
+                return
+            }
+            idx += delta
+        }
     }
 
     function recalculateWidth() {
@@ -32,9 +77,52 @@ ComboBox {
         }
     }
 
+    delegate: ItemDelegate {
+        id: comboItemDelegate
+        width: combo.popup.width
+        text: combo.textAt(index)
+        font: combo.font
+        highlighted: combo.highlightedIndex === index
+        enabled: combo.isIndexEnabled(index)
+        opacity: enabled ? 1.0 : 0.45
+
+        contentItem: Label {
+            text: comboItemDelegate.text
+            font: comboItemDelegate.font
+            color: !comboItemDelegate.enabled
+                   ? ((typeof window !== "undefined" && window.theme) ? window.theme.textSecondary : "#888888")
+                   : (comboItemDelegate.highlighted && typeof window !== "undefined" && window.theme
+                      ? window.theme.accent
+                      : ((typeof window !== "undefined" && window.theme) ? window.theme.textPrimary : "#1f2328"))
+            elide: Text.ElideRight
+            verticalAlignment: Text.AlignVCenter
+        }
+
+        background: Rectangle {
+            implicitHeight: 34
+            color: comboItemDelegate.highlighted && comboItemDelegate.enabled && typeof window !== "undefined" && window.theme
+                   ? window.theme.bgHover
+                   : "transparent"
+        }
+    }
+
+    onCurrentIndexChanged: {
+        if (currentIndex >= 0 && isIndexEnabled(currentIndex)) {
+            lastEnabledIndex = currentIndex
+        }
+    }
+
     // We call this every time the options change (and init)
     // so we can adjust the combo box width here too
-    onActivated: recalculateWidth()
+    onActivated: function(idx) {
+        var targetIdx = (idx !== undefined) ? idx : currentIndex
+        if (!isIndexEnabled(targetIdx)) {
+            currentIndex = lastEnabledIndex
+            return
+        }
+        lastEnabledIndex = targetIdx
+        recalculateWidth()
+    }
 
     popup.onAboutToShow: {
         // Switch to normal navigation for combo boxes
@@ -64,10 +152,28 @@ ComboBox {
     }
 
     Keys.onLeftPressed: {
-        decrementCurrentIndex()
+        stepEnabled(-1)
     }
 
     Keys.onRightPressed: {
-        incrementCurrentIndex()
+        stepEnabled(1)
+    }
+
+    Keys.onUpPressed: function(event) {
+        if (!popup.visible) {
+            stepEnabled(-1)
+            event.accepted = true
+        } else {
+            event.accepted = false
+        }
+    }
+
+    Keys.onDownPressed: function(event) {
+        if (!popup.visible) {
+            stepEnabled(1)
+            event.accepted = true
+        } else {
+            event.accepted = false
+        }
     }
 }
