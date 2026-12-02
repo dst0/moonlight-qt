@@ -15,7 +15,7 @@ int runQmlSafetyTests(int argc, char** argv);
 int runQmlCacheProbe(const char* qmlFile, const char* cacheDir, bool applyPolicy);
 int runStartupHardeningTests(int argc, char** argv);
 // Child-process modes used by tst_startuphardening
-int runPluginPathProbe(const char* plantedDir, const char* bundlePlugins, bool policy);
+int runPluginPathProbe(const char* plantedDir, const char* bundlePlugins, const char* mode);
 int runOpenSslProbe(const char* cnf, bool policy, const char* extraLib);
 int runPacked444Tests(int argc, char** argv);
 int runAdaptiveRefinementTests(int argc, char** argv);

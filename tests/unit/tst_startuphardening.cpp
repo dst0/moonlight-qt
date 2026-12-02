@@ -15,12 +15,14 @@
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 #include <dlfcn.h>
 
 #ifdef Q_OS_DARWIN
 #include <mach-o/dyld.h>
 #endif
 
+#include "deploy/mac/launcher_env.h"
 #include "gui/qmlnetworkpolicy.h"
 #include "startuphardening.h"
 #include "tests.h"
@@ -169,6 +171,104 @@ private slots:
         QCOMPARE(field(policy, QStringLiteral("PATHS")), bundlePlugins);
     }
 
+    void launcherEnvironmentAllowlist()
+    {
+        // Re-review 4: the bundle launcher starts the real binary with an allowlisted
+        // environment, so variables read before main() (SDL3_DYNAMIC_API from sdl2-compat's
+        // constructor) or missing from any denylist (QT_VULKAN_LIB, QSG_RHI_BACKEND) never
+        // reach the app.
+        const char* envp[] = {
+            "HOME=/Users/someone", "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", "LC_ALL=C",
+            "LC_ctype=x", "LC_=x", "TMPDIR=/var/folders/x/", "TZ=Europe/Kyiv", "SHELL=/bin/zsh",
+            "USER=someone", "LOGNAME=someone", "COMMAND_MODE=unix2003",
+            "__CF_USER_TEXT_ENCODING=0x1F5:0x0:0x0", "XPC_SERVICE_NAME=application.x",
+            "XPC_FLAGS=0x0", "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib", "SDL3_DYNAMIC_API=/tmp/evil.dylib",
+            "SDL_DYNAMIC_API=/tmp/evil.dylib", "QT_VULKAN_LIB=/tmp/evil.dylib", "QSG_RHI_BACKEND=vulkan",
+            "QT_PLUGIN_PATH=/tmp/evil", "QML_IMPORT_PATH=/tmp/evil", "OPENSSL_CONF=/tmp/evil.cnf",
+            "OPENSSL_MODULES=/tmp/evil", "VK_ICD_FILENAMES=/tmp/evil.json", "SDS_STARTUP_SMOKE_TEST=1",
+            "QML_IMPORT_TRACE=1", "QT_DEBUG_PLUGINS=1", "HOME=/second-home", "NOEQUALS", "HOMEX=1",
+            "=empty", "PATHS=/x", nullptr,
+        };
+        auto filtered = [&](int portable, size_t capacity) {
+            std::vector<const char*> out(capacity, reinterpret_cast<const char*>(1));
+            const size_t n = sds_launcher_filter_env(const_cast<char* const*>(envp), portable, out.data(), capacity);
+            QStringList result;
+            for (size_t i = 0; i < n; ++i) {
+                result << QString::fromLatin1(out[i]);
+            }
+            if (n < capacity) {
+                result << (out[n] == nullptr ? QStringLiteral("<null>") : QStringLiteral("<not terminated>"));
+            }
+            return result;
+        };
+        const QStringList base = {
+            QStringLiteral("HOME=/Users/someone"), QStringLiteral("PATH=/usr/bin:/bin"),
+            QStringLiteral("LANG=en_US.UTF-8"), QStringLiteral("LC_ALL=C"),
+            QStringLiteral("TMPDIR=/var/folders/x/"), QStringLiteral("TZ=Europe/Kyiv"),
+            QStringLiteral("SHELL=/bin/zsh"), QStringLiteral("USER=someone"), QStringLiteral("LOGNAME=someone"),
+            QStringLiteral("COMMAND_MODE=unix2003"), QStringLiteral("__CF_USER_TEXT_ENCODING=0x1F5:0x0:0x0"),
+            QStringLiteral("XPC_SERVICE_NAME=application.x"), QStringLiteral("XPC_FLAGS=0x0"),
+        };
+        QCOMPARE(filtered(0, 64), base + QStringList{ QStringLiteral("<null>") });
+        const QStringList portable = base + QStringList{ QStringLiteral("SDS_STARTUP_SMOKE_TEST=1"),
+                                                         QStringLiteral("QML_IMPORT_TRACE=1"),
+                                                         QStringLiteral("QT_DEBUG_PLUGINS=1"),
+                                                         QStringLiteral("<null>") };
+        QCOMPARE(filtered(1, 64), portable);
+        // Truncates (never overflows) and always NULL-terminates
+        QCOMPARE(filtered(0, 3), (QStringList{ QStringLiteral("HOME=/Users/someone"),
+                                               QStringLiteral("PATH=/usr/bin:/bin"), QStringLiteral("<null>") }));
+        QCOMPARE(sds_launcher_filter_env(nullptr, 0, nullptr, 0), size_t(0));
+
+        for (const char* name : { "DYLD_INSERT_LIBRARIES", "SDL3_DYNAMIC_API", "QT_VULKAN_LIB", "QSG_RHI_BACKEND",
+                                  "QT_PLUGIN_PATH", "OPENSSL_CONF", "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME" }) {
+            QVERIFY2(!sds_launcher_env_name_allowed(name, std::strlen(name), 1), name);
+        }
+    }
+
+    void macBundleDetectionAndDefaultLibraryPath()
+    {
+        // The production call restrictLibraryPaths() (no argument) must find the bundle's
+        // PlugIns folder by itself; run a copy of this binary inside a fake .app to exercise it.
+        QVERIFY(!StartupHardening::runningFromMacBundle()); // the test binary is not in a bundle
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString root = QFileInfo(dir.path()).canonicalFilePath();
+        const QString contents = root + QStringLiteral("/Fake.app/Contents");
+        QVERIFY(QDir().mkpath(contents + QStringLiteral("/MacOS")));
+        QVERIFY(QDir().mkpath(contents + QStringLiteral("/PlugIns")));
+        const QString exe = contents + QStringLiteral("/MacOS/moonlight-unit-tests");
+        QVERIFY(QFile::copy(QCoreApplication::applicationFilePath(), exe));
+        QVERIFY(QFile::setPermissions(exe, QFile::permissions(exe) | QFileDevice::ExeOwner));
+
+        // No Info.plist yet: not a bundle
+        QVERIFY(!StartupHardening::isMacBundleExecutablePath(exe));
+        {
+            QFile plist(contents + QStringLiteral("/Info.plist"));
+            QVERIFY(plist.open(QIODevice::WriteOnly));
+            plist.write("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>\n");
+        }
+        QVERIFY(StartupHardening::isMacBundleExecutablePath(exe));
+        QVERIFY(!StartupHardening::isMacBundleExecutablePath(contents + QStringLiteral("/Resources/exe")));
+        QVERIFY(!StartupHardening::isMacBundleExecutablePath(root + QStringLiteral("/NotApp/Contents/MacOS/exe")));
+        QVERIFY(!StartupHardening::isMacBundleExecutablePath(QString()));
+
+        const QString planted = root + QStringLiteral("/planted-plugins");
+        QVERIFY(QDir().mkpath(planted + QStringLiteral("/platforms")));
+        QProcess p;
+        p.start(exe, { QStringLiteral("--sds-plugin-probe"), planted, QString(), QStringLiteral("policy-default") });
+        QVERIFY(p.waitForFinished(120000));
+        const QString out = QString::fromUtf8(p.readAllStandardOutput()) + QString::fromUtf8(p.readAllStandardError());
+        QCOMPARE(field(out, QStringLiteral("BUNDLE")), QStringLiteral("1"));
+        QCOMPARE(field(out, QStringLiteral("RESTRICTED")), contents + QStringLiteral("/PlugIns"));
+        QCOMPARE(field(out, QStringLiteral("PATHS")), contents + QStringLiteral("/PlugIns"));
+
+        // Outside a bundle the default call changes nothing (development builds, other platforms)
+        const QString here = childOutput({ QStringLiteral("--sds-plugin-probe"), planted, QString(), QStringLiteral("policy-default") });
+        QCOMPARE(field(here, QStringLiteral("BUNDLE")), QStringLiteral("0"));
+        QCOMPARE(field(here, QStringLiteral("RESTRICTED")), QString());
+    }
+
     void openSslNeverLoadsAConfigFile()
     {
         // A config that makes SHA-256 unavailable (default properties fips=yes, no FIPS
@@ -212,8 +312,12 @@ private slots:
     }
 };
 
-int runPluginPathProbe(const char* plantedDir, const char* bundlePlugins, bool policy)
+int runPluginPathProbe(const char* plantedDir, const char* bundlePlugins, const char* mode)
 {
+    // mode: "plain" (Qt defaults), "policy" (explicit PlugIns folder) or "policy-default"
+    // (the production call without an argument, which must detect the bundle itself)
+    const bool policy = std::strcmp(mode, "plain") != 0;
+    const bool useDefault = std::strcmp(mode, "policy-default") == 0;
     qputenv("QT_PLUGIN_PATH", plantedDir);
     qputenv("QT_QPA_PLATFORM_PLUGIN_PATH", plantedDir);
     if (policy) {
@@ -223,10 +327,13 @@ int runPluginPathProbe(const char* plantedDir, const char* bundlePlugins, bool p
     char arg0[] = "sds-plugin-probe";
     char* argv[] = { arg0, nullptr };
     QCoreApplication app(argc, argv);
+    QString restricted;
     if (policy) {
-        StartupHardening::restrictLibraryPaths(QString::fromLocal8Bit(bundlePlugins));
+        restricted = useDefault ? StartupHardening::restrictLibraryPaths()
+                                : StartupHardening::restrictLibraryPaths(QString::fromLocal8Bit(bundlePlugins));
     }
-    std::printf("PATHS=%s\n", qPrintable(QCoreApplication::libraryPaths().join(QLatin1Char('|'))));
+    std::printf("BUNDLE=%d\nRESTRICTED=%s\nPATHS=%s\n", StartupHardening::runningFromMacBundle() ? 1 : 0,
+                qPrintable(restricted), qPrintable(QCoreApplication::libraryPaths().join(QLatin1Char('|'))));
     std::fflush(stdout);
     return 0;
 }
