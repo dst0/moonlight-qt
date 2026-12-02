@@ -688,8 +688,8 @@ private slots:
 
     void blake3SimdMultiChunkParity()
     {
-        const std::array<std::size_t, 9> sizes {
-            0u, 1024u, 4096u, 4097u, 8192u, 8193u, 32768u, 131072u, 1048577u
+        const std::array<std::size_t, 13> sizes {
+            0u, 1024u, 4096u, 4097u, 8192u, 8193u, 16384u, 16385u, 24576u, 32768u, 32769u, 131072u, 1048577u
         };
         std::vector<std::uint8_t> data(sizes.back());
         std::uint32_t rng = 0x13579BDFu;
