@@ -154,6 +154,7 @@ private slots:
     void lazyClipboardHostOfferAndDemandFetch();
     void lazyHostImageCappedAndAlwaysValidated();
     void lazyFetchNeedsFileHashAndFreeSpace();
+    void inFlightTransfersShareTheFreeSpaceFloor();
     void unifiedDropsMultiFileAndFallback();
     void tileRefinementLongPollOverPinnedMtls();
 
@@ -1468,6 +1469,105 @@ void TestSdsClient::lazyFetchNeedsFileHashAndFreeSpace()
     QVERIFY2(bigRes->error.contains(QStringLiteral("disk space")), qPrintable(bigRes->error));
     QVERIFY(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_big/")).isEmpty());
     QVERIFY(QDir(bigStage).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+}
+
+void TestSdsClient::inFlightTransfersShareTheFreeSpaceFloor()
+{
+    // Re-review: an outbox download and staged lazy clipboard files that each fit on their own
+    // must not together push the disk below the 1 GiB floor. Each check counts what the other
+    // in-flight transfer still has to write.
+    m_Host->config(obj({ { QStringLiteral("limits"), obj({ { QStringLiteral("chunk_max"), 1024 },
+                                                           { QStringLiteral("file_max"), static_cast<double>(kClientFileMax) } }) } }));
+    startClient(false, 2, true);
+    QVERIFY(waitReady());
+
+    const QString root = QFileInfo(m_Tmp->path()).canonicalFilePath();
+    const qint64 avail = QStorageInfo(root).bytesAvailable();
+    const qint64 margin = 256LL * 1024 * 1024;
+    // Each alone leaves >= floor + margin free; together they leave floor - margin.
+    const qint64 big = avail - kClientMinFreeSpace - margin;
+    const qint64 small = 2 * margin;
+    if (big <= small || big > kClientFileMax) {
+        QSKIP("free space on the test volume is outside the range this check can exercise");
+    }
+
+    auto lazyFilesOffer = [this](const char* id, qint64 advertisedSize) {
+        m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("host_lazy_offer") },
+                          { QStringLiteral("offer_id"), QString::fromLatin1(id) },
+                          { QStringLiteral("kind"), QStringLiteral("files") },
+                          { QStringLiteral("entries"), QJsonArray{
+                              obj({ { QStringLiteral("id"), QStringLiteral("e0") },
+                                    { QStringLiteral("name"), QStringLiteral("staged.bin") },
+                                    { QStringLiteral("data_b64"), QString::fromLatin1(SdsTest::randomBytes(16).toBase64()) },
+                                    { QStringLiteral("size"), static_cast<double>(advertisedSize) } }) } } }));
+        const QString offerId = QString::fromLatin1(id);
+        LazyClipboardOffer offer;
+        m_Events.waitFor([offerId](const ClientEvent& ev) {
+            return ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == offerId;
+        });
+        for (const ClientEvent& ev : m_Events.events()) {
+            if (ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == offerId) {
+                offer = ev.lazyOffer;
+            }
+        }
+        return offer;
+    };
+
+    // 1) An outbox download of `big` is in flight (its first range is held by the host) ...
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("delay") },
+                        { QStringLiteral("method"), QStringLiteral("GET") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/files/outbox/") },
+                        { QStringLiteral("ms"), 4000 } }));
+    m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("outbox_add") },
+                      { QStringLiteral("name"), QStringLiteral("big-download.bin") },
+                      { QStringLiteral("data_b64"), QString::fromLatin1(SdsTest::randomBytes(16).toBase64()) },
+                      { QStringLiteral("size_override"), static_cast<double>(big) },
+                      { QStringLiteral("announce"), false } }));
+    m_Sds->downloadOutboxNow();
+    QVERIFY(QTest::qWaitFor([this]() {
+        return !requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/files/outbox/")).isEmpty();
+    }, 10000));
+
+    // ... so staging `small` lazy clipboard bytes is refused before any request.
+    const LazyClipboardOffer smallOffer = lazyFilesOffer("h_floor_small", small);
+    QCOMPARE(smallOffer.entries.size(), 1);
+    auto smallRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(smallOffer, root + QStringLiteral("/floor-stage-1"), smallRes);
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == QLatin1String("h_floor_small");
+    }));
+    QVERIFY(smallRes->finished);
+    QVERIFY(!smallRes->ok);
+    QVERIFY2(smallRes->error.contains(QStringLiteral("disk space")), qPrintable(smallRes->error));
+    QVERIFY(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_floor_small/")).isEmpty());
+
+    // The held download then fails (the host's bytes do not match its listing), freeing its share.
+    QVERIFY(m_Events.waitFor(transfer(false, false), 20000));
+
+    // 2) The other way round: staged lazy files of `big` are in flight ...
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("delay") },
+                        { QStringLiteral("method"), QStringLiteral("GET") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/clipboard-offer/h_floor_big/") },
+                        { QStringLiteral("ms"), 4000 } }));
+    const LazyClipboardOffer bigOffer = lazyFilesOffer("h_floor_big", big);
+    QCOMPARE(bigOffer.entries.size(), 1);
+    auto bigRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(bigOffer, root + QStringLiteral("/floor-stage-2"), bigRes);
+    QVERIFY(QTest::qWaitFor([this]() {
+        return !requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_floor_big/")).isEmpty();
+    }, 10000));
+
+    // ... so an outbox download of `small` is refused before any range request.
+    m_Events.clear();
+    m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("outbox_add") },
+                      { QStringLiteral("name"), QStringLiteral("small-download.bin") },
+                      { QStringLiteral("data_b64"), QString::fromLatin1(SdsTest::randomBytes(16).toBase64()) },
+                      { QStringLiteral("size_override"), static_cast<double>(small) },
+                      { QStringLiteral("announce"), false } }));
+    const int rangesBefore = requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/files/outbox/")).size();
+    m_Sds->downloadOutboxNow();
+    QVERIFY(m_Events.waitFor(EventCollector::noticeContaining(QStringLiteral("Not enough disk space to download"))));
+    QCOMPARE(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/files/outbox/")).size(), rangesBefore);
 }
 
 void TestSdsClient::unifiedDropsMultiFileAndFallback()
