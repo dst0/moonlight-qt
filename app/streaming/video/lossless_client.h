@@ -75,6 +75,10 @@ public:
     // accepted frame in between; reports the last rejected size.
     bool persistentSizeMismatch(int graceMs, int* width, int* height) const;
 
+    // Frames (and cursor images) skipped because their receive buffer could not be allocated;
+    // each dropped frame also asks the host for a keyframe.
+    std::uint64_t allocationDropCount() const;
+
     // Upper bound for one queued/buffered SDLL packet (header + payload) at this size.
     static std::uint64_t maxPacketBytes(int width, int height);
 
@@ -86,12 +90,25 @@ public:
     // max(kMaxQueuedBytes, maxPacketBytes()) + maxPacketBytes() bytes of frames.
     static constexpr std::size_t kMaxQueuedBytes = 64u * 1024u * 1024u;
 
+#ifdef SDS_LOSSLESS_TEST_HOOKS
+    // Unit tests only: receive buffers of at least this many bytes fail to allocate (0 = off),
+    // and every receive-buffer allocation attempt is counted.
+    static std::atomic<std::size_t> s_FailRxAllocationsAtOrAbove;
+    static std::atomic<std::uint64_t> s_RxAllocationAttempts;
+#endif
+
 private:
     friend class SdsLosslessWorker;
 
     bool tryPushFrame(FramePacket&& packet);
     void pushCursorUpdate(sds::lossless::cursor_packet_t&& cursor);
     void noteSizeMismatch(int width, int height);
+    void noteAllocationDrop();
+#ifdef SDS_LOSSLESS_TEST_HOOKS
+    static void checkRxAllocationForTest(std::size_t bytes);
+#else
+    static void checkRxAllocationForTest(std::size_t) {}
+#endif
     void setConnectedState(bool connected);
     void setPinFailure(const QString& reason);
 
@@ -114,6 +131,7 @@ private:
     bool m_PinFailure = false;
     QString m_LastError;
     std::uint64_t m_SizeMismatches = 0;
+    std::uint64_t m_AllocationDrops = 0;
     qint64 m_FirstMismatchMs = 0;
     int m_MismatchWidth = 0;
     int m_MismatchHeight = 0;

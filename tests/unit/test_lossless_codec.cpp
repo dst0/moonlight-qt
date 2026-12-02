@@ -97,7 +97,16 @@ struct LoopbackLosslessHost
                 QObject::connect(sock, &QTcpSocket::readyRead, &server, [this, sock, rx, upgraded]() {
                     rx->append(sock->readAll());
                     if (*upgraded) {
-                        rx->clear();
+                        // Record the client's control messages (first connection only)
+                        while (rx->size() >= static_cast<int>(sds::lossless::CONTROL_MSG_SIZE)) {
+                            sds::lossless::control_msg_t msg {};
+                            if (upgrades == 1 &&
+                                sds::lossless::parse_control_msg(reinterpret_cast<const uint8_t*>(rx->constData()),
+                                                                 sds::lossless::CONTROL_MSG_SIZE, msg)) {
+                                controls.push_back(msg.type);
+                            }
+                            rx->remove(0, static_cast<int>(sds::lossless::CONTROL_MSG_SIZE));
+                        }
                         return;
                     }
                     const int end = rx->indexOf("\r\n\r\n");
@@ -135,12 +144,55 @@ struct LoopbackLosslessHost
         return cfg;
     }
 
+    int controlCount(sds::lossless::control_msg_e type) const
+    {
+        return static_cast<int>(std::count(controls.begin(), controls.end(), type));
+    }
+
     TestCert hostCert;
     TestCert clientCert;
     QSslServer server;
     int upgrades = 0;
+    std::vector<sds::lossless::control_msg_e> controls;
     std::function<void(QTcpSocket*)> onUpgrade;
 };
+
+// Makes every lossless receive-buffer allocation of at least `bytes` fail while alive.
+struct FailRxAllocations
+{
+    explicit FailRxAllocations(std::size_t bytes) { SdsLosslessClient::s_FailRxAllocationsAtOrAbove.store(bytes); }
+    ~FailRxAllocations() { SdsLosslessClient::s_FailRxAllocationsAtOrAbove.store(0); }
+};
+
+std::vector<uint8_t> makeNoiseBgra(int w, int h, uint32_t seed)
+{
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    uint32_t v = seed * 2654435761u + 1u;
+    for (auto& b : buf) {
+        v = v * 1664525u + 1013904223u;
+        b = static_cast<uint8_t>(v >> 24);
+    }
+    return buf;
+}
+
+QByteArray toBytes(const std::vector<uint8_t>& v)
+{
+    return QByteArray(reinterpret_cast<const char*>(v.data()), static_cast<qsizetype>(v.size()));
+}
+
+// Pumps events until pred() is true (evaluated once per round, so it may consume state).
+template <typename Pred>
+bool pumpUntil(Pred pred, int timeoutMs)
+{
+    QElapsedTimer timer;
+    timer.start();
+    bool done = pred();
+    while (!done && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        done = pred();
+    }
+    return done;
+}
 
 } // namespace
 
@@ -1357,6 +1409,260 @@ private slots:
         QCOMPARE(gotCursor.bgra, pkt.bgra);
         QVERIFY(hasFrame);
         QCOMPARE(gotFrame.header.frame_id, static_cast<std::uint64_t>(1u));
+    }
+
+    void zeroCopyReceiveChecksSizeBeforeAllocating()
+    {
+        // Merge of the zero-copy receive path with security finding 2: a frame of the wrong
+        // size is rejected on its header, before its payload buffer is even requested.
+        LoopbackLosslessHost host("host-zc-size", "cli-zc-size");
+        QVERIFY(host.listen());
+        sds::lossless::frame_header_t hdr {};
+        hdr.flags = sds::lossless::FLAG_KEYFRAME;
+        hdr.frame_id = 1;
+        hdr.width = 4096;
+        hdr.height = 4096;
+        hdr.dirty_tile_count = 256u * 256u;
+        hdr.payload_len = 200000u;
+        std::array<uint8_t, sds::lossless::HEADER_SIZE> raw {};
+        sds::lossless::write_frame_header(raw.data(), hdr);
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(reinterpret_cast<const char*>(raw.data()), static_cast<qint64>(raw.size()));
+            sock->write(QByteArray(32 * 1024, '\x5a'));
+        };
+
+        FailRxAllocations failAll(1);
+        SdsLosslessClient::s_RxAllocationAttempts.store(0);
+        SdsLosslessClient client(host.clientConfig(320, 240));
+        client.start();
+        QVERIFY(pumpUntil([&] { return client.sizeMismatchCount() > 0; }, 5000));
+        client.stop();
+
+        QCOMPARE(client.sizeMismatchCount(), static_cast<std::uint64_t>(1));
+        QVERIFY(client.lastError().contains(QStringLiteral("4096x4096")));
+        QCOMPARE(SdsLosslessClient::s_RxAllocationAttempts.load(), static_cast<std::uint64_t>(0));
+        QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(0));
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(0));
+    }
+
+    void zeroCopyReceiveDropsFrameOnAllocationFailure()
+    {
+        // bad_alloc on the zero-copy receive path drops only that frame: its payload is
+        // skipped so the stream stays in sync, a keyframe is requested and nothing crashes.
+        const int w = 64, h = 64;
+        sds::lossless::cpu_encoder_t enc(1);
+        const std::vector<uint8_t> noisy = makeNoiseBgra(w, h, 7);
+        const std::vector<uint8_t> solid = makeSolidBgra(w, h, 30, 60, 90);
+        std::vector<uint8_t> big, small;
+        QVERIFY(enc.encode_frame(noisy.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, big));
+        QVERIFY(enc.encode_frame(solid.data(), w * 4, w, h, 2, 0, sds::lossless::hash_algo_e::crc32c, true, small));
+        QVERIFY(big.size() > small.size() + 1);
+
+        LoopbackLosslessHost host("host-zc-oom", "cli-zc-oom");
+        QVERIFY(host.listen());
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(toBytes(big));
+            sock->write(toBytes(small));
+        };
+
+        FailRxAllocations failLarge(small.size() + 1);
+        SdsLosslessClient client(host.clientConfig(w, h));
+        client.start();
+        SdsLosslessClient::FramePacket out;
+        bool got = false;
+        QVERIFY(pumpUntil([&] {
+            if (!got) {
+                got = client.popFrame(out, 5);
+            }
+            return got && host.controlCount(sds::lossless::control_msg_e::request_keyframe) >= 2;
+        }, 8000));
+        const QString err = client.lastError();
+        const bool connected = client.isConnected();
+        client.stop();
+
+        QCOMPARE(out.header.frame_id, static_cast<std::uint64_t>(2));
+        QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(1));
+        QCOMPARE(host.upgrades, 1);
+        QVERIFY2(connected, qPrintable(err));
+        // One keyframe request after the upgrade, one for the dropped frame
+        QVERIFY(host.controlCount(sds::lossless::control_msg_e::request_keyframe) >= 2);
+
+        sds::lossless::cpu_decoder_t dec(1);
+        dec.set_expected_size(w, h);
+        sds::lossless::decode_stats_t stats {};
+        QVERIFY(dec.decode_frame(reinterpret_cast<const uint8_t*>(out.bytes.constData()),
+                                 static_cast<std::size_t>(out.bytes.size()), true, nullptr, &stats));
+        QVERIFY(stats.hash_matched);
+    }
+
+    void zeroCopyReceiveHoldsOnePendingPacketWhilePaused()
+    {
+        // The new receive path keeps at most one completed packet outside the queue while
+        // reading is paused; later frames stay in the socket (TCP backpressure) and are not
+        // allocated until the queue drains.
+        const int w = 128, h = 96;
+        sds::lossless::cpu_encoder_t enc(1);
+        const int total = static_cast<int>(SdsLosslessClient::kMaxQueuedFrames) + 3;
+        QByteArray stream;
+        for (int i = 1; i <= total; ++i) {
+            const std::vector<uint8_t> f = makeSolidBgra(w, h, static_cast<uint8_t>(i * 20), 40, 80);
+            std::vector<uint8_t> pkt;
+            QVERIFY(enc.encode_frame(f.data(), w * 4, w, h, static_cast<uint64_t>(i), 0,
+                                     sds::lossless::hash_algo_e::crc32c, true, pkt));
+            stream.append(toBytes(pkt));
+        }
+        LoopbackLosslessHost host("host-zc-pause", "cli-zc-pause");
+        QVERIFY(host.listen());
+        host.onUpgrade = [&](QTcpSocket* sock) { sock->write(stream); };
+
+        SdsLosslessClient::s_RxAllocationAttempts.store(0);
+        SdsLosslessClient client(host.clientConfig(w, h));
+        client.start();
+        QVERIFY(pumpUntil([&] { return client.queuedFrameCount() == SdsLosslessClient::kMaxQueuedFrames; }, 8000));
+        pumpUntil([] { return false; }, 500);
+        QCOMPARE(client.queuedFrameCount(), SdsLosslessClient::kMaxQueuedFrames);
+        QCOMPARE(SdsLosslessClient::s_RxAllocationAttempts.load(),
+                 static_cast<std::uint64_t>(SdsLosslessClient::kMaxQueuedFrames + 1));
+
+        std::vector<std::uint64_t> ids;
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(pumpUntil([&] {
+            while (client.popFrame(out, 1)) {
+                ids.push_back(out.header.frame_id);
+            }
+            return static_cast<int>(ids.size()) == total;
+        }, 8000));
+        client.stop();
+        std::vector<std::uint64_t> expected;
+        for (int i = 1; i <= total; ++i) {
+            expected.push_back(static_cast<std::uint64_t>(i));
+        }
+        QCOMPARE(ids, expected);
+        QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(0));
+    }
+
+    void cursorDataIsIgnoredUnlessRequested()
+    {
+        // Cursor mode off (relative mouse): SDCU packets are skipped unread, the video keeps
+        // flowing and no host cursor reaches the client.
+        sds::lossless::cursor_packet_t cur;
+        cur.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+        cur.serial = 9;
+        cur.width = 32;
+        cur.height = 32;
+        cur.bgra.assign(32u * 32u * 4u, 0x7Fu);
+        std::vector<uint8_t> sdcu;
+        QVERIFY(sds::lossless::serialize_cursor_packet(cur, sdcu));
+        const int w = 32, h = 32;
+        std::vector<uint8_t> frame;
+        const std::vector<uint8_t> px = makeSolidBgra(w, h, 1, 2, 3);
+        sds::lossless::cpu_encoder_t enc(1);
+        QVERIFY(enc.encode_frame(px.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, frame));
+
+        LoopbackLosslessHost host("host-cur-off", "cli-cur-off");
+        QVERIFY(host.listen());
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(toBytes(sdcu));
+            sock->write(toBytes(frame));
+        };
+        SdsLosslessClient::s_RxAllocationAttempts.store(0);
+        std::atomic_int cursorCallbacks {0};
+        SdsLosslessClient client(host.clientConfig(w, h), {}, [&] { cursorCallbacks.fetch_add(1); });
+        client.start();
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(pumpUntil([&] { return client.popFrame(out, 5); }, 5000));
+        sds::lossless::cursor_packet_t popped;
+        bool conn = false;
+        const bool hadCursor = client.popLatestCursor(popped, conn);
+        client.stop();
+
+        QCOMPARE(out.header.frame_id, static_cast<std::uint64_t>(1));
+        QVERIFY(!hadCursor);
+        QCOMPARE(cursorCallbacks.load(), 0);
+        QCOMPARE(host.upgrades, 1);
+        QCOMPARE(host.controlCount(sds::lossless::control_msg_e::set_cursor_mode), 0);
+        // Only the frame got a buffer: the cursor image was never allocated
+        QCOMPARE(SdsLosslessClient::s_RxAllocationAttempts.load(), static_cast<std::uint64_t>(1));
+    }
+
+    void cursorPacketsOutsideBoundsAreRejected()
+    {
+        // Cursor mode on: a cursor whose header breaks the bounds ends the connection before
+        // anything is allocated or delivered; an allocation failure for a valid cursor image
+        // only drops that image.
+        sds::lossless::cursor_packet_t cur;
+        cur.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+        cur.serial = 3;
+        cur.hot_x = 1;
+        cur.hot_y = 1;
+        cur.width = 16;
+        cur.height = 16;
+        cur.bgra.assign(16u * 16u * 4u, 0x11u);
+        std::vector<uint8_t> valid;
+        QVERIFY(sds::lossless::serialize_cursor_packet(cur, valid));
+        const int w = 32, h = 32;
+        std::vector<uint8_t> frame;
+        const std::vector<uint8_t> px = makeSolidBgra(w, h, 4, 5, 6);
+        sds::lossless::cpu_encoder_t enc(1);
+        QVERIFY(enc.encode_frame(px.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, frame));
+
+        auto patched = [&](int offset, uint16_t value) {
+            std::vector<uint8_t> v = valid;
+            v[static_cast<std::size_t>(offset)] = static_cast<uint8_t>(value & 0xFFu);
+            v[static_cast<std::size_t>(offset) + 1] = static_cast<uint8_t>(value >> 8);
+            return v;
+        };
+        const std::vector<std::pair<const char*, std::vector<uint8_t>>> bad = {
+            {"width 257", patched(20, 257)},
+            {"hotspot outside", patched(16, 16)},
+            {"unknown flag", patched(6, 0x0007)},
+        };
+        for (const auto& [label, wire] : bad) {
+            LoopbackLosslessHost host("host-cur-bad", "cli-cur-bad");
+            QVERIFY(host.listen());
+            host.onUpgrade = [&, wire = wire](QTcpSocket* sock) {
+                sock->write(toBytes(wire));
+                sock->write(toBytes(frame));
+            };
+            SdsLosslessClient::Config cfg = host.clientConfig(w, h);
+            cfg.clientCursor = true;
+            SdsLosslessClient::s_RxAllocationAttempts.store(0);
+            SdsLosslessClient client(cfg);
+            client.start();
+            QVERIFY2(pumpUntil([&] { return client.lastError().contains(QStringLiteral("SDCU")); }, 5000), label);
+            pumpUntil([] { return false; }, 200);
+            sds::lossless::cursor_packet_t popped;
+            bool conn = false;
+            QVERIFY2(!client.popLatestCursor(popped, conn) || !conn, label);
+            SdsLosslessClient::FramePacket out;
+            QVERIFY2(!client.popFrame(out, 1), label);
+            QCOMPARE(SdsLosslessClient::s_RxAllocationAttempts.load(), static_cast<std::uint64_t>(0));
+            client.stop();
+        }
+
+        // Valid header, but the image buffer cannot be allocated: the image is skipped and the
+        // following frame still arrives on the same connection.
+        LoopbackLosslessHost host("host-cur-oom", "cli-cur-oom");
+        QVERIFY(host.listen());
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(toBytes(valid));
+            sock->write(toBytes(frame));
+        };
+        SdsLosslessClient::Config cfg = host.clientConfig(w, h);
+        cfg.clientCursor = true;
+        FailRxAllocations failCursor(cur.bgra.size());
+        QVERIFY(frame.size() < cur.bgra.size());
+        SdsLosslessClient client(cfg);
+        client.start();
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(pumpUntil([&] { return client.popFrame(out, 5); }, 5000));
+        sds::lossless::cursor_packet_t popped;
+        bool conn = false;
+        const bool hadShape = client.popLatestCursor(popped, conn) && !popped.bgra.empty();
+        client.stop();
+        QVERIFY(!hadShape);
+        QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(1));
+        QCOMPARE(host.upgrades, 1);
     }
 
     void cpuEncoderBench()

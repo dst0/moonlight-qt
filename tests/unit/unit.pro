@@ -14,6 +14,10 @@ INCLUDEPATH += $$APP_DIR
 INCLUDEPATH += $$SOURCE_ROOT/moonlight-common-c/moonlight-common-c/src
 INCLUDEPATH += $$SOURCE_ROOT/qmdnsengine/qmdnsengine/src/include $$SOURCE_ROOT/qmdnsengine
 
+# Test-only seams in the app sources compiled into this binary (e.g. failing lossless
+# receive-buffer allocations); never defined for the app itself.
+DEFINES += SDS_LOSSLESS_TEST_HOOKS
+
 CONFIG += link_pkgconfig
 PKGCONFIG += openssl sdl2
 

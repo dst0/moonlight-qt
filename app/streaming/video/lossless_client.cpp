@@ -17,6 +17,8 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <new>
+#include <vector>
 
 namespace {
 
@@ -249,6 +251,19 @@ private slots:
 
     void drainSocket()
     {
+        // An allocation failure anywhere in the receive path must not escape this slot (Qt
+        // would terminate the process); drop the connection instead.
+        try {
+            drainSocketUnguarded();
+        } catch (const std::bad_alloc&) {
+            m_PayloadBuf = QByteArray();
+            m_CursorBuf = std::vector<std::uint8_t>();
+            abortAndReconnect(QStringLiteral("Out of memory in the SDLL receive path"));
+        }
+    }
+
+    void drainSocketUnguarded()
+    {
         if (!m_Socket || m_Stopped.load(std::memory_order_acquire) || m_ReadPaused) {
             return;
         }
@@ -369,12 +384,24 @@ private slots:
                     }
                     m_HeaderFill = 0;
                     m_HeaderTarget = 4u;
+                    if (!m_Cfg.clientCursor) {
+                        // Cursor mode was never requested (relative mouse mode): host cursor
+                        // data is skipped unread instead of reaching the OS cursor.
+                        if (shapeLen > 0u) {
+                            beginDiscard(shapeLen, DiscardReason::UnrequestedCursor);
+                        }
+                        continue;
+                    }
                     if (shapeLen == 0u) {
                         m_Owner->pushCursorUpdate(std::move(curMeta));
                         continue;
                     }
+                    // parse_cursor_header() bounds shapeLen to MAX_CURSOR_DIM^2 * 4 (256 KiB)
+                    if (!allocateRxBuffer(m_CursorBuf, shapeLen)) {
+                        beginDiscard(shapeLen, DiscardReason::OutOfMemoryCursor);
+                        continue;
+                    }
                     m_CurCursor = std::move(curMeta);
-                    m_CursorBuf.resize(shapeLen);
                     m_PayloadFill = 0;
                     m_PayloadTarget = shapeLen;
                     m_RxStage = RxStage::ReadCursorPayload;
@@ -408,14 +435,49 @@ private slots:
 
                     const std::size_t totalPacketSize = sds::lossless::HEADER_SIZE + static_cast<std::size_t>(hdr.payload_len);
                     m_CurHdr = hdr;
-                    m_PayloadBuf = QByteArray(static_cast<qsizetype>(totalPacketSize), Qt::Uninitialized);
                     m_HeaderFill = 0;
                     m_HeaderTarget = 4u;
+                    if (!allocateRxBuffer(m_PayloadBuf, totalPacketSize)) {
+                        // Out of memory: drop this frame (skip its payload so the stream stays in
+                        // sync) and ask the host for a keyframe instead of crashing.
+                        beginDiscard(static_cast<std::size_t>(hdr.payload_len), DiscardReason::OutOfMemoryFrame);
+                        continue;
+                    }
                     std::memcpy(m_PayloadBuf.data(), m_HeaderBuf.data(), sds::lossless::HEADER_SIZE);
                     m_PayloadFill = sds::lossless::HEADER_SIZE;
                     m_PayloadTarget = totalPacketSize;
                     m_RxStage = RxStage::ReadPayload;
                 }
+            }
+
+            if (m_RxStage == RxStage::DiscardPayload) {
+                char scratch[16 * 1024];
+                while (m_PayloadFill < m_PayloadTarget) {
+                    const qint64 got = readNextBytes(
+                        scratch, std::min<std::size_t>(sizeof(scratch), m_PayloadTarget - m_PayloadFill));
+                    if (got <= 0) {
+                        break;
+                    }
+                    m_PayloadFill += static_cast<std::size_t>(got);
+                }
+                if (m_PayloadFill < m_PayloadTarget) {
+                    break;
+                }
+                m_PayloadFill = 0;
+                m_PayloadTarget = 0;
+                m_RxStage = RxStage::ReadHeader;
+                const DiscardReason reason = m_DiscardReason;
+                m_DiscardReason = DiscardReason::None;
+                if (reason == DiscardReason::OutOfMemoryFrame || reason == DiscardReason::OutOfMemoryCursor) {
+                    m_Owner->noteAllocationDrop();
+                }
+                if (reason == DiscardReason::OutOfMemoryFrame) {
+                    // Queued, so sendControlSlot()'s flush() cannot re-enter this loop.
+                    QMetaObject::invokeMethod(this, "sendControlSlot", Qt::QueuedConnection,
+                                              Q_ARG(quint8, static_cast<quint8>(sds::lossless::control_msg_e::request_keyframe)),
+                                              Q_ARG(quint32, 0u));
+                }
+                continue;
             }
 
             if (m_RxStage == RxStage::ReadCursorPayload) {
@@ -482,15 +544,61 @@ private:
         ReadHeader,
         ReadPayload,
         ReadCursorPayload,
+        DiscardPayload,
     };
+
+    enum class DiscardReason {
+        None,
+        OutOfMemoryFrame,
+        OutOfMemoryCursor,
+        UnrequestedCursor,
+    };
+
+    // Longest HTTP upgrade response head accepted before the upgrade.
+    static constexpr int kMaxUpgradeHeadBytes = 8192;
+
+    // Allocates a receive buffer of a host-chosen size (already bounded by the negotiated
+    // stream size or MAX_CURSOR_DIM). Returns false instead of throwing when memory is short.
+    static bool allocateRxBuffer(QByteArray& buf, std::size_t bytes)
+    {
+        try {
+            SdsLosslessClient::checkRxAllocationForTest(bytes);
+            buf = QByteArray(static_cast<qsizetype>(bytes), Qt::Uninitialized);
+        } catch (const std::bad_alloc&) {
+            buf = QByteArray();
+            return false;
+        }
+        return static_cast<std::size_t>(buf.size()) == bytes;
+    }
+
+    static bool allocateRxBuffer(std::vector<std::uint8_t>& buf, std::size_t bytes)
+    {
+        try {
+            SdsLosslessClient::checkRxAllocationForTest(bytes);
+            buf.resize(bytes);
+        } catch (const std::bad_alloc&) {
+            std::vector<std::uint8_t>().swap(buf);
+            return false;
+        }
+        return true;
+    }
+
+    // Skips the next `bytes` stream bytes without buffering them.
+    void beginDiscard(std::size_t bytes, DiscardReason reason)
+    {
+        m_PayloadBuf = QByteArray();
+        std::vector<std::uint8_t>().swap(m_CursorBuf);
+        m_CurCursor = {};
+        m_PayloadFill = 0;
+        m_PayloadTarget = bytes;
+        m_DiscardReason = reason;
+        m_RxStage = RxStage::DiscardPayload;
+    }
 
     enum class PacketKind {
         Frame,
         Cursor,
     };
-
-    // Longest HTTP upgrade response head accepted before the upgrade.
-    static constexpr int kMaxUpgradeHeadBytes = 8192;
 
     void resetRxStateMachine()
     {
@@ -506,6 +614,7 @@ private:
         m_PendingPacket = {};
         m_CurHdr = {};
         m_CurCursor = {};
+        m_DiscardReason = DiscardReason::None;
     }
 
     qint64 readNextBytes(char* dst, std::size_t maxBytes)
@@ -579,6 +688,7 @@ private:
     bool m_HasPendingPacket = false;
     SdsLosslessClient::FramePacket m_PendingPacket;
     std::uint64_t m_MaxPacketBytes = 0;
+    DiscardReason m_DiscardReason = DiscardReason::None;
     std::atomic_bool m_Stopped {false};
     bool m_Upgraded = false;
     bool m_ReadPaused = false;
@@ -791,6 +901,32 @@ bool SdsLosslessClient::persistentSizeMismatch(int graceMs, int* width, int* hei
     if (height) *height = m_MismatchHeight;
     return true;
 }
+
+std::uint64_t SdsLosslessClient::allocationDropCount() const
+{
+    QMutexLocker lk(&m_StateMutex);
+    return m_AllocationDrops;
+}
+
+void SdsLosslessClient::noteAllocationDrop()
+{
+    QMutexLocker lk(&m_StateMutex);
+    ++m_AllocationDrops;
+}
+
+#ifdef SDS_LOSSLESS_TEST_HOOKS
+std::atomic<std::size_t> SdsLosslessClient::s_FailRxAllocationsAtOrAbove {0};
+std::atomic<std::uint64_t> SdsLosslessClient::s_RxAllocationAttempts {0};
+
+void SdsLosslessClient::checkRxAllocationForTest(std::size_t bytes)
+{
+    s_RxAllocationAttempts.fetch_add(1, std::memory_order_relaxed);
+    const std::size_t limit = s_FailRxAllocationsAtOrAbove.load(std::memory_order_relaxed);
+    if (limit != 0 && bytes >= limit) {
+        throw std::bad_alloc();
+    }
+}
+#endif
 
 void SdsLosslessClient::noteSizeMismatch(int width, int height)
 {
