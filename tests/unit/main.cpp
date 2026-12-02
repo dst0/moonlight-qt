@@ -9,6 +9,12 @@ int main(int argc, char** argv)
     if (argc == 5 && qstrcmp(argv[1], "--sds-qml-cache-probe") == 0) {
         return runQmlCacheProbe(argv[2], argv[3], qstrcmp(argv[4], "policy") == 0);
     }
+    if (argc == 5 && qstrcmp(argv[1], "--sds-plugin-probe") == 0) {
+        return runPluginPathProbe(argv[2], argv[3], qstrcmp(argv[4], "policy") == 0);
+    }
+    if ((argc == 4 || argc == 5) && qstrcmp(argv[1], "--sds-openssl-probe") == 0) {
+        return runOpenSslProbe(argv[2], qstrcmp(argv[3], "policy") == 0, argc == 5 ? argv[4] : "");
+    }
 
     // Qt Quick tests (tst_qmlsafety) need a QGuiApplication; never open a window.
     if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
@@ -37,6 +43,7 @@ int main(int argc, char** argv)
     failures += runBoxArtTests(argc, argv) != 0;
     failures += runPreferencesTests(argc, argv) != 0;
     failures += runQmlSafetyTests(argc, argv) != 0;
+    failures += runStartupHardeningTests(argc, argv) != 0;
     failures += runPacked444Tests(argc, argv) != 0;
     failures += runAdaptiveRefinementTests(argc, argv) != 0;
     failures += runLosslessCodecTests(argc, argv) != 0;

@@ -34,6 +34,7 @@ SOURCES += \
     tst_nvhttp.cpp \
     tst_preferences.cpp \
     tst_qmlsafety.cpp \
+    tst_startuphardening.cpp \
     test_adaptiverefinement.cpp \
     test_connectionframestats.cpp \
     test_lossless_codec.cpp \
@@ -49,6 +50,7 @@ SOURCES += \
     $$APP_DIR/gui/qmlnetworkpolicy.cpp \
     $$APP_DIR/settings/streamingpreferences.cpp \
     $$APP_DIR/path.cpp \
+    $$APP_DIR/startuphardening.cpp \
     $$APP_DIR/streaming/input/keymapping.cpp \
     $$APP_DIR/streaming/bandwidth.cpp \
     $$APP_DIR/streaming/video/adaptiverefinement.cpp \

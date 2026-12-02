@@ -644,10 +644,15 @@ private slots:
         const QString policy = stripComments(readFile(sourceRoot() + QStringLiteral("/app/gui/qmlnetworkpolicy.cpp")));
         QVERIFY(policy.contains(QStringLiteral("qputenv(\"QML_DISABLE_DISK_CACHE\", \"1\")")));
         QVERIFY(policy.contains(QStringLiteral("qunsetenv(\"QML_FORCE_DISK_CACHE\")")));
+        // Re-review 3: Qt Quick's graphics pipeline cache is a plantable on-disk cache too
+        QVERIFY(policy.contains(QStringLiteral("qputenv(\"QSG_RHI_DISABLE_DISK_CACHE\", \"1\")")));
+        QVERIFY(policy.contains(QStringLiteral("qunsetenv(\"QSG_RHI_PIPELINE_CACHE_LOAD\")")));
+        QVERIFY(policy.contains(QStringLiteral("qunsetenv(\"QSG_RHI_PIPELINE_CACHE_SAVE\")")));
 
         // Nothing re-enables the cache or chooses a cache folder for it
         static const QRegularExpression enable(QStringLiteral(
-            "qputenv\\(\\s*\"QML_(?:DISK_CACHE_PATH|FORCE_DISK_CACHE|DISK_CACHE)\"|getQmlCacheDir|qmlcache"));
+            "qputenv\\(\\s*\"(?:QML_(?:DISK_CACHE_PATH|FORCE_DISK_CACHE|DISK_CACHE)|QSG_RHI_PIPELINE_CACHE_(?:LOAD|SAVE))\""
+            "|getQmlCacheDir|qmlcache|setPipelineCache(?:Load|Save)File|setAutomaticPipelineCache"));
         QStringList problems;
         for (const QString& file : appSources()) {
             const QString code = stripComments(readFile(file));
@@ -658,6 +663,33 @@ private slots:
             }
         }
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void startupHardeningRunsFirst()
+    {
+        // Re-review 3: the ad-hoc signed bundle needs disable-library-validation, so nothing
+        // may run before the environment is scrubbed and OpenSSL is locked down, and plugins
+        // are restricted to the bundle as soon as the application object exists.
+        const QString mainCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/main.cpp")));
+        const qsizetype mainAt = mainCpp.indexOf(QStringLiteral("int main(int argc, char *argv[])"));
+        QVERIFY(mainAt > 0);
+        const qsizetype bodyAt = mainCpp.indexOf(QLatin1Char('{'), mainAt) + 1;
+        const QString body = mainCpp.mid(bodyAt);
+        static const QRegularExpression firstTwo(QStringLiteral(
+            "^\\s*StartupHardening::scrubEnvironment\\(\\);\\s*StartupHardening::lockDownOpenSsl\\(\\);"));
+        QVERIFY2(firstTwo.match(body).hasMatch(),
+                 "main() must start with StartupHardening::scrubEnvironment(); StartupHardening::lockDownOpenSsl();");
+
+        const qsizetype app = body.indexOf(QStringLiteral("QGuiApplication app(argc, argv);"));
+        const qsizetype restrict = body.indexOf(QStringLiteral("StartupHardening::restrictLibraryPaths();"));
+        const qsizetype engine = body.indexOf(QStringLiteral("QQmlApplicationEngine engine"));
+        QVERIFY(app > 0);
+        QVERIFY2(restrict > app, "restrictLibraryPaths() must follow the QGuiApplication");
+        QVERIFY2(restrict < engine, "restrictLibraryPaths() must precede the QML engine");
+        // Nothing between the application object and the restriction may load a plugin
+        const QString between = body.mid(app, restrict - app);
+        static const QRegularExpression pluginUse(QStringLiteral("QSslSocket|QQml|QImageReader|QPluginLoader|QLibrary\\b|SDL_Init"));
+        QVERIFY2(!between.contains(pluginUse), qPrintable(between));
     }
 
     void shadersLoadOnlyFromBuiltinResources()
