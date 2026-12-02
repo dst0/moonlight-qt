@@ -199,12 +199,14 @@ SOURCES += \
     streaming/audio/renderers/sdlaud.cpp \
     gui/computermodel.cpp \
     gui/appmodel.cpp \
+    gui/qmlnetworkpolicy.cpp \
     streaming/bandwidth.cpp \
     streaming/streamutils.cpp \
     streaming/video/adaptiverefinement.cpp \
     streaming/video/adaptiverefinement_codec.cpp \
     streaming/video/packed444.cpp \
     path.cpp \
+    startuphardening.cpp \
     settings/mappingmanager.cpp \
     gui/sdlgamepadkeynavigation.cpp \
     streaming/video/overlaymanager.cpp \
@@ -240,6 +242,7 @@ HEADERS += \
     streaming/audio/renderers/sdl.h \
     gui/computermodel.h \
     gui/appmodel.h \
+    gui/qmlnetworkpolicy.h \
     streaming/video/decoder.h \
     streaming/video/adaptiverefinement.h \
     streaming/video/adaptiverefinement_codec.h \
@@ -247,6 +250,7 @@ HEADERS += \
     streaming/bandwidth.h \
     streaming/streamutils.h \
     path.h \
+    startuphardening.h \
     settings/mappingmanager.h \
     gui/sdlgamepadkeynavigation.h \
     streaming/video/overlaymanager.h \

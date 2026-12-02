@@ -63,7 +63,8 @@ void MappingManager::save()
 
 void MappingManager::applyMappings()
 {
-    QByteArray mappingData = Path::readDataFile("gamecontrollerdb.txt");
+    // Built-in copy only: SDL parses this file, so another local app must not replace it
+    QByteArray mappingData = Path::readBuiltinDataFile(QStringLiteral("gamecontrollerdb.txt"));
     if (!mappingData.isEmpty()) {
         int newMappings = SDL_GameControllerAddMappingsFromRW(
                     SDL_RWFromConstMem(mappingData.constData(), mappingData.size()), 1);

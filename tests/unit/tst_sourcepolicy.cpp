@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QRegularExpression>
 
+#include "path.h"
 #include "tests.h"
 
 namespace {
@@ -189,6 +190,252 @@ QStringList findForbiddenReferences(const QStringList& files)
     return problems;
 }
 
+// Upstream's Path::readDataFile()/getDataFilePath() looked in the user-writable cache folder
+// and the working directory before the built-in copy. Shaders, the overlay font and the
+// gamepad mapping database must only come from Path::readBuiltinDataFile(), so any use of the
+// old lookup is a violation.
+QStringList findUnexpectedReadDataFileCalls(const QStringList& files)
+{
+    static const QRegularExpression call(QStringLiteral("\\b(?:readDataFile|getDataFilePath)\\s*\\([^)]*\\)"));
+    QStringList problems;
+    for (const QString& file : files) {
+        const QString code = stripComments(readFile(file));
+        auto matches = call.globalMatch(code);
+        while (matches.hasNext()) {
+            auto match = matches.next();
+            problems.append(QStringLiteral("%1:%2: %3").arg(file).arg(lineOf(code, match.capturedStart())).arg(match.captured()));
+        }
+    }
+    return problems;
+}
+
+
+// QML text safety policy. Host-supplied strings (host, adapter and app names, host errors)
+// must never be interpreted as markup: AutoText turns "<img src=...>" into an image load (and
+// in a Controls 2 MenuItem label it crashes Qt Quick). The rules:
+//  1. Label/Text whose text is not a static (translated) string literal sets
+//     textFormat: Text.PlainText.
+//  2. A Controls 2 control's text (and a dialog's, menu's or group box's title) only uses
+//     trusted UI state (translated literals, preferences, model.online/running/...) unless the
+//     control has a contentItem Text/Label with Text.PlainText. (NavigableMessageDialog's
+//     text is an alias for its own plain-text label, so rule 1 covers it.)
+//  3. Every ComboBox has a delegate with a plain-text contentItem (AutoResizingComboBox does;
+//     all combo boxes are AutoResizingComboBox).
+//  4. A ListModel that is not the model of such a combo box is only filled with trusted
+//     values (model-fed strings end up in controls).
+QStringList findUnsafeQmlText(const QStringList& files)
+{
+    static const QRegularExpression elementOpen(QStringLiteral("^\\s*(?:([\\w.]+)\\s*:\\s*)?([A-Z]\\w*)\\s*\\{"));
+    static const QRegularExpression textProp(QStringLiteral("(?<![\\w.])text\\s*:(.*)$"));
+    static const QRegularExpression titleProp(QStringLiteral("(?<![\\w.])title\\s*:(.*)$"));
+    static const QRegularExpression plainText(QStringLiteral("(?<![\\w.])textFormat\\s*:\\s*Text\\.PlainText\\b"));
+    static const QRegularExpression idProp(QStringLiteral("(?:^|[{;])\\s*id\\s*:\\s*(\\w+)"));
+    static const QRegularExpression staticExpr(QStringLiteral(
+        "^(?:\\s|\\+|qsTr\\(\\s*\"(?:[^\"\\\\%]|\\\\.)*\"\\s*\\)|\"(?:[^\"\\\\]|\\\\.)*\")+$"));
+    static const QRegularExpression continues(QStringLiteral("(?:[+?:(,]|&&|\\|\\|)\\s*$"));
+    static const QRegularExpression stringLiteral(QStringLiteral("\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'"));
+    static const QRegularExpression identifier(QStringLiteral("(\\.\\s*)?([A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)"));
+    static const QRegularExpression modelCall(QStringLiteral("\\b(\\w+)\\.(?:append|insert|set|setProperty)\\s*\\((.*)$"));
+
+    static const QSet<QString> controlTypes = {
+        QStringLiteral("Button"), QStringLiteral("CheckBox"), QStringLiteral("RadioButton"),
+        QStringLiteral("Switch"), QStringLiteral("MenuItem"), QStringLiteral("NavigableMenuItem"),
+        QStringLiteral("ItemDelegate"), QStringLiteral("NavigableItemDelegate"),
+        QStringLiteral("ToolButton"), QStringLiteral("NavigableToolButton"), QStringLiteral("TabButton"),
+        QStringLiteral("RoundButton"), QStringLiteral("DelayButton"), QStringLiteral("CheckDelegate"),
+        QStringLiteral("RadioDelegate"), QStringLiteral("SwitchDelegate"), QStringLiteral("MenuBarItem"),
+    };
+    static const QSet<QString> titledTypes = {
+        QStringLiteral("Dialog"), QStringLiteral("NavigableDialog"), QStringLiteral("NavigableMessageDialog"),
+        QStringLiteral("ErrorMessageDialog"), QStringLiteral("GroupBox"), QStringLiteral("Menu"),
+        QStringLiteral("NavigableMenu"), QStringLiteral("Page"),
+    };
+    static const QRegularExpression propertyDecl(QStringLiteral("^\\s*(?:readonly\\s+)?property\\b"));
+    static const QSet<QString> comboTypes = { QStringLiteral("ComboBox"), QStringLiteral("AutoResizingComboBox") };
+    // Trusted values: translations, client preferences/properties and boolean model state
+    static const QSet<QString> trustedRoots = {
+        QStringLiteral("qsTr"), QStringLiteral("StreamingPreferences"), QStringLiteral("SystemProperties"),
+        QStringLiteral("Math"), QStringLiteral("true"), QStringLiteral("false"), QStringLiteral("null"),
+        QStringLiteral("undefined"),
+    };
+    static const QSet<QString> trustedChains = {
+        QStringLiteral("model.online"), QStringLiteral("model.running"), QStringLiteral("model.paired"),
+        QStringLiteral("model.busy"), QStringLiteral("model.fileClipboardApproved"),
+        QStringLiteral("model.statusUnknown"), QStringLiteral("model.wakeable"),
+    };
+    static const QSet<QString> trustedMethods = {
+        QStringLiteral("arg"), QStringLiteral("toFixed"), QStringLiteral("toString"),
+    };
+
+    auto isTrusted = [&](const QString& expression) {
+        QString expr = expression;
+        expr.replace(stringLiteral, QStringLiteral("\"\""));
+        auto it = identifier.globalMatch(expr);
+        while (it.hasNext()) {
+            const auto m = it.next();
+            const QString chain = m.captured(2);
+            if (!m.captured(1).isEmpty()) {
+                if (!trustedMethods.contains(chain)) {
+                    return false;
+                }
+                continue;
+            }
+            if (!trustedChains.contains(chain) && !trustedRoots.contains(chain.section(QLatin1Char('.'), 0, 0))) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    struct Element
+    {
+        QString type;
+        QString prefix;   // "contentItem", "delegate", "model", ...
+        int balance = 0;
+        QList<int> lines;
+        bool plainContent = false;   // has contentItem: Text/Label { textFormat: Text.PlainText }
+        bool plainDelegate = false;  // has delegate: <control with plain contentItem>
+        QString parentType;
+    };
+
+    QStringList problems;
+    for (const QString& file : files) {
+        if (!file.endsWith(QStringLiteral(".qml"))) {
+            continue;
+        }
+        const QStringList lines = stripComments(readFile(file)).split(QLatin1Char('\n'));
+        QList<Element> stack;
+        QSet<QString> listModels;
+        QSet<QString> comboModels;
+
+        auto expressionAt = [&](int ln, const QString& first) {
+            QString expr = first.trimmed();
+            for (int next = ln + 1; continues.match(expr).hasMatch() && next < lines.size(); ++next) {
+                expr += QLatin1Char(' ') + lines[next].trimmed();
+            }
+            while (expr.endsWith(QLatin1Char('}')) || expr.endsWith(QLatin1Char(';'))) {
+                expr.chop(1);
+                expr = expr.trimmed();
+            }
+            return expr;
+        };
+        auto report = [&](int ln, const QString& what, const QString& expr) {
+            problems.append(QStringLiteral("%1:%2: %3: %4").arg(file).arg(ln + 1).arg(what, expr.left(80)));
+        };
+
+        auto finish = [&](const Element& el) -> bool {
+            bool hasPlain = false;
+            QString id;
+            for (int ln : el.lines) {
+                hasPlain = hasPlain || plainText.match(lines[ln]).hasMatch();
+                const auto idm = idProp.match(lines[ln]);
+                if (idm.hasMatch()) {
+                    id = idm.captured(1);
+                }
+            }
+            const bool isTextItem = el.type == QLatin1String("Label") || el.type == QLatin1String("Text");
+            if (el.type == QLatin1String("ListModel") && !id.isEmpty()) {
+                listModels.insert(id);
+                if (el.prefix == QLatin1String("model") && comboTypes.contains(el.parentType)) {
+                    comboModels.insert(id);
+                }
+            }
+            for (int ln : el.lines) {
+                if (propertyDecl.match(lines[ln]).hasMatch()) {
+                    continue;
+                }
+                const auto t = textProp.match(lines[ln]);
+                if (t.hasMatch()) {
+                    const QString expr = expressionAt(ln, t.captured(1));
+                    if (isTextItem && !hasPlain && (expr.isEmpty() || !staticExpr.match(expr).hasMatch())) {
+                        report(ln, el.type + QStringLiteral(" text without Text.PlainText"), expr);
+                    }
+                    else if (controlTypes.contains(el.type) && !el.plainContent && !isTrusted(expr)) {
+                        report(ln, el.type + QStringLiteral(" text from untrusted data"), expr);
+                    }
+                }
+                const auto ti = titleProp.match(lines[ln]);
+                if (ti.hasMatch() && titledTypes.contains(el.type)) {
+                    const QString expr = expressionAt(ln, ti.captured(1));
+                    if (!isTrusted(expr)) {
+                        report(ln, el.type + QStringLiteral(" title from untrusted data"), expr);
+                    }
+                }
+            }
+            if (el.type == QLatin1String("ComboBox") && !el.plainDelegate) {
+                report(el.lines.value(0), QStringLiteral("ComboBox without a plain-text delegate"), QString());
+            }
+            return isTextItem && hasPlain;
+        };
+
+        for (int i = 0; i < lines.size(); ++i) {
+            const QString& line = lines[i];
+            const auto open = elementOpen.match(line);
+            if (open.hasMatch()) {
+                Element el;
+                el.type = open.captured(2);
+                el.prefix = open.captured(1);
+                el.parentType = stack.isEmpty() ? QString() : stack.last().type;
+                stack.append(el);
+            }
+            if (!stack.isEmpty()) {
+                stack.last().lines.append(i);
+            }
+            QChar quote;
+            for (int c = 0; c < line.size(); ++c) {
+                const QChar ch = line[c];
+                if (!quote.isNull()) {
+                    if (ch == QLatin1Char('\\')) {
+                        ++c;
+                    }
+                    else if (ch == quote) {
+                        quote = QChar();
+                    }
+                    continue;
+                }
+                if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
+                    quote = ch;
+                }
+                else if (ch == QLatin1Char('{') && !stack.isEmpty()) {
+                    ++stack.last().balance;
+                }
+                else if (ch == QLatin1Char('}') && !stack.isEmpty()) {
+                    if (--stack.last().balance <= 0) {
+                        const Element done = stack.takeLast();
+                        const bool plainTextItem = finish(done);
+                        if (!stack.isEmpty()) {
+                            if (done.prefix == QLatin1String("contentItem") && plainTextItem) {
+                                stack.last().plainContent = true;
+                            }
+                            if (done.prefix == QLatin1String("delegate") && (done.plainContent || plainTextItem)) {
+                                stack.last().plainDelegate = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rule 4: filling a ListModel that does not feed a plain-delegate combo box
+        for (int i = 0; i < lines.size(); ++i) {
+            const auto m = modelCall.match(lines[i]);
+            if (!m.hasMatch() || !listModels.contains(m.captured(1)) || comboModels.contains(m.captured(1))) {
+                continue;
+            }
+            QString args = m.captured(2);
+            for (int next = i + 1; args.count(QLatin1Char('(')) + 1 > args.count(QLatin1Char(')')) && next < lines.size(); ++next) {
+                args += QLatin1Char(' ') + lines[next].trimmed();
+            }
+            // Object keys are not values
+            args.replace(QRegularExpression(QStringLiteral("([{,]\\s*)[\"']?\\w+[\"']?\\s*:(?!:)")), QStringLiteral("\\1"));
+            if (!isTrusted(args)) {
+                report(i, m.captured(1) + QStringLiteral(" filled with untrusted data"), args);
+            }
+        }
+    }
+    return problems;
+}
+
 QStringList findUnexpectedUrls(const QStringList& files, bool allowHelpLinksInQml)
 {
     static const QRegularExpression url(QStringLiteral("https?://[^\\s\"'`)<>]*"),
@@ -316,6 +563,198 @@ private slots:
         QVERIFY(!header.isEmpty());
         QVERIFY(!stripComments(header).contains(QStringLiteral("LiFindExternalAddressIP4")));
         QVERIFY(!stripComments(header).contains(QStringLiteral("LiTestClientConnectivity")));
+    }
+
+    void qmlShowsDynamicTextAsPlainText()
+    {
+        // Security review finding 4 and re-review: host-controlled strings are always rendered
+        // as plain text, in labels, Controls 2 controls, combo box items and model-fed text
+        const QStringList qml = appSources().filter(QRegularExpression(QStringLiteral("\\.qml$")));
+        QVERIFY2(qml.size() > 10, qPrintable(QString::number(qml.size())));
+        QStringList problems = findUnsafeQmlText(qml);
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+
+        // The engine-wide guard is installed before any QML is loaded
+        const QString mainCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/main.cpp")));
+        const qsizetype install = mainCpp.indexOf(QStringLiteral("QmlNetworkPolicy::install(engine)"));
+        QVERIFY(install > 0);
+        QVERIFY(install < mainCpp.indexOf(QStringLiteral("engine.load(")));
+
+        // Guard against a scanner that silently matches nothing
+        QTemporaryDir dir;
+        const QString bad = dir.filePath(QStringLiteral("Bad.qml"));
+        QFile file(bad);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("Item {\n"
+                   "    Label { text: model.name }\n"
+                   "    Label {\n"
+                   "        text: qsTr(\"Remove %1?\").arg(pcName)\n"
+                   "    }\n"
+                   "    Text {\n"
+                   "        text: qsTr(\"Static\") +\n"
+                   "              hostName\n"
+                   "    }\n"
+                   "    Label { text: hostName; textFormat: Text.PlainText }\n"
+                   "    Label {\n"
+                   "        textFormat: Text.PlainText\n"
+                   "        text: hostName\n"
+                   "    }\n"
+                   "    Label { text: qsTr(\"Static {braces}\") }\n"
+                   "    Button { text: model.name; ToolTip.text: model.name }\n"
+                   "    MenuItem { text: qsTr(\"PC Status: %1\").arg(model.online ? qsTr(\"On\") : qsTr(\"Off\")) }\n"
+                   "    Button { text: qsTr(\"Default (%1)\").arg(StreamingPreferences.bitrate / 1000) }\n"
+                   "    MenuItem {\n"
+                   "        text: adapter.name\n"
+                   "        contentItem: Text { text: parent.text; textFormat: Text.PlainText }\n"
+                   "    }\n"
+                   "    NavigableDialog { title: pcName }\n"
+                   "    ComboBox { model: [\"a\"] }\n"
+                   "    ComboBox {\n"
+                   "        delegate: ItemDelegate {\n"
+                   "            text: modelData\n"
+                   "            contentItem: Label { text: parent.text; textFormat: Text.PlainText }\n"
+                   "        }\n"
+                   "    }\n"
+                   "    AutoResizingComboBox {\n"
+                   "        model: ListModel { id: comboModel }\n"
+                   "    }\n"
+                   "    ListModel { id: looseModel }\n"
+                   "    function fill() {\n"
+                   "        comboModel.append({ \"text\": adapter.name })\n"
+                   "        looseModel.append({ \"text\": qsTr(\"Fixed\") })\n"
+                   "        looseModel.append({ \"text\": adapter.name, \"id\": 3 })\n"
+                   "    }\n"
+                   "}\n");
+        file.close();
+        problems = findUnsafeQmlText({bad});
+        QVERIFY2(problems.size() == 7, qPrintable(problems.join('\n')));
+    }
+
+    void qmlDiskCacheIsNeverUsed()
+    {
+        // Re-review 2: cached QML bytecode is trusted by URL and source MD5 only, so the client
+        // turns the disk cache off before its engine exists and never points it anywhere.
+        const QString mainCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/main.cpp")));
+        const qsizetype disable = mainCpp.indexOf(QStringLiteral("QmlNetworkPolicy::disableDiskCache()"));
+        const qsizetype engine = mainCpp.indexOf(QStringLiteral("QQmlApplicationEngine engine"));
+        QVERIFY2(disable > 0, "main.cpp must call QmlNetworkPolicy::disableDiskCache()");
+        QVERIFY(engine > 0);
+        QVERIFY2(disable < engine, "the QML disk cache must be disabled before the engine is created");
+
+        const QString policy = stripComments(readFile(sourceRoot() + QStringLiteral("/app/gui/qmlnetworkpolicy.cpp")));
+        QVERIFY(policy.contains(QStringLiteral("qputenv(\"QML_DISABLE_DISK_CACHE\", \"1\")")));
+        QVERIFY(policy.contains(QStringLiteral("qunsetenv(\"QML_FORCE_DISK_CACHE\")")));
+        // Re-review 3: Qt Quick's graphics pipeline cache is a plantable on-disk cache too
+        QVERIFY(policy.contains(QStringLiteral("qputenv(\"QSG_RHI_DISABLE_DISK_CACHE\", \"1\")")));
+        QVERIFY(policy.contains(QStringLiteral("qunsetenv(\"QSG_RHI_PIPELINE_CACHE_LOAD\")")));
+        QVERIFY(policy.contains(QStringLiteral("qunsetenv(\"QSG_RHI_PIPELINE_CACHE_SAVE\")")));
+
+        // Nothing re-enables the cache or chooses a cache folder for it
+        static const QRegularExpression enable(QStringLiteral(
+            "qputenv\\(\\s*\"(?:QML_(?:DISK_CACHE_PATH|FORCE_DISK_CACHE|DISK_CACHE)|QSG_RHI_PIPELINE_CACHE_(?:LOAD|SAVE))\""
+            "|getQmlCacheDir|qmlcache|setPipelineCache(?:Load|Save)File|setAutomaticPipelineCache"));
+        QStringList problems;
+        for (const QString& file : appSources()) {
+            const QString code = stripComments(readFile(file));
+            auto it = enable.globalMatch(code);
+            while (it.hasNext()) {
+                const auto m = it.next();
+                problems.append(QStringLiteral("%1:%2: %3").arg(file).arg(lineOf(code, m.capturedStart())).arg(m.captured()));
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void startupHardeningRunsFirst()
+    {
+        // Re-review 3: the ad-hoc signed bundle needs disable-library-validation, so nothing
+        // may run before the environment is scrubbed and OpenSSL is locked down, and plugins
+        // are restricted to the bundle as soon as the application object exists.
+        const QString mainCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/main.cpp")));
+        const qsizetype mainAt = mainCpp.indexOf(QStringLiteral("int main(int argc, char *argv[])"));
+        QVERIFY(mainAt > 0);
+        const qsizetype bodyAt = mainCpp.indexOf(QLatin1Char('{'), mainAt) + 1;
+        const QString body = mainCpp.mid(bodyAt);
+        // macOS bundle only: there the bundle needs disable-library-validation; on other
+        // platforms the scrub would break legitimate setups
+        static const QRegularExpression firstTwo(QStringLiteral(
+            "^\\s*#ifdef Q_OS_DARWIN\\s*if \\(StartupHardening::runningFromMacBundle\\(\\)\\) \\{"
+            "\\s*StartupHardening::scrubEnvironment\\(\\);\\s*StartupHardening::lockDownOpenSsl\\(\\);"
+            "\\s*\\}\\s*#endif"));
+        QVERIFY2(firstTwo.match(body).hasMatch(),
+                 "main() must start with the macOS-bundle-only scrub and OpenSSL lock-down");
+        QCOMPARE(body.count(QStringLiteral("StartupHardening::scrubEnvironment()")), 1);
+
+        const qsizetype app = body.indexOf(QStringLiteral("QGuiApplication app(argc, argv);"));
+        const qsizetype restrict = body.indexOf(QStringLiteral("StartupHardening::restrictLibraryPaths();"));
+        const qsizetype engine = body.indexOf(QStringLiteral("QQmlApplicationEngine engine"));
+        QVERIFY(app > 0);
+        QVERIFY2(restrict > app, "restrictLibraryPaths() must follow the QGuiApplication");
+        QVERIFY2(restrict < engine, "restrictLibraryPaths() must precede the QML engine");
+        // Qt Quick is pinned to Metal and the shader disk cache is off before the app exists
+        const qsizetype metal = body.indexOf(QStringLiteral("QQuickWindow::setGraphicsApi(QSGRendererInterface::Metal);"));
+        const qsizetype shaderCache = body.indexOf(QStringLiteral("QCoreApplication::setAttribute(Qt::AA_DisableShaderDiskCache);"));
+        QVERIFY2(metal > 0 && metal < app, "Qt Quick must be pinned to Metal before the QGuiApplication");
+        QVERIFY2(shaderCache > 0 && shaderCache < app, "AA_DisableShaderDiskCache must be set before the QGuiApplication");
+
+        // Nothing between the application object and the restriction may load a plugin
+        const QString between = body.mid(app, restrict - app);
+        static const QRegularExpression pluginUse(QStringLiteral("QSslSocket|QQml|QImageReader|QPluginLoader|QLibrary\\b|SDL_Init"));
+        QVERIFY2(!between.contains(pluginUse), qPrintable(between));
+    }
+
+    void shadersLoadOnlyFromBuiltinResources()
+    {
+        // Security review finding 5 and re-review: a shader, the overlay font or the gamepad
+        // mapping database planted in the user-writable cache folder or the working directory
+        // must never be loaded by the hardened process.
+        QStringList problems = findUnexpectedReadDataFileCalls(appSources());
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+
+        // Guard against a scanner that silently matches nothing
+        QTemporaryDir dir;
+        const QString bad = dir.filePath(QStringLiteral("shader.mm"));
+        QFile file(bad);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("QByteArray src = Path::readDataFile(\"sds_lossless.metal\");\n"
+                   "m_FontData(Path::readDataFile(\"ModeSeven.ttf\"));\n"
+                   "QFile f(Path::getDataFilePath(\"gamecontrollerdb.txt\"));\n"
+                   "QByteArray ok = Path::readBuiltinDataFile(QStringLiteral(\"ModeSeven.ttf\"));\n"
+                   "// Path::readDataFile(\"commented.metal\")\n");
+        file.close();
+        QCOMPARE(findUnexpectedReadDataFileCalls({bad}).size(), 3);
+    }
+
+    void builtinDataFileIgnoresPlantedCopies()
+    {
+        Path::initialize(false);
+        const QString name = QStringLiteral("sds_builtin_probe.txt");
+        const QString plantedOnly = QStringLiteral("sds_planted_only_probe.metal");
+        const QString cacheDir = Path::getCacheFileInfo(name).absolutePath();
+        QVERIFY(QDir().mkpath(cacheDir));
+        const QStringList planted = {
+            QDir(cacheDir).absoluteFilePath(name),
+            QDir(cacheDir).absoluteFilePath(plantedOnly),
+            QDir::current().absoluteFilePath(name),
+            QDir::current().absoluteFilePath(plantedOnly),
+        };
+        for (const QString& path : planted) {
+            QFile f(path);
+            QVERIFY2(f.open(QIODevice::WriteOnly | QIODevice::Truncate), qPrintable(path));
+            f.write("planted-by-another-app\n");
+        }
+
+        const QByteArray builtin = Path::readBuiltinDataFile(name);
+        const QByteArray plantedRead = Path::readBuiltinDataFile(plantedOnly);
+        const QByteArray traversal = Path::readBuiltinDataFile(QStringLiteral("../") + name);
+        for (const QString& path : planted) {
+            QFile::remove(path);
+        }
+
+        QCOMPARE(builtin, QByteArray("builtin-probe-embedded\n"));
+        QVERIFY(plantedRead.isEmpty());
+        QVERIFY(traversal.isEmpty());
+        QVERIFY(Path::readBuiltinDataFile(QString()).isEmpty());
     }
 
     void appProjectOmitsRemovedComponents()

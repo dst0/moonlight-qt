@@ -2,7 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <memory>
+#include <new>
 #include <vector>
 
 #include "streaming/video/lossless_client.h"
@@ -58,7 +63,109 @@ void assertRgb24Equal(const uint8_t* a, int aStride, const uint8_t* b, int bStri
     }
 }
 
+
+// Makes every operator new of at least `bytes` throw std::bad_alloc while alive.
+std::atomic<std::size_t> g_FailAllocationsAtOrAbove {0};
+
+struct FailLargeAllocations
+{
+    explicit FailLargeAllocations(std::size_t bytes) { g_FailAllocationsAtOrAbove.store(bytes); }
+    ~FailLargeAllocations() { g_FailAllocationsAtOrAbove.store(0); }
+};
+
+// Minimal pinned-TLS SDLL host: answers the upgrade and then calls onUpgrade.
+struct LoopbackLosslessHost
+{
+    LoopbackLosslessHost(const char* hostName, const char* clientName)
+        : hostCert(TestCerts::makeSelfSigned(hostName))
+        , clientCert(TestCerts::makeSelfSigned(clientName))
+    {
+    }
+
+    bool listen()
+    {
+        QSslConfiguration srvCfg = QSslConfiguration::defaultConfiguration();
+        srvCfg.setLocalCertificate(hostCert.cert());
+        srvCfg.setPrivateKey(hostCert.key());
+        srvCfg.setCaCertificates({clientCert.cert()});
+        srvCfg.setPeerVerifyMode(QSslSocket::VerifyPeer);
+        server.setSslConfiguration(srvCfg);
+        QObject::connect(&server, &QSslServer::pendingConnectionAvailable, &server, [this]() {
+            while (QTcpSocket* sock = server.nextPendingConnection()) {
+                auto rx = std::make_shared<QByteArray>();
+                auto upgraded = std::make_shared<bool>(false);
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [this, sock, rx, upgraded]() {
+                    rx->append(sock->readAll());
+                    if (*upgraded) {
+                        rx->clear();
+                        return;
+                    }
+                    const int end = rx->indexOf("\r\n\r\n");
+                    if (end < 0) {
+                        return;
+                    }
+                    *upgraded = true;
+                    rx->clear();
+                    ++upgrades;
+                    sock->write("HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: sds-lossless-v1\r\n"
+                                "Connection: Upgrade\r\n\r\n");
+                    // Only the first connection gets frames; reconnects stay idle.
+                    if (upgrades == 1 && onUpgrade) {
+                        onUpgrade(sock);
+                    }
+                    sock->flush();
+                });
+            }
+        });
+        return server.listen(QHostAddress::LocalHost, 0);
+    }
+
+    SdsLosslessClient::Config clientConfig(int expectedWidth, int expectedHeight) const
+    {
+        SdsLosslessClient::Config cfg;
+        cfg.host = QStringLiteral("127.0.0.1");
+        cfg.httpsPort = server.serverPort();
+        cfg.serverCert = hostCert.cert();
+        cfg.clientCert = clientCert.cert();
+        cfg.clientKey = clientCert.key();
+        cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
+        cfg.expectedWidth = expectedWidth;
+        cfg.expectedHeight = expectedHeight;
+        return cfg;
+    }
+
+    TestCert hostCert;
+    TestCert clientCert;
+    QSslServer server;
+    int upgrades = 0;
+    std::function<void(QTcpSocket*)> onUpgrade;
+};
+
 } // namespace
+
+// Replaceable global allocation functions, so a test can make large allocations fail.
+void* operator new(std::size_t size)
+{
+    const std::size_t limit = g_FailAllocationsAtOrAbove.load(std::memory_order_relaxed);
+    if (limit != 0 && size >= limit) {
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size != 0 ? size : 1)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* p) noexcept
+{
+    std::free(p);
+}
+
+void operator delete(void* p, std::size_t) noexcept
+{
+    std::free(p);
+}
 
 class LosslessCodecTest : public QObject
 {
@@ -388,6 +495,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = w;
+        cfg.expectedHeight = h;
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
 
         SdsLosslessClient client(cfg);
@@ -447,6 +556,8 @@ private slots:
         cfg.serverCert = wrongPin.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = 128;
+        cfg.expectedHeight = 96;
 
         SdsLosslessClient client(cfg);
         client.start();
@@ -552,6 +663,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = 128;
+        cfg.expectedHeight = 96;
 
         SdsLosslessClient client(cfg);
         client.start();
@@ -666,6 +779,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = w;
+        cfg.expectedHeight = h;
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
 
         SdsLosslessClient client(cfg);
@@ -717,8 +832,10 @@ private slots:
         QVERIFY(gotRecovery);
     }
 
-    void midStreamResolutionChangeRoundtrip()
+    void midStreamResolutionChangeIsRejected()
     {
+        // Security review finding 2: frames must keep the negotiated stream size. A host that
+        // switches to another size mid-stream gets its frames rejected before they are queued.
         const TestCert hostCert = TestCerts::makeSelfSigned("host-reschange");
         const TestCert clientCert = TestCerts::makeSelfSigned("cli-reschange");
 
@@ -796,6 +913,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = w1;
+        cfg.expectedHeight = h1;
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
 
         SdsLosslessClient client(cfg);
@@ -804,26 +923,41 @@ private slots:
         std::vector<SdsLosslessClient::FramePacket> received;
         QElapsedTimer timer;
         timer.start();
-        while (timer.elapsed() < 5000 && received.size() < 4) {
+        while (timer.elapsed() < 5000 && (received.size() < 2 || client.sizeMismatchCount() == 0)) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
             SdsLosslessClient::FramePacket pkt;
             if (client.popFrame(pkt, 10)) {
                 received.push_back(std::move(pkt));
             }
         }
+        // Give a (wrongly) accepted frame time to show up
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 300) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            SdsLosslessClient::FramePacket pkt;
+            if (client.popFrame(pkt, 10)) {
+                received.push_back(std::move(pkt));
+            }
+        }
+        int mmW = 0, mmH = 0;
+        QVERIFY(client.persistentSizeMismatch(100, &mmW, &mmH));
+        QCOMPARE(mmW, w2);
+        QCOMPARE(mmH, h2);
+        QVERIFY(client.lastError().contains(QStringLiteral("negotiated stream size")));
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(0));
         client.stop();
 
         QVERIFY(sawUpgrade);
         QCOMPARE(negotiatedProto, QSsl::TlsV1_3);
-        QCOMPARE(received.size(), static_cast<size_t>(4));
+        QVERIFY(client.sizeMismatchCount() >= 1);
+        QCOMPARE(received.size(), static_cast<size_t>(2));
 
-        const std::vector<const std::vector<uint8_t>*> expectedFrames = { &f1, &f2, &f3, &f4 };
-        const std::vector<std::pair<int, int>> expectedDims = {
-            {w1, h1}, {w1, h1}, {w2, h2}, {w2, h2}
-        };
+        const std::vector<const std::vector<uint8_t>*> expectedFrames = { &f1, &f2 };
+        const std::vector<std::pair<int, int>> expectedDims = { {w1, h1}, {w1, h1} };
 
         sds::lossless::cpu_decoder_t dec(2);
-        for (size_t i = 0; i < 4; ++i) {
+        for (size_t i = 0; i < 2; ++i) {
             sds::lossless::frame_header_t hdr {};
             sds::lossless::decode_stats_t dstats {};
             QVERIFY(dec.decode_frame(
@@ -838,6 +972,170 @@ private slots:
                              expectedFrames[i]->data(), expectedDims[i].first * 4,
                              expectedDims[i].first, expectedDims[i].second);
         }
+    }
+
+
+    void cpuDecoderRejectsUnexpectedSizeAndAllocationFailure()
+    {
+        // Security review finding 2: the CPU decoder refuses any frame size other than the
+        // negotiated one before allocating, and a failed allocation drops the frame cleanly.
+        const int w = 64, h = 64;
+        std::vector<uint8_t> f = makeSolidBgra(w, h, 10, 20, 30);
+        sds::lossless::cpu_encoder_t enc(1);
+        std::vector<uint8_t> key;
+        QVERIFY(enc.encode_frame(f.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, key));
+
+        sds::lossless::cpu_decoder_t dec(1);
+        dec.set_expected_size(32, 32);
+        QVERIFY(!dec.decode_frame(key.data(), key.size(), true));
+        QCOMPARE(dec.width(), 0);
+        QCOMPARE(dec.height(), 0);
+        dec.set_expected_size(w, h);
+        sds::lossless::decode_stats_t stats {};
+        QVERIFY(dec.decode_frame(key.data(), key.size(), true, nullptr, &stats));
+        QVERIFY(stats.hash_matched);
+        QCOMPARE(dec.width(), w);
+
+        // Allocation failure while sizing the frame buffers: no crash, no half-sized state.
+        sds::lossless::cpu_decoder_t starved(1);
+        {
+            FailLargeAllocations guard(static_cast<std::size_t>(w) * h * 4);
+            QVERIFY(!starved.decode_frame(key.data(), key.size(), true));
+        }
+        QCOMPARE(starved.width(), 0);
+        QCOMPARE(starved.height(), 0);
+        std::vector<uint8_t> delta;
+        f[0] ^= 1;
+        QVERIFY(enc.encode_frame(f.data(), w * 4, w, h, 2, 0, sds::lossless::hash_algo_e::crc32c, false, delta));
+        QVERIFY(!starved.decode_frame(delta.data(), delta.size(), true));
+        QVERIFY(starved.decode_frame(key.data(), key.size(), true, nullptr, &stats));
+        QVERIFY(stats.hash_matched);
+        QVERIFY(starved.decode_frame(delta.data(), delta.size(), true, nullptr, &stats));
+        QVERIFY(stats.hash_matched);
+    }
+
+    void clientRejectsOversizedFrameBeforeBuffering()
+    {
+        // Security review finding 2: one ~1.6 MB keyframe header claiming 16384x16384 must be
+        // rejected on its header alone, without waiting for, buffering or queueing the payload.
+        LoopbackLosslessHost host("host-oversize", "cli-oversize");
+        QVERIFY(host.listen());
+
+        sds::lossless::frame_header_t hdr {};
+        hdr.flags = sds::lossless::FLAG_KEYFRAME;
+        hdr.frame_id = 1;
+        hdr.width = 16384;
+        hdr.height = 16384;
+        hdr.dirty_tile_count = 512u * 512u;
+        hdr.payload_len = 1600000u;
+        std::array<uint8_t, sds::lossless::HEADER_SIZE> raw {};
+        sds::lossless::write_frame_header(raw.data(), hdr);
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(reinterpret_cast<const char*>(raw.data()), static_cast<qint64>(raw.size()));
+            sock->write(QByteArray(64 * 1024, '\0')); // only the start of the claimed payload
+            sock->flush();
+        };
+
+        SdsLosslessClient client(host.clientConfig(128, 96));
+        client.start();
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && client.sizeMismatchCount() == 0) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QVERIFY(host.upgrades >= 1);
+        QCOMPARE(client.sizeMismatchCount(), static_cast<std::uint64_t>(1));
+        QVERIFY(client.lastError().contains(QStringLiteral("16384x16384")));
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(0));
+        QCOMPARE(client.queuedBytes(), static_cast<std::size_t>(0));
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(!client.popFrame(out, 10));
+        client.stop();
+
+        // The per-packet bound follows the negotiated size, not MAX_FRAME_DIM.
+        QVERIFY(SdsLosslessClient::maxPacketBytes(128, 96) < 64u * 1024u);
+        QVERIFY(SdsLosslessClient::maxPacketBytes(3840, 2160) < 32u * 1024u * 1024u);
+        QCOMPARE(SdsLosslessClient::maxPacketBytes(0, 96), static_cast<std::uint64_t>(sds::lossless::HEADER_SIZE));
+    }
+
+    void clientRequiresNegotiatedSize()
+    {
+        LoopbackLosslessHost host("host-nosize", "cli-nosize");
+        QVERIFY(host.listen());
+        SdsLosslessClient client(host.clientConfig(0, 0));
+        client.start();
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 3000 && !client.hadPinFailure()) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QVERIFY(client.hadPinFailure());
+        QVERIFY(client.lastError().contains(QStringLiteral("not negotiated")));
+        QCOMPARE(host.upgrades, 0);
+        client.stop();
+    }
+
+    void clientQueueIsBoundedByBytes()
+    {
+        // Security review finding 2: queued frames are bounded by a byte budget, not only by
+        // their count (4 frames of the largest plausible size would otherwise be queued).
+        const int w = 3840, h = 2160;
+        const std::uint32_t payload = 23u * 1024u * 1024u;
+        QVERIFY(sds::lossless::HEADER_SIZE + payload <= SdsLosslessClient::maxPacketBytes(w, h));
+        QVERIFY(3u * (sds::lossless::HEADER_SIZE + payload) > SdsLosslessClient::kMaxQueuedBytes);
+
+        LoopbackLosslessHost host("host-qbytes", "cli-qbytes");
+        QVERIFY(host.listen());
+        QByteArray frames;
+        for (std::uint64_t id = 1; id <= 3; ++id) {
+            sds::lossless::frame_header_t hdr {};
+            hdr.flags = sds::lossless::FLAG_KEYFRAME;
+            hdr.frame_id = id;
+            hdr.width = w;
+            hdr.height = h;
+            hdr.dirty_tile_count = 120u * 68u;
+            hdr.payload_len = payload;
+            std::array<uint8_t, sds::lossless::HEADER_SIZE> raw {};
+            sds::lossless::write_frame_header(raw.data(), hdr);
+            frames.append(reinterpret_cast<const char*>(raw.data()), static_cast<qsizetype>(raw.size()));
+            frames.append(QByteArray(static_cast<qsizetype>(payload), static_cast<char>(id)));
+        }
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(frames);
+            sock->flush();
+        };
+
+        SdsLosslessClient client(host.clientConfig(w, h));
+        client.start();
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 15000 && client.queuedFrameCount() < 2) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(2));
+        // The third frame is fully available to the client but must stay out of the queue.
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 1000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(2));
+        QVERIFY(client.queuedBytes() <= SdsLosslessClient::kMaxQueuedBytes);
+        QCOMPARE(client.sizeMismatchCount(), static_cast<std::uint64_t>(0));
+
+        // Draining one frame resumes reading and admits the third one.
+        std::vector<std::uint64_t> ids;
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(client.popFrame(out, 10));
+        ids.push_back(out.header.frame_id);
+        while (timer.elapsed() < 20000 && ids.size() < 3) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            if (client.popFrame(out, 10)) {
+                ids.push_back(out.header.frame_id);
+            }
+        }
+        client.stop();
+        QCOMPARE(ids, (std::vector<std::uint64_t>{1, 2, 3}));
     }
 
     void clientSendsAckFrameControlMessages()
@@ -894,6 +1192,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = 128;
+        cfg.expectedHeight = 96;
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
 
         SdsLosslessClient client(cfg);
@@ -1023,6 +1323,8 @@ private slots:
         cfg.clientKey = clientCert.key();
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
         cfg.clientCursor = true;
+        cfg.expectedWidth = 32;
+        cfg.expectedHeight = 32;
 
         std::atomic_int cursorCallbacks {0};
         SdsLosslessClient client(cfg, {}, [&]() { cursorCallbacks.fetch_add(1); });

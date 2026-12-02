@@ -1,16 +1,44 @@
 import QtQuick 2.9
 import QtQuick.Controls 2.2
+import QtQuick.Controls.Material 2.2
 
 import SdlGamepadKeyNavigation 1.0
 import SystemProperties 1.0
 
 // https://stackoverflow.com/questions/45029968/how-do-i-set-the-combobox-width-to-fit-the-largest-item
 ComboBox {
+    id: control
+
     property int textWidth
     property int desiredWidth : leftPadding + textWidth + indicator.width + rightPadding
     property int maximumWidth : parent.width
 
     implicitWidth: desiredWidth < maximumWidth ? desiredWidth : maximumWidth
+
+    // Items can be host-supplied (GPU adapter names). The style's MenuItem label renders
+    // AutoText, so markup in a name would be parsed (and "<img src=x>" crashes Qt Quick). This is
+    // the Material default delegate with a plain-text label. The closed combo box shows
+    // displayText in a TextField, which never interprets markup.
+    delegate: MenuItem {
+        id: plainTextItem
+        required property var model
+        required property int index
+
+        width: ListView.view ? ListView.view.width : implicitWidth
+        text: model[control.textRole]
+        Material.foreground: control.currentIndex === index ? ListView.view.contentItem.Material.accent : ListView.view.contentItem.Material.foreground
+        highlighted: control.highlightedIndex === index
+        hoverEnabled: control.hoverEnabled
+
+        contentItem: Text {
+            text: plainTextItem.text
+            textFormat: Text.PlainText
+            font: plainTextItem.font
+            color: plainTextItem.enabled ? plainTextItem.Material.foreground : plainTextItem.Material.hintTextColor
+            elide: Text.ElideRight
+            verticalAlignment: Text.AlignVCenter
+        }
+    }
 
     TextMetrics {
         id: popupMetrics

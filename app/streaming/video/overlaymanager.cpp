@@ -5,7 +5,8 @@ using namespace Overlay;
 
 OverlayManager::OverlayManager() :
     m_Renderer(nullptr),
-    m_FontData(Path::readDataFile("ModeSeven.ttf"))
+    // Built-in copy only: FreeType parses this font inside the hardened process
+    m_FontData(Path::readBuiltinDataFile(QStringLiteral("ModeSeven.ttf")))
 {
     memset(m_Overlays, 0, sizeof(m_Overlays));
 

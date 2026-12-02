@@ -7,6 +7,8 @@
 #include <QPainter>
 #include <QQuickImageProvider>
 #include <QQuickStyle>
+#include <QQuickWindow>
+#include <QSGRendererInterface>
 #include <QMutex>
 #include <QtDebug>
 #include <QNetworkProxyFactory>
@@ -16,6 +18,7 @@
 #include <QElapsedTimer>
 #include <QTemporaryFile>
 #include <QRegularExpression>
+#include <QTimer>
 
 #ifdef Q_OS_UNIX
 #include <sys/socket.h>
@@ -48,9 +51,11 @@
 #include "cli/pair.h"
 #include "cli/commandlineparser.h"
 #include "path.h"
+#include "startuphardening.h"
 #include "utils.h"
 #include "gui/computermodel.h"
 #include "gui/appmodel.h"
+#include "gui/qmlnetworkpolicy.h"
 #include "backend/computermanager.h"
 #include "backend/systemproperties.h"
 #include "streaming/session.h"
@@ -426,6 +431,28 @@ void configureSignalHandlers()
 
 int main(int argc, char *argv[])
 {
+#ifdef Q_OS_DARWIN
+    // macOS bundle only (it needs disable-library-validation), before Qt, SDL or OpenSSL do
+    // anything: drop environment variables that could make them load foreign code, and stop
+    // every libcrypto from ever reading an OpenSSL config file. The one variable read before
+    // main() (SDL3_DYNAMIC_API, from sdl2-compat's constructor) is removed at its source: the
+    // bundled SDL3 is built with the dynamic API compiled out (tools/build-client-mac.sh).
+    if (StartupHardening::runningFromMacBundle()) {
+        StartupHardening::scrubEnvironment();
+        StartupHardening::lockDownOpenSsl();
+    }
+#endif
+
+    // Smoke-test hook (tests/smoke/macos-bundle-smoke.sh): LaunchServices starts apps in "/",
+    // so a LaunchServices smoke launch names its portable folder. Only a folder that already
+    // holds portable.dat is accepted, which allows nothing beyond starting the app from there.
+    if (qEnvironmentVariableIsSet("SDS_STARTUP_SMOKE_TEST")) {
+        const QString smokeDir = qEnvironmentVariable("SDS_SMOKE_WORKDIR");
+        if (!smokeDir.isEmpty() && QFileInfo(smokeDir + QStringLiteral("/portable.dat")).isFile()) {
+            QDir::setCurrent(smokeDir);
+        }
+    }
+
     SDL_SetMainReady();
 
     // Set the app version for the QCommandLineParser's showVersion() command
@@ -438,7 +465,8 @@ int main(int argc, char *argv[])
     QCoreApplication::setOrganizationDomain("secure-desktop-stream.local");
     QCoreApplication::setApplicationName("Moonlight");
 
-    if (QFile(QDir::currentPath() + "/portable.dat").exists()) {
+    const bool portableMode = QFile(QDir::currentPath() + "/portable.dat").exists();
+    if (portableMode) {
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QDir::currentPath());
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, QDir::currentPath());
@@ -451,10 +479,15 @@ int main(int argc, char *argv[])
         Path::initialize(false);
     }
 
-    // Override the default QML cache directory with the one we chose
-    if (qEnvironmentVariableIsEmpty("QML_DISK_CACHE_PATH")) {
-        qputenv("QML_DISK_CACHE_PATH", Path::getQmlCacheDir().toUtf8());
-    }
+    // Never load QML bytecode from a user-writable cache folder (see QmlNetworkPolicy)
+    QmlNetworkPolicy::disableDiskCache();
+    // No on-disk shader cache either
+    QCoreApplication::setAttribute(Qt::AA_DisableShaderDiskCache);
+#ifdef Q_OS_DARWIN
+    // Qt Quick always renders with Metal on macOS: no QSG_RHI_BACKEND choice can make it create
+    // a Vulkan instance (which would dlopen QT_VULKAN_LIB) or use OpenGL.
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::Metal);
+#endif
 
 #ifdef Q_OS_WIN32
     // Grab the original std handles before we potentially redirect them later
@@ -770,6 +803,10 @@ int main(int argc, char *argv[])
 
     QGuiApplication app(argc, argv);
 
+    // Plugins only from the bundle's PlugIns folder (qt.conf already keeps Qt's own prefix
+    // inside the bundle; this also drops the executable folder and any other search path)
+    StartupHardening::restrictLibraryPaths();
+
 #ifdef Q_OS_DARWIN
     // macOS defaults "Keyboard navigation" to text fields and lists only, which
     // prevents Tab (and the gamepad navigation that synthesizes it) from moving
@@ -1033,6 +1070,8 @@ int main(int argc, char *argv[])
     };
 
     QQmlApplicationEngine engine;
+    // No QML Text/Image may ever load http(s) content (host strings are untrusted).
+    QmlNetworkPolicy::install(engine);
     engine.addImageProvider(QStringLiteral("tinted"), new TintedImageProvider());
     QString initialView;
     bool hasGUI = true;
@@ -1090,6 +1129,16 @@ int main(int argc, char *argv[])
         engine.load(QUrl(QStringLiteral("qrc:/gui/main.qml")));
         if (engine.rootObjects().isEmpty())
             return -1;
+
+        // Startup smoke test hook (tests/smoke/macos-bundle-smoke.sh): only in portable mode,
+        // where settings and the Keychain identity are isolated from the user's real ones.
+        if (portableMode && qEnvironmentVariableIsSet("SDS_STARTUP_SMOKE_TEST")) {
+            qInfo() << "SDS startup smoke test: main window loaded";
+            QTimer::singleShot(3000, &app, [] {
+                qInfo() << "SDS startup smoke test: quitting";
+                QCoreApplication::quit();
+            });
+        }
     }
 
     int err = app.exec();

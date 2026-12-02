@@ -287,13 +287,8 @@ struct LosslessVulkanRenderer::Impl
 
     static bool loadSpirv(const char* name, std::vector<std::uint32_t>& outSpv)
     {
-        QByteArray bytes = Path::readDataFile(QString::fromLatin1(name));
-        if (bytes.isEmpty()) {
-            QFile rf(QStringLiteral(":/data/") + QString::fromLatin1(name));
-            if (rf.open(QIODevice::ReadOnly)) {
-                bytes = rf.readAll();
-            }
-        }
+        // Built-in copy only: SPIR-V planted in a user-writable folder must never run.
+        QByteArray bytes = Path::readBuiltinDataFile(QString::fromLatin1(name));
         if (bytes.size() < 20 || (bytes.size() % 4) != 0) {
             return false;
         }
@@ -1919,6 +1914,9 @@ bool LosslessVulkanRenderer::initialize(SDL_Window* window,
                                         bool preferGpuCompute)
 {
     m_OverlayManager = overlayManager;
+    m_StreamWidth = width;
+    m_StreamHeight = height;
+    m_CpuDecoder.set_expected_size(width, height);
     m_SwapchainActive = false;
     m_GpuReady = false;
     m_UsingGpuCompute = false;
@@ -1964,6 +1962,10 @@ bool LosslessVulkanRenderer::presentPacket(const std::uint8_t* packet,
                                            std::uint64_t& outDecodeUs,
                                            std::uint64_t& outHashUs)
 {
+    if (!matchesStreamSize(hdr, m_StreamWidth, m_StreamHeight)) {
+        outHashOk = false;
+        return false;
+    }
 #if SDS_HAS_VULKAN_HEADERS
     if (m_SwapchainActive && m_Impl) {
         if (useGpuCompute && m_GpuReady) {

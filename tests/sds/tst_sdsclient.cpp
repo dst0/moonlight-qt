@@ -7,6 +7,8 @@
 #include "streaming/video/adaptiverefinement_codec.h"
 #include "testutil.h"
 
+#include <algorithm>
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
@@ -16,6 +18,7 @@
 #include <QJsonDocument>
 #include <QSslServer>
 #include <QSslSocket>
+#include <QStorageInfo>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -151,6 +154,9 @@ private slots:
     void uploadRejectsSymlinkAndFifo();
     void lazyClipboardClientOfferAndChunkedPull();
     void lazyClipboardHostOfferAndDemandFetch();
+    void lazyHostImageCappedAndAlwaysValidated();
+    void lazyFetchNeedsFileHashAndFreeSpace();
+    void inFlightTransfersShareTheFreeSpaceFloor();
     void unifiedDropsMultiFileAndFallback();
     void tileRefinementLongPollOverPinnedMtls();
 
@@ -1275,6 +1281,303 @@ void TestSdsClient::lazyClipboardHostOfferAndDemandFetch()
     }));
     QVERIFY(pngRes->ok);
     QCOMPARE(pngRes->png, png);
+}
+
+void TestSdsClient::lazyHostImageCappedAndAlwaysValidated()
+{
+    // Security review finding 1: a lazy host image offer may not exceed the clipboard image
+    // cap (min(host clipboard_image_max, 64 MiB)), is never staged to disk, and is PNG-checked
+    // whatever its size.
+    m_Host->config(obj({ { QStringLiteral("limits"), obj({ { QStringLiteral("chunk_max"), 1024 },
+                                                           { QStringLiteral("clipboard_image_max"), 2048 } }) } }));
+    startClient(true, 2, true);
+    QVERIFY(waitReady());
+
+    auto offerEvent = [](const char* id) {
+        return [id](const ClientEvent& ev) {
+            return ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == QLatin1String(id);
+        };
+    };
+    auto hostImageOffer = [this](const char* id, const QByteArray& data, qint64 advertisedSize) {
+        QJsonObject entry = obj({ { QStringLiteral("id"), QStringLiteral("img0") },
+                                  { QStringLiteral("name"), QStringLiteral("clipboard.png") },
+                                  { QStringLiteral("data_b64"), QString::fromLatin1(data.toBase64()) } });
+        if (advertisedSize >= 0) {
+            entry.insert(QStringLiteral("size"), static_cast<double>(advertisedSize));
+        }
+        m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("host_lazy_offer") },
+                          { QStringLiteral("offer_id"), QString::fromLatin1(id) },
+                          { QStringLiteral("kind"), QStringLiteral("image") },
+                          { QStringLiteral("mime"), QStringLiteral("image/png") },
+                          { QStringLiteral("entries"), QJsonArray{ entry } } }));
+    };
+
+    // 1) A valid PNG one byte over the host's clipboard_image_max is refused at offer time.
+    QByteArray overCap = SdsTest::makePng(4, 4);
+    overCap.append(SdsTest::randomBytes(2049 - overCap.size()));
+    hostImageOffer("h_img_over", overCap, -1);
+    QVERIFY(m_Events.waitFor(EventCollector::noticeContaining(QStringLiteral("clipboard image limit"))));
+
+    // 2) An image advertised far above the image cap (but below file_max) is refused too,
+    //    instead of being streamed to a file and handed to the pasteboard unvalidated.
+    m_Events.clear();
+    hostImageOffer("h_img_huge", SdsTest::makePng(4, 4), 3LL * 1024 * 1024 * 1024);
+    QVERIFY(m_Events.waitFor(EventCollector::noticeContaining(QStringLiteral("clipboard image limit"))));
+
+    // 3) A within-cap offer still arrives (proves the events above were processed in order).
+    const QByteArray goodPng = SdsTest::makePng(8, 8);
+    hostImageOffer("h_img_ok", goodPng, -1);
+    QVERIFY(m_Events.waitFor(offerEvent("h_img_ok")));
+    QCOMPARE(m_Events.count(offerEvent("h_img_over")), 0);
+    QCOMPARE(m_Events.count(offerEvent("h_img_huge")), 0);
+    LazyClipboardOffer okOffer;
+    for (const ClientEvent& ev : m_Events.events()) {
+        if (offerEvent("h_img_ok")(ev)) {
+            okOffer = ev.lazyOffer;
+        }
+    }
+    QCOMPARE(okOffer.entries.size(), 1);
+
+    // 4) Even if an oversized image offer reaches fetchLazyClipboardOffer with a stage
+    //    directory, nothing is fetched or staged.
+    const QString stageDir = QFileInfo(m_Tmp->path()).canonicalFilePath() + QStringLiteral("/img-stage");
+    LazyClipboardOffer forged;
+    forged.offerId = QStringLiteral("h_img_huge");
+    forged.kind = QStringLiteral("image");
+    forged.mime = QStringLiteral("image/png");
+    forged.fromHost = true;
+    forged.entries.append({QStringLiteral("img0"), QStringLiteral("clipboard.png"), 3LL * 1024 * 1024 * 1024, QString()});
+    auto forgedRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(forged, stageDir, forgedRes);
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == QLatin1String("h_img_huge");
+    }));
+    QVERIFY(forgedRes->finished);
+    QVERIFY(!forgedRes->ok);
+    QVERIFY(forgedRes->stagedPaths.isEmpty());
+    QVERIFY(forgedRes->png.isEmpty());
+    QVERIFY(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_img_huge/")).isEmpty());
+    QVERIFY(QDir(stageDir).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+
+    // 5) Within the cap, bytes that are not a PNG are rejected after the fetch.
+    m_Events.clear();
+    QByteArray notPng = SdsTest::randomBytes(1500);
+    notPng[0] = 'X';
+    hostImageOffer("h_img_bad", notPng, -1);
+    QVERIFY(m_Events.waitFor(offerEvent("h_img_bad")));
+    LazyClipboardOffer badOffer;
+    for (const ClientEvent& ev : m_Events.events()) {
+        if (offerEvent("h_img_bad")(ev)) {
+            badOffer = ev.lazyOffer;
+        }
+    }
+    auto badRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(badOffer, stageDir, badRes);
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == QLatin1String("h_img_bad");
+    }));
+    QVERIFY(!badRes->ok);
+    QVERIFY(badRes->png.isEmpty());
+    QVERIFY(badRes->stagedPaths.isEmpty());
+
+    // 6) The valid offer is fetched into memory and returned as validated PNG bytes.
+    auto okRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(okOffer, stageDir, okRes);
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == QLatin1String("h_img_ok");
+    }));
+    QVERIFY(okRes->ok);
+    QCOMPARE(okRes->png, goodPng);
+    QVERIFY(okRes->stagedPaths.isEmpty());
+}
+
+void TestSdsClient::lazyFetchNeedsFileHashAndFreeSpace()
+{
+    // Security review finding 3: lazy host files need the whole-file SHA-256 on the last
+    // chunk, and are not staged when that would leave less than 1 GiB free.
+    m_Host->config(obj({ { QStringLiteral("limits"), obj({ { QStringLiteral("chunk_max"), 1024 },
+                                                           { QStringLiteral("file_max"), static_cast<double>(kClientFileMax) } }) } }));
+    startClient(true, 2, true);
+    QVERIFY(waitReady());
+
+    auto filesOffer = [this](const char* id, const QByteArray& data, qint64 advertisedSize, bool omitSha) {
+        QJsonObject entry = obj({ { QStringLiteral("id"), QStringLiteral("e0") },
+                                  { QStringLiteral("name"), QStringLiteral("payload.bin") },
+                                  { QStringLiteral("data_b64"), QString::fromLatin1(data.toBase64()) } });
+        if (advertisedSize >= 0) {
+            entry.insert(QStringLiteral("size"), static_cast<double>(advertisedSize));
+        }
+        m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("host_lazy_offer") },
+                          { QStringLiteral("offer_id"), QString::fromLatin1(id) },
+                          { QStringLiteral("kind"), QStringLiteral("files") },
+                          { QStringLiteral("omit_file_sha"), omitSha },
+                          { QStringLiteral("entries"), QJsonArray{ entry } } }));
+        LazyClipboardOffer offer;
+        const QString offerId = QString::fromLatin1(id);
+        m_Events.waitFor([offerId](const ClientEvent& ev) {
+            return ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == offerId;
+        });
+        for (const ClientEvent& ev : m_Events.events()) {
+            if (ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == offerId) {
+                offer = ev.lazyOffer;
+            }
+        }
+        return offer;
+    };
+    auto fetch = [this](const LazyClipboardOffer& offer, const QString& stageDir) {
+        auto result = std::make_shared<LazyTransferResult>();
+        m_Sds->fetchLazyClipboardOffer(offer, stageDir, result);
+        const QString offerId = offer.offerId;
+        m_Events.waitFor([offerId](const ClientEvent& ev) {
+            return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == offerId;
+        });
+        return result;
+    };
+    const QString root = QFileInfo(m_Tmp->path()).canonicalFilePath();
+
+    // Missing X-SDS-File-Sha256 on the final chunk: refused, nothing staged.
+    const QByteArray data = SdsTest::randomBytes(2500);
+    const LazyClipboardOffer noSha = filesOffer("h_nosha", data, -1, true);
+    QCOMPARE(noSha.entries.size(), 1);
+    const QString noShaStage = root + QStringLiteral("/nosha-stage");
+    auto noShaRes = fetch(noSha, noShaStage);
+    QVERIFY(noShaRes->finished);
+    QVERIFY(!noShaRes->ok);
+    QVERIFY2(noShaRes->error.contains(QStringLiteral("SHA-256")), qPrintable(noShaRes->error));
+    QVERIFY(noShaRes->stagedPaths.isEmpty());
+    QVERIFY(QDir(noShaStage).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+
+    // The same bytes with the hash present are staged.
+    const LazyClipboardOffer withSha = filesOffer("h_sha", data, -1, false);
+    auto withShaRes = fetch(withSha, root + QStringLiteral("/sha-stage"));
+    QVERIFY(withShaRes->ok);
+    QCOMPARE(withShaRes->stagedPaths.size(), 1);
+    QCOMPARE(readFile(withShaRes->stagedPaths[0]), data);
+
+    // An offer that would leave less than 1 GiB free is refused before any request.
+    const qint64 avail = QStorageInfo(root).bytesAvailable();
+    QVERIFY(avail > 0);
+    const qint64 tooBig = avail - kClientMinFreeSpace + 256LL * 1024 * 1024;
+    if (tooBig <= 0 || tooBig > kClientFileMax) {
+        QSKIP("free space on the test volume is outside the range this check can exercise");
+    }
+    const LazyClipboardOffer big = filesOffer("h_big", SdsTest::randomBytes(16), tooBig, false);
+    QCOMPARE(big.entries.size(), 1);
+    QCOMPARE(big.entries[0].size, tooBig);
+    const QString bigStage = root + QStringLiteral("/big-stage");
+    auto bigRes = fetch(big, bigStage);
+    QVERIFY(bigRes->finished);
+    QVERIFY(!bigRes->ok);
+    QVERIFY2(bigRes->error.contains(QStringLiteral("disk space")), qPrintable(bigRes->error));
+    QVERIFY(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_big/")).isEmpty());
+    QVERIFY(QDir(bigStage).entryList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+}
+
+void TestSdsClient::inFlightTransfersShareTheFreeSpaceFloor()
+{
+    // Re-review: an outbox download and staged lazy clipboard files that each fit on their own
+    // must not together push the disk below the 1 GiB floor. Each check counts what the other
+    // in-flight transfer still has to write.
+    m_Host->config(obj({ { QStringLiteral("limits"), obj({ { QStringLiteral("chunk_max"), 1024 },
+                                                           { QStringLiteral("file_max"), static_cast<double>(kClientFileMax) } }) } }));
+    startClient(false, 2, true);
+    QVERIFY(waitReady());
+
+    const QString root = QFileInfo(m_Tmp->path()).canonicalFilePath();
+    const qint64 avail = QStorageInfo(root).bytesAvailable();
+    // Each alone leaves >= floor + margin free; together they leave floor - margin. The volume
+    // is shared with other processes, so the margin is as wide as the free space allows: free
+    // space may move by up to `margin` during the test without changing either outcome.
+    const qint64 room = avail - kClientMinFreeSpace;
+    qint64 margin = std::max<qint64>(256LL * 1024 * 1024, room / 4);
+    if (room - margin > kClientFileMax) {
+        margin = room - kClientFileMax;
+    }
+    const qint64 big = room - margin;
+    const qint64 small = 2 * margin;
+    if (big <= small || big > kClientFileMax) {
+        QSKIP("free space on the test volume is outside the range this check can exercise");
+    }
+
+    auto lazyFilesOffer = [this](const char* id, qint64 advertisedSize) {
+        m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("host_lazy_offer") },
+                          { QStringLiteral("offer_id"), QString::fromLatin1(id) },
+                          { QStringLiteral("kind"), QStringLiteral("files") },
+                          { QStringLiteral("entries"), QJsonArray{
+                              obj({ { QStringLiteral("id"), QStringLiteral("e0") },
+                                    { QStringLiteral("name"), QStringLiteral("staged.bin") },
+                                    { QStringLiteral("data_b64"), QString::fromLatin1(SdsTest::randomBytes(16).toBase64()) },
+                                    { QStringLiteral("size"), static_cast<double>(advertisedSize) } }) } } }));
+        const QString offerId = QString::fromLatin1(id);
+        LazyClipboardOffer offer;
+        m_Events.waitFor([offerId](const ClientEvent& ev) {
+            return ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == offerId;
+        });
+        for (const ClientEvent& ev : m_Events.events()) {
+            if (ev.type == ClientEvent::LazyClipboardOfferReceived && ev.lazyOffer.offerId == offerId) {
+                offer = ev.lazyOffer;
+            }
+        }
+        return offer;
+    };
+
+    // 1) An outbox download of `big` is in flight (its first range is held by the host) ...
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("delay") },
+                        { QStringLiteral("method"), QStringLiteral("GET") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/files/outbox/") },
+                        { QStringLiteral("ms"), 4000 } }));
+    m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("outbox_add") },
+                      { QStringLiteral("name"), QStringLiteral("big-download.bin") },
+                      { QStringLiteral("data_b64"), QString::fromLatin1(SdsTest::randomBytes(16).toBase64()) },
+                      { QStringLiteral("size_override"), static_cast<double>(big) },
+                      { QStringLiteral("announce"), false } }));
+    m_Sds->downloadOutboxNow();
+    QVERIFY(QTest::qWaitFor([this]() {
+        return !requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/files/outbox/")).isEmpty();
+    }, 20000));
+
+    // ... so staging `small` lazy clipboard bytes is refused before any request.
+    const LazyClipboardOffer smallOffer = lazyFilesOffer("h_floor_small", small);
+    QCOMPARE(smallOffer.entries.size(), 1);
+    auto smallRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(smallOffer, root + QStringLiteral("/floor-stage-1"), smallRes);
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::LazyClipboardFinished && ev.offerId == QLatin1String("h_floor_small");
+    }));
+    QVERIFY(smallRes->finished);
+    QVERIFY(!smallRes->ok);
+    QVERIFY2(smallRes->error.contains(QStringLiteral("disk space")), qPrintable(smallRes->error));
+    QVERIFY(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_floor_small/")).isEmpty());
+
+    // The held download then fails (the host's bytes do not match its listing), freeing its share.
+    QVERIFY(m_Events.waitFor(transfer(false, false), 20000));
+
+    // 2) The other way round: staged lazy files of `big` are in flight ...
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("delay") },
+                        { QStringLiteral("method"), QStringLiteral("GET") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/clipboard-offer/h_floor_big/") },
+                        { QStringLiteral("ms"), 4000 } }));
+    const LazyClipboardOffer bigOffer = lazyFilesOffer("h_floor_big", big);
+    QCOMPARE(bigOffer.entries.size(), 1);
+    auto bigRes = std::make_shared<LazyTransferResult>();
+    m_Sds->fetchLazyClipboardOffer(bigOffer, root + QStringLiteral("/floor-stage-2"), bigRes);
+    QVERIFY(QTest::qWaitFor([this]() {
+        return !requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/clipboard-offer/h_floor_big/")).isEmpty();
+    }, 20000));
+
+    // ... so an outbox download of `small` is refused before any range request.
+    m_Events.clear();
+    m_Host->cmd(obj({ { QStringLiteral("cmd"), QStringLiteral("outbox_add") },
+                      { QStringLiteral("name"), QStringLiteral("small-download.bin") },
+                      { QStringLiteral("data_b64"), QString::fromLatin1(SdsTest::randomBytes(16).toBase64()) },
+                      { QStringLiteral("size_override"), static_cast<double>(small) },
+                      { QStringLiteral("announce"), false } }));
+    const int rangesBefore = requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/files/outbox/")).size();
+    m_Sds->downloadOutboxNow();
+    // (The host still lists big-download.bin as well; it is refused for the same reason.)
+    QVERIFY(m_Events.waitFor(EventCollector::noticeContaining(
+        QStringLiteral("Not enough disk space to download small-download.bin"))));
+    QCOMPARE(requests(QStringLiteral("GET"), QStringLiteral("/sds/v1/files/outbox/")).size(), rangesBefore);
 }
 
 void TestSdsClient::unifiedDropsMultiFileAndFallback()

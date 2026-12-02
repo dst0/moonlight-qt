@@ -68,13 +68,10 @@ struct alignas(16) BufVideoParams
 
 QByteArray loadMetalShaderSource()
 {
-    QByteArray src = Path::readDataFile("sds_lossless.metal");
+    // Built-in copy only: a shader planted in a user-writable folder must never run.
+    QByteArray src = Path::readBuiltinDataFile(QStringLiteral("sds_lossless.metal"));
     if (!src.isEmpty()) {
         return src;
-    }
-    QFile resFile(QStringLiteral(":/data/sds_lossless.metal"));
-    if (resFile.open(QIODevice::ReadOnly)) {
-        return resFile.readAll();
     }
 #ifdef QT_TESTCASE_BUILDDIR
     QFile diskFile(QStringLiteral(QT_TESTCASE_BUILDDIR) + QStringLiteral("/../../moonlight-qt/app/shaders/sds_lossless.metal"));
@@ -482,7 +479,8 @@ struct LosslessMetalRenderer::Impl
             }
 
             sds::lossless::parsed_frame_t parsed;
-            if (!sds::lossless::parse_frame_packet(packet, len, parsed)) {
+            if (!sds::lossless::parse_frame_packet(packet, len, parsed) ||
+                parsed.header.width != hdr.width || parsed.header.height != hdr.height) {
                 outHashOk = false;
                 return false;
             }
@@ -717,6 +715,7 @@ bool LosslessMetalRenderer::initialize(SDL_Window* window,
     m_StreamHeight = height;
     m_EnableVsync = enableVsync;
     m_OverlayManager = overlayManager;
+    m_CpuDecoder.set_expected_size(width, height);
 
     m_Impl = new Impl();
     m_Impl->owner = this;
@@ -775,7 +774,8 @@ bool LosslessMetalRenderer::presentPacket(const std::uint8_t* packet,
                                           std::uint64_t& outDecodeUs,
                                           std::uint64_t& outHashUs)
 {
-    if (!m_Impl) {
+    if (!m_Impl || !matchesStreamSize(hdr, m_StreamWidth, m_StreamHeight)) {
+        outHashOk = false;
         return false;
     }
 

@@ -275,13 +275,8 @@ void SdsController::onHostLazyOfferDemanded(const QString& offerId)
     }
     m_HostDemandStarted = true;
 
-    qint64 totalBytes = 0;
-    for (const ClipboardEntryMeta& entry : std::as_const(m_HostLazyOffer.entries)) {
-        totalBytes += entry.size;
-    }
-    const qint64 maxMemImage = std::min(m_Caps.limits.clipboardImageMax, kClientImageMax);
-    const bool needsStageDir = (m_HostLazyOffer.kind == QLatin1String("files")) ||
-                               (m_HostLazyOffer.kind == QLatin1String("image") && totalBytes > maxMemImage);
+    // Host images are fetched into memory (bounded by the clipboard image cap) and never staged.
+    const bool needsStageDir = m_HostLazyOffer.kind == QLatin1String("files");
     m_HostLazyStageDir.clear();
     if (needsStageDir) {
         QString err;
@@ -427,6 +422,11 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
 
     case ClientEvent::LazyClipboardOfferReceived:
         if (!lazyClipboardActive() || !clipboardReadable() || !m_Caps.has(kPermFileDownload)) {
+            break;
+        }
+        if (ev.lazyOffer.kind == QLatin1String("image") &&
+                (ev.lazyOffer.entries.size() != 1 ||
+                 ev.lazyOffer.entries.first().size > std::min(m_Caps.limits.clipboardImageMax, kClientImageMax))) {
             break;
         }
         if (m_ActiveHostTransfer) {

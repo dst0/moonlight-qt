@@ -1,0 +1,6 @@
+<RCC>
+    <!-- Embedded probe for Path::readBuiltinDataFile(): it must win over planted on-disk copies -->
+    <qresource prefix="/data">
+        <file alias="sds_builtin_probe.txt">testdata/sds_builtin_probe.txt</file>
+    </qresource>
+</RCC>

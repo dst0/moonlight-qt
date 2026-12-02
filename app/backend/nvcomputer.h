@@ -66,6 +66,25 @@ public:
     static bool
     isValidUuid(const QString& uuid);
 
+    // Host names come from the host (serverinfo) and are shown in the UI. Removes markup
+    // characters ('<', '>', '&'), control and invisible format characters (including bidi
+    // overrides), collapses whitespace and caps the length at kMaxHostNameLength.
+    static QString
+    sanitizeHostName(const QString& name);
+
+    // The same rules for any other host-supplied string that reaches the UI (GPU adapter
+    // names, app names), with its own length cap.
+    static QString
+    sanitizeHostString(const QString& value, int maxLength);
+
+    // Host feature/encoder tokens: lower-case [a-z0-9_.-], 1..32 characters; anything else
+    // is dropped.
+    static bool
+    isSafeHostToken(const QString& token);
+
+    static constexpr int kMaxHostNameLength = 64;
+    static constexpr int kMaxHostLabelLength = 128;
+
     void
     setRemoteAddress(QHostAddress);
 

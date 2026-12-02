@@ -210,6 +210,7 @@ private slots:
     void nativeFilesStalePublicationAndStop();
     void nativeFilePermissionConjunction();
     void lazyClipboardHostAndClientFlow();
+    void lazyHostImageIsCappedAndNeverStaged();
     void multiFileCoordinateDropAndMapping();
     void pickerFilesUploadToInbox();
 
@@ -657,6 +658,41 @@ void TestController::lazyClipboardHostAndClientFlow()
     deliver(pullEv, 1600);
     QCOMPARE(m_Client->fulfilledOffers.size(), 1);
     QCOMPARE(m_Client->fulfilledOffers[0].offerId, localId);
+}
+
+void TestController::lazyHostImageIsCappedAndNeverStaged()
+{
+    // Security review finding 1: host image offers above min(clipboard_image_max, 64 MiB)
+    // never reach the pasteboard, and an accepted image is fetched without a stage directory.
+    make(true, true, QString(), true);
+    m_Ctl->start(1000);
+    Capabilities c = caps({ kPermClipboardRead, kPermClipboardWrite, kPermFileUpload, kPermFileDownload });
+    c.features.insert(QStringLiteral("lazy_clipboard"));
+    c.limits.clipboardImageMax = 4096;
+    deliver(ready(c, false));
+
+    auto imageOffer = [](const QString& id, qint64 size) {
+        ClientEvent ev;
+        ev.type = ClientEvent::LazyClipboardOfferReceived;
+        ev.lazyOffer.offerId = id;
+        ev.lazyOffer.kind = QStringLiteral("image");
+        ev.lazyOffer.mime = QStringLiteral("image/png");
+        ev.lazyOffer.fromHost = true;
+        ev.lazyOffer.entries.append({QStringLiteral("img0"), QStringLiteral("clipboard.png"), size, QString()});
+        return ev;
+    };
+
+    deliver(imageOffer(QStringLiteral("host_big"), 4097), 1100);
+    deliver(imageOffer(QStringLiteral("host_huge"), 8LL * 1024 * 1024 * 1024), 1150);
+    QVERIFY(m_Clip->writtenOffers.isEmpty());
+
+    deliver(imageOffer(QStringLiteral("host_img"), 4096), 1200);
+    QCOMPARE(m_Clip->writtenOffers.size(), 1);
+    QVERIFY(m_Clip->lastDemandCb);
+    m_Clip->lastDemandCb(QStringLiteral("host_img"));
+    QCOMPARE(m_Client->fetchedOffers.size(), 1);
+    QCOMPARE(m_Client->fetchedOffers[0].first.offerId, QStringLiteral("host_img"));
+    QVERIFY(m_Client->fetchedOffers[0].second.isEmpty());
 }
 
 void TestController::multiFileCoordinateDropAndMapping()
