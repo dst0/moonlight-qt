@@ -754,6 +754,13 @@ bool Session::initialize(QQuickWindow* qtWindow)
         // https://github.com/moonlight-stream/moonlight-qt/issues/1211
         // https://github.com/moonlight-stream/moonlight-qt/issues/1218
         SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, shouldUseFullScreenSpaces ? "1" : "0");
+
+        // Under sdl2-compat / SDL3, programmatic Fullscreen Spaces otherwise call
+        // [NSMenu setMenuBarVisible:NO] on key-window focus, forcing global AllHidden
+        // presentation across non-fullscreen displays and triggering MenuBarAgent focus
+        // oscillation on multi-monitor setups. Let macOS Fullscreen Spaces manage per-space
+        // menu bar auto-hide natively instead.
+        SDL_SetHint("SDL_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY", shouldUseFullScreenSpaces ? "1" : "0");
     }
 #endif
 

@@ -327,6 +327,14 @@ private slots:
             QVERIFY2(!pro.contains(QString::fromLatin1(removed), Qt::CaseInsensitive), removed);
         }
     }
+
+    void macFullscreenSpacesPairsMenuVisibilityHint()
+    {
+        QString sessionCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/streaming/session.cpp")));
+        QVERIFY(!sessionCpp.isEmpty());
+        QVERIFY(sessionCpp.contains(QStringLiteral("SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES")));
+        QVERIFY(sessionCpp.contains(QStringLiteral("\"SDL_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY\"")));
+    }
 };
 
 int runSourcePolicyTests(int argc, char** argv)
