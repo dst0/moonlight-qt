@@ -2,8 +2,12 @@
 
 #include "streaming/video/lossless_codec.h"
 #include "streaming/video/lossless_hash.h"
+#include "streaming/video/lossless_metal.h"
 #include "streaming/video/lossless_render_slots.h"
 #include "test_metal_lossless.h"
+
+#include <QAtomicInt>
+QAtomicInt g_AsyncLoggingEnabled;
 
 #define SDS_LOSSLESS_NO_BOOST_LOG 1
 #include "../../../sunshine/src/sds/lossless_gpu_metal.mm"
@@ -491,6 +495,100 @@ private slots:
         sds::lossless::frame_header_t dh {};
         bool hOk = false;
         QVERIFY(!gpuDec.decode(dPkt, finalOut, dh, hOk));
+    }
+
+    void metalDecodeThroughputBench()
+    {
+        auto stampCursor = [](std::vector<std::uint8_t>& buf, int w, int cx, int cy, std::uint8_t v) {
+            for (int y = cy; y < cy + 24; ++y) {
+                for (int x = cx; x < cx + 24; ++x) {
+                    const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4u;
+                    buf[idx + 0] = static_cast<std::uint8_t>(v + (x & 15));
+                    buf[idx + 1] = static_cast<std::uint8_t>(v ^ (y & 15));
+                    buf[idx + 2] = static_cast<std::uint8_t>((v + x + y) & 0xFF);
+                    buf[idx + 3] = 255;
+                }
+            }
+        };
+
+        auto medianMs = [](std::vector<double>& s) -> double {
+            std::sort(s.begin(), s.end());
+            return s[s.size() / 2];
+        };
+
+        struct BenchCase {
+            const char* label;
+            int w;
+            int h;
+            int seed;
+        };
+        const std::array<BenchCase, 2> cases {{
+            {"1080p", 1920, 1080, 31},
+            {"4K", 3840, 2160, 47},
+        }};
+
+        for (const auto& c : cases) {
+            const int stride = c.w * 4;
+            std::vector<std::uint8_t> kfFrame = makeRichDesktopBgra(c.w, c.h, c.seed);
+            std::vector<std::uint8_t> kfPkt;
+            sds::lossless::cpu_encoder_t enc(4);
+            QVERIFY(enc.encode_frame(kfFrame.data(), stride, c.w, c.h, 1, 1000,
+                                     sds::lossless::hash_algo_e::crc32c, true, kfPkt));
+
+            std::vector<std::uint8_t> deltaFrame = kfFrame;
+            stampCursor(deltaFrame, c.w, 256, 256, 99);
+            std::vector<std::uint8_t> deltaPkt;
+            QVERIFY(enc.encode_frame(deltaFrame.data(), stride, c.w, c.h, 2, 17666,
+                                     sds::lossless::hash_algo_e::crc32c, false, deltaPkt));
+
+            std::vector<std::vector<std::uint8_t>> deltaBurst(10);
+            for (int i = 0; i < 10; ++i) {
+                deltaFrame = kfFrame;
+                stampCursor(deltaFrame, c.w, 256 + i * 32, 256, static_cast<std::uint8_t>(110 + i));
+                QVERIFY(enc.encode_frame(deltaFrame.data(), stride, c.w, c.h, static_cast<std::uint64_t>(3 + i),
+                                         static_cast<std::uint64_t>((3 + i) * 16666),
+                                         sds::lossless::hash_algo_e::crc32c, false, deltaBurst[i]));
+            }
+
+            std::vector<const std::vector<std::uint8_t>*> kfOnly { &kfPkt };
+            std::vector<const std::vector<std::uint8_t>*> kfPlusOne { &kfPkt, &deltaPkt };
+            std::vector<const std::vector<std::uint8_t>*> kfPlusBurst { &kfPkt, &deltaPkt };
+            for (const auto& p : deltaBurst) {
+                kfPlusBurst.push_back(&p);
+            }
+
+            // Warmup Metal shader cache
+            {
+                std::vector<std::uint8_t> out;
+                int ow = 0, oh = 0;
+                std::vector<std::uint32_t> crcs;
+                QVERIFY(LosslessMetalRenderer::runHeadlessGpuDecodeSelfTest(kfOnly, out, ow, oh, crcs));
+            }
+
+            auto benchSeq = [&](const std::vector<const std::vector<std::uint8_t>*>& seq, double& outMs) {
+                std::vector<double> times;
+                for (int i = 0; i < 5; ++i) {
+                    std::vector<std::uint8_t> out;
+                    int ow = 0, oh = 0;
+                    std::vector<std::uint32_t> crcs;
+                    QElapsedTimer t;
+                    t.start();
+                    QVERIFY(LosslessMetalRenderer::runHeadlessGpuDecodeSelfTest(seq, out, ow, oh, crcs));
+                    times.push_back(static_cast<double>(t.nsecsElapsed()) / 1e6);
+                    QCOMPARE(ow, c.w);
+                    QCOMPARE(oh, c.h);
+                }
+                outMs = medianMs(times);
+            };
+
+            double kfMs = 0.0, kfDeltaMs = 0.0, kfBurstMs = 0.0;
+            benchSeq(kfOnly, kfMs);
+            benchSeq(kfPlusOne, kfDeltaMs);
+            benchSeq(kfPlusBurst, kfBurstMs);
+            const double perDeltaMs = (kfBurstMs - kfDeltaMs) / 10.0;
+            qInfo("[MetalDecodeBench] %s: keyframe=%.2f ms, kf+1delta=%.2f ms, kf+11deltas=%.2f ms (marginal delta=%.2f ms/frame)",
+                  c.label, kfMs, kfDeltaMs, kfBurstMs, perDeltaMs);
+        }
     }
 };
 

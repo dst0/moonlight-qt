@@ -3,7 +3,6 @@
 #include "lossless_hash.h"
 #include "lossless_render_slots.h"
 #include "path.h"
-#include "streaming/session.h"
 #include "streaming/streamutils.h"
 
 #import <Cocoa/Cocoa.h>
@@ -75,6 +74,19 @@ QByteArray loadMetalShaderSource()
         return diskFile.readAll();
     }
 #endif
+#ifdef QT_TESTCASE_SOURCEDIR
+    QFile srcFile(QStringLiteral(QT_TESTCASE_SOURCEDIR) + QStringLiteral("/../../app/shaders/sds_lossless.metal"));
+    if (srcFile.open(QIODevice::ReadOnly)) {
+        return srcFile.readAll();
+    }
+#endif
+    const QString srcRoot = qEnvironmentVariable("SDS_SOURCE_ROOT");
+    if (!srcRoot.isEmpty()) {
+        QFile envFile(srcRoot + QStringLiteral("/app/shaders/sds_lossless.metal"));
+        if (envFile.open(QIODevice::ReadOnly)) {
+            return envFile.readAll();
+        }
+    }
     return {};
 }
 

@@ -917,6 +917,228 @@ private slots:
         QVERIFY(ackedArgs.size() >= 2);
         QCOMPARE(ackedArgs[1], 42u);
     }
+
+    void cpuEncoderBench()
+    {
+        auto makePatternBgra = [](int w, int h, int seed) {
+            std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+            uint32_t rng = static_cast<uint32_t>(seed * 2654435761u + 17u);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+                    if ((x / 32 + y / 32) % 3 == 0) {
+                        buf[idx + 0] = 40;
+                        buf[idx + 1] = 80;
+                        buf[idx + 2] = 120;
+                    } else if ((x / 32) % 2 == 0) {
+                        const bool fg = ((x + y) % 4) == 0;
+                        buf[idx + 0] = fg ? 240 : 12;
+                        buf[idx + 1] = fg ? 240 : 14;
+                        buf[idx + 2] = fg ? 240 : 18;
+                    } else {
+                        rng = rng * 1664525u + 1013904223u;
+                        buf[idx + 0] = static_cast<uint8_t>(rng >> 24);
+                        buf[idx + 1] = static_cast<uint8_t>(rng >> 16);
+                        buf[idx + 2] = static_cast<uint8_t>(rng >> 8);
+                    }
+                    buf[idx + 3] = static_cast<uint8_t>((x ^ y ^ seed) & 0xFF);
+                }
+            }
+            return buf;
+        };
+
+        auto stampBlock = [](std::vector<uint8_t>& buf, int w, int bx, int by, int bw, int bh, uint8_t v) {
+            const int stride = w * 4;
+            for (int y = by; y < by + bh; ++y) {
+                uint8_t* row = buf.data() + static_cast<size_t>(y) * stride;
+                for (int x = bx; x < bx + bw; ++x) {
+                    row[x * 4 + 0] = static_cast<uint8_t>(v + (x & 31));
+                    row[x * 4 + 1] = static_cast<uint8_t>(v ^ (y & 31));
+                    row[x * 4 + 2] = static_cast<uint8_t>((v + x + y) & 0xFF);
+                    row[x * 4 + 3] = 255;
+                }
+            }
+        };
+
+        auto medianMs = [](std::vector<double>& s) -> double {
+            std::sort(s.begin(), s.end());
+            return s[s.size() / 2];
+        };
+
+        struct BenchRes {
+            const char* label;
+            int w;
+            int h;
+            int timed;
+        };
+        const std::array<BenchRes, 2> resolutions {{
+            {"1080p", 1920, 1080, 7},
+            {"4K", 3840, 2160, 5},
+        }};
+
+        for (const auto& res : resolutions) {
+            const int w = res.w;
+            const int h = res.h;
+            const int stride = w * 4;
+            const int kWarmup = 2;
+            const int kTotal = kWarmup + res.timed;
+
+            const auto base = makePatternBgra(w, h, 11);
+            const auto alt = makePatternBgra(w, h, 37);
+
+            auto scrolled = base;
+            for (int y = 0; y < h - 40; ++y) {
+                std::memcpy(
+                    scrolled.data() + static_cast<size_t>(y) * stride,
+                    base.data() + static_cast<size_t>(y + 40) * stride,
+                    static_cast<size_t>(stride)
+                );
+            }
+            stampBlock(scrolled, w, 0, h - 40, w, 40, 77);
+
+            sds::lossless::cpu_encoder_t enc(0);
+            sds::lossless::cpu_decoder_t dec(0);
+            uint64_t fid = 1;
+
+            auto verifyAllPackets = [&](const std::vector<std::vector<uint8_t>>& pkts,
+                                        const std::vector<uint8_t>& expectedFinal) {
+                for (const auto& p : pkts) {
+                    sds::lossless::decode_stats_t dstats {};
+                    QVERIFY(dec.decode_frame(p.data(), p.size(), true, nullptr, &dstats));
+                    QVERIFY(dstats.hash_verified);
+                    QVERIFY(dstats.hash_matched);
+                }
+                const uint8_t* out = dec.current_bgra();
+                QVERIFY(out != nullptr);
+                for (int y = 0; y < h; y += 29) {
+                    const uint8_t* ro = out + static_cast<size_t>(y) * dec.stride();
+                    const uint8_t* re = expectedFinal.data() + static_cast<size_t>(y) * stride;
+                    for (int x = 0; x < w; x += 23) {
+                        QCOMPARE(ro[x * 4 + 0], re[x * 4 + 0]);
+                        QCOMPARE(ro[x * 4 + 1], re[x * 4 + 1]);
+                        QCOMPARE(ro[x * 4 + 2], re[x * 4 + 2]);
+                    }
+                }
+            };
+
+            // 1) Keyframe
+            std::vector<double> kfTimes;
+            std::vector<std::vector<uint8_t>> pkts(kTotal);
+            for (int i = 0; i < kTotal; ++i) {
+                const uint64_t id = fid++;
+                QElapsedTimer t;
+                t.start();
+                QVERIFY(enc.encode_frame(base.data(), stride, w, h, id, id * 16666,
+                                         sds::lossless::hash_algo_e::crc32c, true, pkts[i], nullptr));
+                const double ms = static_cast<double>(t.nsecsElapsed()) / 1e6;
+                if (i >= kWarmup) kfTimes.push_back(ms);
+            }
+            verifyAllPackets(pkts, base);
+
+            // 2) Static frame
+            std::vector<double> staticTimes;
+            for (int i = 0; i < kTotal; ++i) {
+                const uint64_t id = fid++;
+                QElapsedTimer t;
+                t.start();
+                QVERIFY(enc.encode_frame(base.data(), stride, w, h, id, id * 16666,
+                                         sds::lossless::hash_algo_e::crc32c, false, pkts[i], nullptr));
+                const double ms = static_cast<double>(t.nsecsElapsed()) / 1e6;
+                if (i >= kWarmup) staticTimes.push_back(ms);
+            }
+            verifyAllPackets(pkts, base);
+
+            // 3) Cursor-only (24x24 moving each iteration)
+            std::vector<double> cursorTimes;
+            std::vector<uint8_t> work = base;
+            for (int i = 0; i < kTotal; ++i) {
+                work = base;
+                const int cx = 128 + ((i * 64) % 512);
+                const int cy = 120 + ((i * 64) % 512);
+                stampBlock(work, w, cx, cy, 24, 24, static_cast<uint8_t>(50 + i));
+                const uint64_t id = fid++;
+                QElapsedTimer t;
+                t.start();
+                QVERIFY(enc.encode_frame(work.data(), stride, w, h, id, id * 16666,
+                                         sds::lossless::hash_algo_e::crc32c, false, pkts[i], nullptr));
+                const double ms = static_cast<double>(t.nsecsElapsed()) / 1e6;
+                if (i >= kWarmup) cursorTimes.push_back(ms);
+            }
+            verifyAllPackets(pkts, work);
+
+            // Re-sync to base before 64-tile block
+            {
+                std::vector<uint8_t> syncPkt;
+                const uint64_t id = fid++;
+                QVERIFY(enc.encode_frame(base.data(), stride, w, h, id, id * 16666,
+                                         sds::lossless::hash_algo_e::crc32c, true, syncPkt, nullptr));
+                QVERIFY(dec.decode_frame(syncPkt.data(), syncPkt.size(), true, nullptr, nullptr));
+            }
+
+            // 4) 64-tile block (256x256 at 256,256)
+            std::vector<double> block64Times;
+            for (int i = 0; i < kTotal; ++i) {
+                work = base;
+                stampBlock(work, w, 256, 256, 256, 256, static_cast<uint8_t>(100 + i));
+                const uint64_t id = fid++;
+                QElapsedTimer t;
+                t.start();
+                QVERIFY(enc.encode_frame(work.data(), stride, w, h, id, id * 16666,
+                                         sds::lossless::hash_algo_e::crc32c, false, pkts[i], nullptr));
+                const double ms = static_cast<double>(t.nsecsElapsed()) / 1e6;
+                if (i >= kWarmup) block64Times.push_back(ms);
+            }
+            verifyAllPackets(pkts, work);
+
+            // 5) Full-screen change (alternating alt <-> base)
+            std::vector<double> fullTimes;
+            const std::vector<uint8_t>* lastFull = &base;
+            for (int i = 0; i < kTotal; ++i) {
+                lastFull = (i % 2 == 0) ? &alt : &base;
+                const uint64_t id = fid++;
+                QElapsedTimer t;
+                t.start();
+                QVERIFY(enc.encode_frame(lastFull->data(), stride, w, h, id, id * 16666,
+                                         sds::lossless::hash_algo_e::crc32c, false, pkts[i], nullptr));
+                const double ms = static_cast<double>(t.nsecsElapsed()) / 1e6;
+                if (i >= kWarmup) fullTimes.push_back(ms);
+            }
+            verifyAllPackets(pkts, *lastFull);
+
+            // Re-sync to base before scroll
+            {
+                std::vector<uint8_t> syncPkt;
+                const uint64_t id = fid++;
+                QVERIFY(enc.encode_frame(base.data(), stride, w, h, id, id * 16666,
+                                         sds::lossless::hash_algo_e::crc32c, true, syncPkt, nullptr));
+                QVERIFY(dec.decode_frame(syncPkt.data(), syncPkt.size(), true, nullptr, nullptr));
+            }
+
+            // 6) 40-row scroll alternating with base
+            std::vector<double> scrollTimes;
+            const std::vector<uint8_t>* lastScroll = &base;
+            for (int i = 0; i < kTotal; ++i) {
+                lastScroll = (i % 2 == 0) ? &scrolled : &base;
+                const uint64_t id = fid++;
+                QElapsedTimer t;
+                t.start();
+                QVERIFY(enc.encode_frame(lastScroll->data(), stride, w, h, id, id * 16666,
+                                         sds::lossless::hash_algo_e::crc32c, false, pkts[i], nullptr));
+                const double ms = static_cast<double>(t.nsecsElapsed()) / 1e6;
+                if (i >= kWarmup) scrollTimes.push_back(ms);
+            }
+            verifyAllPackets(pkts, *lastScroll);
+
+            qInfo("[CpuEncodeBench] %s: keyframe=%.2f ms | static=%.2f ms | cursor2t=%.2f ms | block64t=%.2f ms | full=%.2f ms | scroll40=%.2f ms",
+                  res.label,
+                  medianMs(kfTimes),
+                  medianMs(staticTimes),
+                  medianMs(cursorTimes),
+                  medianMs(block64Times),
+                  medianMs(fullTimes),
+                  medianMs(scrollTimes));
+        }
+    }
 };
 
 int runLosslessCodecTests(int argc, char** argv)

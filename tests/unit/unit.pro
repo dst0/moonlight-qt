@@ -68,17 +68,26 @@ HEADERS += \
     $$APP_DIR/streaming/video/packed444.h
 
 macx {
+    PKGCONFIG += SDL2_ttf
     HEADERS += \
         test_metal_lossless.h \
         test_metal_refinement.h \
-        test_metal_ycocgr.h
+        test_metal_ycocgr.h \
+        $$APP_DIR/streaming/streamutils.h \
+        $$APP_DIR/streaming/video/lossless_metal.h \
+        $$APP_DIR/streaming/video/lossless_render_slots.h \
+        $$APP_DIR/streaming/video/lossless_renderer.h \
+        $$APP_DIR/streaming/video/overlaymanager.h
     SOURCES += \
         tst_keychain.cpp \
         test_metal_lossless.mm \
         test_metal_refinement.mm \
         test_metal_ycocgr.mm \
-        $$APP_DIR/backend/keychain_mac.cpp
-    LIBS += -framework Security -framework CoreFoundation -framework Metal -framework Foundation
+        $$APP_DIR/backend/keychain_mac.cpp \
+        $$APP_DIR/streaming/streamutils.cpp \
+        $$APP_DIR/streaming/video/lossless_metal.mm \
+        $$APP_DIR/streaming/video/overlaymanager.cpp
+    LIBS += -framework Security -framework CoreFoundation -framework Metal -framework Foundation -framework Cocoa -framework QuartzCore -framework CoreGraphics
 }
 linux:!android {
     HEADERS += test_vulkan_lossless.h
