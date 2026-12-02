@@ -202,6 +202,12 @@ check_run() { # <label> <exit status>
         echo "error: [$label] the main QML window did not load" >&2
         fail=1
     fi
+    # Every bundled QML page compiled, including the ones only created once a stream starts
+    # (StreamSegue.qml imports QtQuick.Dialogs for the file picker)
+    if ! grep -qE "SDS startup smoke test: compiled QML pages: [1-9][0-9]*" "$LOG"; then
+        echo "error: [$label] the bundled QML pages were not compiled" >&2
+        fail=1
+    fi
     if (( status != 0 )); then
         echo "error: [$label] the app exited with status $status" >&2
         fail=1

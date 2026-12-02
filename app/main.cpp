@@ -1,7 +1,9 @@
 #include <QGuiApplication>
 #include <stdexcept>
 #include <QStyleHints>
+#include <QDirIterator>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
 #include <QIcon>
 #include <QPainter>
@@ -1134,6 +1136,22 @@ int main(int argc, char *argv[])
         // where settings and the Keychain identity are isolated from the user's real ones.
         if (portableMode && qEnvironmentVariableIsSet("SDS_STARTUP_SMOKE_TEST")) {
             qInfo() << "SDS startup smoke test: main window loaded";
+            // Pages created later (e.g. StreamSegue.qml with its QtQuick.Dialogs file picker,
+            // created only when a stream starts) must resolve every import inside the bundle too.
+            // Compiling a component resolves its imports without instantiating it.
+            int compiledPages = 0;
+            QDirIterator pages(QStringLiteral(":/gui"), {QStringLiteral("*.qml")}, QDir::Files);
+            while (pages.hasNext()) {
+                const QUrl url(QStringLiteral("qrc") + pages.next());
+                QQmlComponent component(&engine, url);
+                if (component.isError()) {
+                    qWarning().noquote() << "SDS startup smoke test: failed to load component" << url.toString()
+                                         << component.errorString();
+                } else {
+                    ++compiledPages;
+                }
+            }
+            qInfo() << "SDS startup smoke test: compiled QML pages:" << compiledPages;
             QTimer::singleShot(3000, &app, [] {
                 qInfo() << "SDS startup smoke test: quitting";
                 QCoreApplication::quit();
