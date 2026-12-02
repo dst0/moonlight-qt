@@ -19,14 +19,18 @@ extern char** environ;
 #endif
 #ifdef Q_OS_DARWIN
 #include <mach-o/dyld.h>
+#include <climits>
+#include <cstdlib>
 #endif
 
 namespace {
 
 // Variables that point a library at code, plugins or code-selecting configuration.
 const char* const kScrubbed[] = {
-    // Qt: plugin and QML import search paths, plugins chosen by name, style and font folders
-    "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_PLATFORMTHEME",
+    // Qt: plugin and QML import search paths, plugins chosen by name, style and font folders,
+    // the Vulkan loader library and the scene graph backend that would load it
+    "QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_PLATFORMTHEME", "QT_VULKAN_LIB",
+    "QSG_RHI_BACKEND", "QT_OPENGL",
     "QT_QPA_GENERIC_PLUGINS", "QT_QPA_FONTDIR", "QT_STYLE_OVERRIDE", "QT_IM_MODULE",
     "QT_IM_MODULES", "QT_QUICK_BACKEND", "QMLSCENE_DEVICE", "QT_QUICK_CONTROLS_STYLE",
     "QT_QUICK_CONTROLS_STYLE_PATH", "QT_QUICK_CONTROLS_CONF", "QML_IMPORT_PATH",
@@ -74,6 +78,37 @@ bool isScrubbed(const std::string& name)
 }
 
 } // namespace
+
+bool StartupHardening::isMacBundleExecutablePath(const QString& executablePath)
+{
+    const QFileInfo exe(executablePath);
+    const QDir macOs = exe.dir();
+    QDir contents = macOs;
+    if (executablePath.isEmpty() || macOs.dirName() != QLatin1String("MacOS") || !contents.cdUp() ||
+            contents.dirName() != QLatin1String("Contents")) {
+        return false;
+    }
+    QDir bundle = contents;
+    if (!bundle.cdUp() || !bundle.dirName().endsWith(QLatin1String(".app"))) {
+        return false;
+    }
+    return QFileInfo(contents.absoluteFilePath(QStringLiteral("Info.plist"))).isFile();
+}
+
+bool StartupHardening::runningFromMacBundle()
+{
+#ifdef Q_OS_DARWIN
+    char path[PATH_MAX];
+    char resolved[PATH_MAX];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0 || realpath(path, resolved) == nullptr) {
+        return false;
+    }
+    return isMacBundleExecutablePath(QString::fromUtf8(resolved));
+#else
+    return false;
+#endif
+}
 
 bool StartupHardening::isScrubbedVariable(const QString& name)
 {
@@ -163,12 +198,9 @@ QString StartupHardening::restrictLibraryPaths(const QString& pluginsDir)
 {
     QString dir = pluginsDir;
 #ifdef Q_OS_DARWIN
-    if (dir.isEmpty() && QCoreApplication::instance() != nullptr) {
-        const QDir macOs(QCoreApplication::applicationDirPath());
-        if (macOs.dirName() == QLatin1String("MacOS") &&
-                QFileInfo(macOs.absoluteFilePath(QStringLiteral("../Info.plist"))).isFile()) {
-            dir = macOs.absoluteFilePath(QStringLiteral("../PlugIns"));
-        }
+    if (dir.isEmpty() && QCoreApplication::instance() != nullptr &&
+            isMacBundleExecutablePath(QCoreApplication::applicationFilePath())) {
+        dir = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(QStringLiteral("../PlugIns"));
     }
 #endif
     if (dir.isEmpty()) {

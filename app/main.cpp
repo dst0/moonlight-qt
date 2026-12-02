@@ -7,6 +7,8 @@
 #include <QPainter>
 #include <QQuickImageProvider>
 #include <QQuickStyle>
+#include <QQuickWindow>
+#include <QSGRendererInterface>
 #include <QMutex>
 #include <QtDebug>
 #include <QNetworkProxyFactory>
@@ -429,10 +431,16 @@ void configureSignalHandlers()
 
 int main(int argc, char *argv[])
 {
-    // Before Qt, SDL or OpenSSL do anything: drop environment variables that could make them
-    // load foreign code, and stop every libcrypto from ever reading an OpenSSL config file.
-    StartupHardening::scrubEnvironment();
-    StartupHardening::lockDownOpenSsl();
+#ifdef Q_OS_DARWIN
+    // The bundle launcher (Contents/MacOS/Moonlight) already started this binary with an
+    // allowlisted environment. Second layer, macOS bundle only, before Qt, SDL or OpenSSL do
+    // anything: drop environment variables that could make them load foreign code, and stop
+    // every libcrypto from ever reading an OpenSSL config file.
+    if (StartupHardening::runningFromMacBundle()) {
+        StartupHardening::scrubEnvironment();
+        StartupHardening::lockDownOpenSsl();
+    }
+#endif
 
     SDL_SetMainReady();
 
@@ -462,6 +470,13 @@ int main(int argc, char *argv[])
 
     // Never load QML bytecode from a user-writable cache folder (see QmlNetworkPolicy)
     QmlNetworkPolicy::disableDiskCache();
+    // No on-disk shader cache either
+    QCoreApplication::setAttribute(Qt::AA_DisableShaderDiskCache);
+#ifdef Q_OS_DARWIN
+    // Qt Quick always renders with Metal on macOS: no QSG_RHI_BACKEND choice can make it create
+    // a Vulkan instance (which would dlopen QT_VULKAN_LIB) or use OpenGL.
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::Metal);
+#endif
 
 #ifdef Q_OS_WIN32
     // Grab the original std handles before we potentially redirect them later
