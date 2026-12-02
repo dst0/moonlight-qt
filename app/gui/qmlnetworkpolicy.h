@@ -20,11 +20,14 @@ bool isAllowedUrl(const QUrl& url);
 // Installs the local-only factory on the engine. Call before loading any QML.
 void install(QQmlEngine& engine);
 
-// Turns the QML disk cache off for this process: compiled units are never read from or
-// written to disk. Qt validates a cached unit only by its URL and an MD5 of the QML source,
-// so another local app could plant bytecode in the cache folder and run it inside the app.
-// Clears QML_FORCE_DISK_CACHE (which would override the switch) and the cache path. Call
-// before the first QQmlEngine is created.
+// Turns Qt's on-disk code caches off for this process. QML: compiled units are never read
+// from or written to disk (Qt validates a cached unit only by its URL and an MD5 of the QML
+// source, so a planted unit would run inside the app); QML_FORCE_DISK_CACHE, which would
+// override the switch, and the cache path are cleared. Qt Quick: the automatic graphics
+// pipeline cache (qtpipelinecache-*/qqpc_metal, handed to Metal as a binary archive after
+// checking only the QRhi version, device name and OS version) is disabled, and the explicit
+// pipeline cache load/save files are cleared. Call before the first QQmlEngine or Qt Quick
+// window is created.
 void disableDiskCache();
 
 } // namespace QmlNetworkPolicy

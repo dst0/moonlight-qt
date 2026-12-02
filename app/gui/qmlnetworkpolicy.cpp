@@ -51,6 +51,10 @@ void QmlNetworkPolicy::disableDiskCache()
     qunsetenv("QML_DISK_CACHE");
     qunsetenv("QML_DISK_CACHE_PATH");
     qputenv("QML_DISABLE_DISK_CACHE", "1");
+
+    qunsetenv("QSG_RHI_PIPELINE_CACHE_LOAD");
+    qunsetenv("QSG_RHI_PIPELINE_CACHE_SAVE");
+    qputenv("QSG_RHI_DISABLE_DISK_CACHE", "1");
 }
 
 void QmlNetworkPolicy::install(QQmlEngine& engine)
