@@ -13,9 +13,13 @@
 #include <QQuickWindow>
 #include <QSGRendererInterface>
 #include <QSettings>
+#include <QCryptographicHash>
+#include <QProcess>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+
+#include <cstdio>
 
 #include <memory>
 
@@ -391,6 +395,75 @@ private slots:
         QMetaObject::invokeMethod(popup, "close");
     }
 
+    void plantedQmlCacheUnitIsNeverLoaded()
+    {
+        // Re-review 2: Qt accepts a cached QML unit if its URL and the MD5 of the QML source
+        // match, without checking the bytecode. Plant a unit compiled from other code for the
+        // same file and show that the client's policy never loads it (or any cache unit).
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString qmlFile = dir.filePath(QStringLiteral("probe.qml"));
+        const QString cacheDir = dir.filePath(QStringLiteral("qmlcache"));
+        QVERIFY(QDir().mkpath(cacheDir));
+        const QByteArray evilSource =
+            "import QtQml\nQtObject { property string marker: \"planted-code-ran\" }\n";
+        const QByteArray goodSource =
+            "import QtQml\nQtObject { property string marker: \"real-source-ran\" }\n";
+        auto writeSource = [&](const QByteArray& source) {
+            QFile f(qmlFile);
+            return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(source) == source.size();
+        };
+        auto runProbe = [&](bool policy) {
+            QProcess p;
+            p.start(QCoreApplication::applicationFilePath(),
+                    { QStringLiteral("--sds-qml-cache-probe"), qmlFile, cacheDir,
+                      policy ? QStringLiteral("policy") : QStringLiteral("plain") });
+            if (!p.waitForFinished(120000)) {
+                p.kill();
+                return QStringLiteral("timeout");
+            }
+            const QString out = QString::fromUtf8(p.readAllStandardOutput());
+            const qsizetype at = out.indexOf(QStringLiteral("MARKER="));
+            return at < 0 ? QStringLiteral("error: ") + QString::fromUtf8(p.readAllStandardError())
+                          : out.mid(at + 7).trimmed();
+        };
+        auto cacheUnits = [&]() {
+            return QDir(cacheDir).entryList({ QStringLiteral("*.qmlc") }, QDir::Files);
+        };
+
+        // With the policy nothing is ever written to the cache folder
+        QVERIFY(writeSource(evilSource));
+        QCOMPARE(runProbe(true), QStringLiteral("planted-code-ran"));
+        QVERIFY(cacheUnits().isEmpty());
+
+        // Without it Qt compiles a unit for the file; turn it into a plant for other source
+        QCOMPARE(runProbe(false), QStringLiteral("planted-code-ran"));
+        const QStringList units = cacheUnits();
+        QCOMPARE(units.size(), 1);
+        QFile unitFile(QDir(cacheDir).filePath(units.first()));
+        QVERIFY(unitFile.open(QIODevice::ReadWrite));
+        QByteArray unit = unitFile.readAll();
+        const QByteArray evilMd5 = QCryptographicHash::hash(evilSource, QCryptographicHash::Md5);
+        const qsizetype at = unit.indexOf(evilMd5);
+        if (at < 0 || unit.indexOf(evilMd5, at + 1) >= 0) {
+            QSKIP("this Qt version does not store the source MD5 in the cache unit");
+        }
+        unit.replace(at, evilMd5.size(), QCryptographicHash::hash(goodSource, QCryptographicHash::Md5));
+        QVERIFY(unitFile.seek(0));
+        QCOMPARE(unitFile.write(unit), qint64(unit.size()));
+        unitFile.close();
+        QVERIFY(writeSource(goodSource));
+
+        // Control: plain Qt runs the planted bytecode instead of the file's source
+        const QString control = runProbe(false);
+        if (control != QLatin1String("planted-code-ran")) {
+            QSKIP(qPrintable(QStringLiteral("this Qt version rejected the planted unit (%1)").arg(control)));
+        }
+        // The client's policy runs the real source, even with QML_FORCE_DISK_CACHE and a cache
+        // path pointing at the plant in the environment
+        QCOMPARE(runProbe(true), QStringLiteral("real-source-ran"));
+    }
+
     void quickTextMarkupNeverFetchesRemoteImages()
     {
         if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
@@ -450,6 +523,32 @@ private slots:
         }
     }
 };
+
+int runQmlCacheProbe(const char* qmlFile, const char* cacheDir, bool applyPolicy)
+{
+    qputenv("QML_DISK_CACHE_PATH", cacheDir);
+    if (applyPolicy) {
+        // A hostile environment tries to force the cache on; the policy must still win, and
+        // only the disable switch (not the cleared path) is left to protect the process.
+        qputenv("QML_FORCE_DISK_CACHE", "1");
+        QmlNetworkPolicy::disableDiskCache();
+        qputenv("QML_DISK_CACHE_PATH", cacheDir);
+    }
+    int argc = 1;
+    char arg0[] = "sds-qml-cache-probe";
+    char* argv[] = { arg0, nullptr };
+    QCoreApplication app(argc, argv);
+    QQmlEngine engine;
+    QQmlComponent component(&engine, QUrl::fromLocalFile(QString::fromLocal8Bit(qmlFile)));
+    std::unique_ptr<QObject> obj(component.create());
+    if (!obj) {
+        std::fprintf(stderr, "%s\n", qPrintable(component.errorString()));
+        return 2;
+    }
+    std::printf("MARKER=%s\n", qPrintable(obj->property("marker").toString()));
+    std::fflush(stdout);
+    return 0;
+}
 
 int runQmlSafetyTests(int argc, char** argv)
 {

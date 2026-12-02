@@ -630,6 +630,36 @@ private slots:
         QVERIFY2(problems.size() == 7, qPrintable(problems.join('\n')));
     }
 
+    void qmlDiskCacheIsNeverUsed()
+    {
+        // Re-review 2: cached QML bytecode is trusted by URL and source MD5 only, so the client
+        // turns the disk cache off before its engine exists and never points it anywhere.
+        const QString mainCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/main.cpp")));
+        const qsizetype disable = mainCpp.indexOf(QStringLiteral("QmlNetworkPolicy::disableDiskCache()"));
+        const qsizetype engine = mainCpp.indexOf(QStringLiteral("QQmlApplicationEngine engine"));
+        QVERIFY2(disable > 0, "main.cpp must call QmlNetworkPolicy::disableDiskCache()");
+        QVERIFY(engine > 0);
+        QVERIFY2(disable < engine, "the QML disk cache must be disabled before the engine is created");
+
+        const QString policy = stripComments(readFile(sourceRoot() + QStringLiteral("/app/gui/qmlnetworkpolicy.cpp")));
+        QVERIFY(policy.contains(QStringLiteral("qputenv(\"QML_DISABLE_DISK_CACHE\", \"1\")")));
+        QVERIFY(policy.contains(QStringLiteral("qunsetenv(\"QML_FORCE_DISK_CACHE\")")));
+
+        // Nothing re-enables the cache or chooses a cache folder for it
+        static const QRegularExpression enable(QStringLiteral(
+            "qputenv\\(\\s*\"QML_(?:DISK_CACHE_PATH|FORCE_DISK_CACHE|DISK_CACHE)\"|getQmlCacheDir|qmlcache"));
+        QStringList problems;
+        for (const QString& file : appSources()) {
+            const QString code = stripComments(readFile(file));
+            auto it = enable.globalMatch(code);
+            while (it.hasNext()) {
+                const auto m = it.next();
+                problems.append(QStringLiteral("%1:%2: %3").arg(file).arg(lineOf(code, m.capturedStart())).arg(m.captured()));
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
     void shadersLoadOnlyFromBuiltinResources()
     {
         // Security review finding 5 and re-review: a shader, the overlay font or the gamepad

@@ -5,6 +5,11 @@
 
 int main(int argc, char** argv)
 {
+    // Child mode for tst_qmlsafety: the QML disk cache setting is per process
+    if (argc == 5 && qstrcmp(argv[1], "--sds-qml-cache-probe") == 0) {
+        return runQmlCacheProbe(argv[2], argv[3], qstrcmp(argv[4], "policy") == 0);
+    }
+
     // Qt Quick tests (tst_qmlsafety) need a QGuiApplication; never open a window.
     if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
         qputenv("QT_QPA_PLATFORM", "offscreen");

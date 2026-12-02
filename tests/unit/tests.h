@@ -11,6 +11,8 @@ int runNvHttpTests(int argc, char** argv);
 int runBoxArtTests(int argc, char** argv);
 int runPreferencesTests(int argc, char** argv);
 int runQmlSafetyTests(int argc, char** argv);
+// Child-process mode used by tst_qmlsafety (QML disk cache probe)
+int runQmlCacheProbe(const char* qmlFile, const char* cacheDir, bool applyPolicy);
 int runPacked444Tests(int argc, char** argv);
 int runAdaptiveRefinementTests(int argc, char** argv);
 int runLosslessCodecTests(int argc, char** argv);
