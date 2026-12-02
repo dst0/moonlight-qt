@@ -56,6 +56,27 @@ public:
                                              int& outHeight,
                                              std::vector<std::uint32_t>& outCrc32cPerFrame);
 
+    struct HeadlessPresentResult
+    {
+        std::vector<bool> accepted;              // presentPacket() result per packet
+        std::uint64_t publishedFrames = 0;       // frames handed to the render thread
+        std::uint64_t rejectedPublishes = 0;     // publishFrame() calls refused by the size check
+        int publishedWidth = 0;
+        int publishedHeight = 0;
+        std::vector<std::uint8_t> publishedBgra; // last published frame
+        std::uint32_t asyncFaults = 0;
+        std::size_t maxRingPacketBytes = 0;      // largest packet buffer in the decode ring
+    };
+
+    // Headless check of the real presentPacket() path for a streamWidth x streamHeight stream
+    // (async GPU decode ring or CPU decoder, completion handlers, publishFrame) without a
+    // window or render thread. Waits for the ring to drain before returning.
+    static bool runHeadlessPresentSelfTest(int streamWidth,
+                                           int streamHeight,
+                                           bool useGpuCompute,
+                                           const std::vector<const std::vector<std::uint8_t>*>& packets,
+                                           HeadlessPresentResult& out);
+
 private:
     void publishFrame(void* mtlBufferPtr, int w, int h, std::uint64_t seq);
     void renderThreadLoop();
@@ -84,5 +105,7 @@ private:
     void* m_PublishedBuf = nullptr;
     int m_PublishedW = 0;
     int m_PublishedH = 0;
+    std::uint64_t m_PublishedCount = 0;
+    std::atomic<std::uint64_t> m_RejectedPublishes {0};
     std::atomic<std::uint64_t> m_OwnRendered {0};
 };

@@ -349,6 +349,63 @@ private slots:
         }
     }
 
+    void asyncRingAndPublishAcceptOnlyNegotiatedSize()
+    {
+        // Merge of the async Metal decode ring / off-main-thread render with security finding
+        // 2: through the real presentPacket() path, a frame of another size is refused before
+        // it reaches the ring (no ring buffer grows for it), only negotiated-size frames are
+        // published to the render thread, and decoding continues afterwards.
+        const int w = 64, h = 64;
+        std::vector<std::uint8_t> f1(static_cast<std::size_t>(w) * h * 4u, 0x30);
+        std::vector<std::uint8_t> f2 = f1;
+        for (int y = 8; y < 40; ++y) {
+            for (int x = 4; x < 50; ++x) {
+                std::uint8_t* px = f2.data() + (static_cast<std::size_t>(y) * w + x) * 4u;
+                px[0] = static_cast<std::uint8_t>(x * 5);
+                px[1] = static_cast<std::uint8_t>(y * 7);
+                px[2] = 0xC8;
+            }
+        }
+        const int bw = 1366, bh = 768;
+        std::vector<std::uint8_t> big(static_cast<std::size_t>(bw) * bh * 4u, 0x55);
+
+        sds::lossless::cpu_encoder_t enc(1);
+        std::vector<std::uint8_t> key, delta, wrongKey;
+        QVERIFY(enc.encode_frame(f1.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, key));
+        QVERIFY(enc.encode_frame(f2.data(), w * 4, w, h, 2, 0, sds::lossless::hash_algo_e::crc32c, false, delta));
+        sds::lossless::cpu_encoder_t encBig(1);
+        QVERIFY(encBig.encode_frame(big.data(), bw * 4, bw, bh, 3, 0, sds::lossless::hash_algo_e::crc32c, true, wrongKey));
+        QVERIFY(wrongKey.size() > std::max(key.size(), delta.size()));
+
+        for (bool gpu : {true, false}) {
+            LosslessMetalRenderer::HeadlessPresentResult res;
+            if (!LosslessMetalRenderer::runHeadlessPresentSelfTest(w, h, gpu, {&key, &wrongKey, &delta}, res)) {
+                QSKIP("Metal device not available on this runner");
+            }
+            QCOMPARE(res.accepted, (std::vector<bool>{true, false, true}));
+            QCOMPARE(res.asyncFaults, 0u);
+            QCOMPARE(res.rejectedPublishes, static_cast<std::uint64_t>(0));
+            QCOMPARE(res.publishedFrames, static_cast<std::uint64_t>(2));
+            QCOMPARE(res.publishedWidth, w);
+            QCOMPARE(res.publishedHeight, h);
+            QCOMPARE(res.publishedBgra.size(), f2.size());
+            assertRgb24Match(res.publishedBgra, w * 4, f2, w * 4, w, h);
+            if (gpu) {
+                QVERIFY(res.maxRingPacketBytes >= std::max(key.size(), delta.size()));
+                QVERIFY(res.maxRingPacketBytes < wrongKey.size());
+            } else {
+                QCOMPARE(res.maxRingPacketBytes, static_cast<std::size_t>(0));
+            }
+        }
+
+        // A stream negotiated at the other size refuses the small frames the same way
+        LosslessMetalRenderer::HeadlessPresentResult res;
+        QVERIFY(LosslessMetalRenderer::runHeadlessPresentSelfTest(bw, bh, true, {&key, &delta}, res));
+        QCOMPARE(res.accepted, (std::vector<bool>{false, false}));
+        QCOMPARE(res.publishedFrames, static_cast<std::uint64_t>(0));
+        QCOMPARE(res.maxRingPacketBytes, static_cast<std::size_t>(0));
+    }
+
     void metalGpuComputeEncodeAndDecodeCrossParity()
     {
         auto gpuEnc = sds::lossless::make_gpu_encoder_backend();
