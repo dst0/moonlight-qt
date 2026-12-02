@@ -613,7 +613,7 @@ CenteredGridView {
                 return effectiveMatchHostRes
             }
             if (key === "losslessMode") {
-                return pcDialog.supportsLosslessVideo
+                return pcSettingsDialog.supportsLosslessVideo
             }
             return true
         }
