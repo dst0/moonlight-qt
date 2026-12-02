@@ -10,6 +10,7 @@
 #include "streaming/session.h"
 #include "streaming/streamutils.h"
 #include "streaming/video/adaptiverefinement_codec.h"
+#include "streaming/video/clientgpumetrics.h"
 #include "streaming/video/packed444.h"
 #include "path.h"
 
@@ -963,6 +964,20 @@ public:
                 // Free textures after completion of rendering per CVMetalTextureCache requirements
                 for (size_t i = 0; i < planes; i++) {
                     CFRelease(cvMetalTextures[i]);
+                }
+            }];
+        }
+        if (ClientGpuMetrics::isEnabled()) {
+            [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                if (cb.status == MTLCommandBufferStatusCompleted) {
+                    const double dt = cb.GPUEndTime - cb.GPUStartTime;
+                    if (dt > 0.0) {
+                        ClientGpuMetrics::recordGpuWorkNs(static_cast<quint64>(dt * 1e9));
+                    }
+                    if (id<MTLDevice> dev = cb.device) {
+                        ClientGpuMetrics::setVramBytes(static_cast<quint64>([dev currentAllocatedSize]));
+                    }
+                    ClientGpuMetrics::maybeEmitStdoutReport();
                 }
             }];
         }

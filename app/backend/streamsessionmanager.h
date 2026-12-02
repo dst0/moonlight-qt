@@ -1,12 +1,23 @@
 #pragma once
 
+#include "backend/processmetrics.h"
+
 #include <QHash>
 #include <QObject>
+#include <QPointer>
 #include <QProcess>
+#include <QSslCertificate>
+#include <QSslKey>
 #include <QStringList>
+#include <QTimer>
+#include <QVariantMap>
+
+class QNetworkAccessManager;
+class QNetworkReply;
 
 /**
- * Manages isolated child Moonlight processes for simultaneous multi-PC streaming.
+ * Manages isolated child Moonlight processes for simultaneous multi-PC streaming,
+ * including per-stream Client (Moonlight) and Host (Sunshine) resource metrics.
  */
 class StreamSessionManager : public QObject
 {
@@ -14,23 +25,49 @@ class StreamSessionManager : public QObject
 
     Q_PROPERTY(int activeStreamCount READ activeStreamCount NOTIFY activeStreamsChanged)
     Q_PROPERTY(QStringList activeComputerUuids READ activeComputerUuids NOTIFY activeStreamsChanged)
+    Q_PROPERTY(int metricsRevision READ metricsRevision NOTIFY streamMetricsChanged)
+    Q_PROPERTY(QVariantMap totalClientMetrics READ totalClientMetrics NOTIFY streamMetricsChanged)
 
 public:
+    struct HostMetricsTarget
+    {
+        QString host;
+        quint16 httpsPort = 0;
+        QSslCertificate serverCert;
+        QSslCertificate clientCert;
+        QSslKey clientKey;
+    };
+
     explicit StreamSessionManager(QObject* parent = nullptr);
     ~StreamSessionManager() override;
 
     int activeStreamCount() const;
     QStringList activeComputerUuids() const;
+    int metricsRevision() const;
+    QVariantMap totalClientMetrics() const;
 
+    Q_INVOKABLE void setComputerManager(QObject* computerManager);
     Q_INVOKABLE bool isComputerStreaming(const QString& computerUuid) const;
     Q_INVOKABLE bool launchStream(const QString& computerUuid, const QString& computerName, const QString& appName);
     Q_INVOKABLE bool stopStream(const QString& computerUuid);
     Q_INVOKABLE void stopAllStreams();
+    Q_INVOKABLE QVariantMap streamMetrics(const QString& computerUuid) const;
 
     void setExecutableOverrideForTest(const QString& path, const QStringList& prefixArgs = QStringList());
+    void setHostMetricsTargetForTest(const QString& computerUuid, const HostMetricsTarget& target);
+    void pollMetricsNowForTest();
+    bool isHostMetricsRequestInFlightForTest(const QString& computerUuid) const;
+
+    static bool parseClientGpuMetricsLine(const QByteArray& line, double& gpuPercent, qint64& vramBytes);
+    static bool parseHostMetricsJson(const QByteArray& jsonBytes,
+                                     double& cpuPercent,
+                                     double& gpuPercent,
+                                     qint64& ramBytes,
+                                     qint64& vramBytes);
 
 signals:
     void activeStreamsChanged();
+    void streamMetricsChanged();
     void streamAlreadyRunning(const QString& computerName);
     void streamLaunchFailed(const QString& computerName, const QString& errorMessage);
 
@@ -42,7 +79,24 @@ private:
         QString appName;
         QProcess* process = nullptr;
         QByteArray stderrTail;
+        QByteArray stdoutLineBuffer;
+        bool discardingOversizedStdoutLine = false;
         bool stopping = false;
+
+        ProcessMetrics::SampleState localState;
+        double clientCpuPercent = -1.0;
+        double clientGpuPercent = -1.0;
+        qint64 clientRamBytes = -1;
+        qint64 clientVramBytes = -1;
+
+        double hostCpuPercent = -1.0;
+        double hostGpuPercent = -1.0;
+        qint64 hostRamBytes = -1;
+        qint64 hostVramBytes = -1;
+        bool hasHostMetrics = false;
+        bool hostMetricsUnsupported = false;
+        int hostMetricsConsecutiveFailures = 0;
+        QPointer<QNetworkReply> hostMetricsReply;
     };
 
     void handleProcessReadyReadStdOut(const QString& computerUuid, QProcess* process);
@@ -50,7 +104,19 @@ private:
     void handleProcessFinished(const QString& computerUuid, QProcess* process, int exitCode, QProcess::ExitStatus exitStatus);
     void handleProcessError(const QString& computerUuid, QProcess* process, QProcess::ProcessError error);
 
+    void updateMetricsTimerState();
+    void pollAllStreamMetrics();
+    void pollHostMetricsForStream(const QString& computerUuid);
+    HostMetricsTarget resolveHostMetricsTarget(const QString& computerUuid) const;
+    void cancelHostMetricsReply(ActiveStream& stream);
+
     QHash<QString, ActiveStream> m_Streams;
+    QHash<QString, HostMetricsTarget> m_TestHostTargets;
+    QPointer<QObject> m_ComputerManagerObj;
+    QNetworkAccessManager* m_Nam = nullptr;
+    QTimer* m_MetricsTimer = nullptr;
+    int m_MetricsRevision = 0;
+
     QString m_ExecutableOverride;
     QStringList m_PrefixArgsOverride;
 };

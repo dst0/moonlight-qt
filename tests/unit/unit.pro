@@ -44,6 +44,7 @@ SOURCES += \
     $$APP_DIR/backend/certpinning.cpp \
     $$APP_DIR/backend/lanpolicy.cpp \
     $$APP_DIR/backend/identitymanager.cpp \
+    $$APP_DIR/backend/processmetrics.cpp \
     $$APP_DIR/backend/streamsessionmanager.cpp \
     $$APP_DIR/settings/streamingpreferences.cpp \
     $$APP_DIR/path.cpp \
@@ -60,6 +61,7 @@ HEADERS += \
     $$APP_DIR/backend/boxartmanager.h \
     $$APP_DIR/backend/nvcomputer.h \
     $$APP_DIR/backend/nvhttp.h \
+    $$APP_DIR/backend/processmetrics.h \
     $$APP_DIR/backend/streamsessionmanager.h \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
@@ -77,6 +79,7 @@ macx {
         test_metal_refinement.h \
         test_metal_ycocgr.h \
         $$APP_DIR/streaming/streamutils.h \
+        $$APP_DIR/streaming/video/clientgpumetrics.h \
         $$APP_DIR/streaming/video/lossless_metal.h \
         $$APP_DIR/streaming/video/lossless_render_slots.h \
         $$APP_DIR/streaming/video/lossless_renderer.h \
@@ -88,6 +91,7 @@ macx {
         test_metal_ycocgr.mm \
         $$APP_DIR/backend/keychain_mac.cpp \
         $$APP_DIR/streaming/streamutils.cpp \
+        $$APP_DIR/streaming/video/clientgpumetrics.cpp \
         $$APP_DIR/streaming/video/lossless_metal.mm \
         $$APP_DIR/streaming/video/overlaymanager.cpp
     LIBS += -framework Security -framework CoreFoundation -framework Metal -framework Foundation -framework Cocoa -framework QuartzCore -framework CoreGraphics

@@ -114,12 +114,32 @@ CenteredGridView {
 
         property alias pcContextMenu : pcContextMenuLoader.item
         readonly property bool isStreamingLocally: model.uuid !== "" && StreamSessionManager.activeComputerUuids.indexOf(model.uuid) >= 0
+        readonly property var liveMetrics: (isStreamingLocally && StreamSessionManager.metricsRevision >= 0)
+                                           ? StreamSessionManager.streamMetrics(model.uuid)
+                                           : null
+
+        function formatMetricPct(val) {
+            if (val === undefined || val === null || val < 0) {
+                return "—"
+            }
+            return Math.round(val) + "%"
+        }
+
+        function formatMetricMem(bytes) {
+            if (bytes === undefined || bytes === null || bytes < 0) {
+                return "—"
+            }
+            if (bytes >= 1073741824) {
+                return (bytes / 1073741824).toFixed(1) + "G"
+            }
+            return Math.round(bytes / 1048576) + "M"
+        }
 
         background: Rectangle {
             anchors.fill: parent
             anchors.margins: 8
             radius: 12
-            color: pcCardDelegate.hovered || pcCardDelegate.highlighted
+            color: (pcCardDelegate.hovered || pcCardDelegate.highlighted || liveMetricsHover.containsMouse)
                    ? window.theme.bgHover
                    : window.theme.bgSurface
             border.width: pcCardDelegate.highlighted ? 2 : 1
@@ -131,20 +151,25 @@ CenteredGridView {
             visible: pcCardDelegate.isStreamingLocally
             anchors.top: parent.top
             anchors.left: parent.left
-            anchors.margins: 18
+            anchors.margins: 14
             z: 2
             radius: 10
             color: window.theme.successText
-            implicitWidth: localStreamBadgeLabel.implicitWidth + 14
-            implicitHeight: localStreamBadgeLabel.implicitHeight + 6
+            width: Math.min(localStreamBadgeLabel.implicitWidth + 14, pcCardDelegate.width - 28)
+            height: localStreamBadgeLabel.implicitHeight + 6
 
             Label {
                 id: localStreamBadgeLabel
-                anchors.centerIn: parent
+                anchors.fill: parent
+                anchors.leftMargin: 7
+                anchors.rightMargin: 7
                 text: qsTr("Streaming")
                 color: "#ffffff"
                 font.pointSize: 9
                 font.weight: Font.DemiBold
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
             }
         }
 
@@ -152,9 +177,9 @@ CenteredGridView {
             id: pcIcon
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.top: parent.top
-            anchors.topMargin: 28
-            width: 148
-            height: 148
+            anchors.topMargin: pcCardDelegate.isStreamingLocally ? 38 : 28
+            width: pcCardDelegate.isStreamingLocally ? 96 : 148
+            height: pcCardDelegate.isStreamingLocally ? 96 : 148
             source: window.tintedUrl(model.online ? window.theme.textPrimary : window.theme.textSecondary,
                                      "res/desktop_windows-48px.svg")
             sourceSize {
@@ -196,27 +221,143 @@ CenteredGridView {
             text: model.name
 
             anchors.top: pcIcon.bottom
-            anchors.topMargin: 12
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: 16
+            anchors.topMargin: pcCardDelegate.isStreamingLocally ? 6 : 12
+            anchors.bottom: pcCardDelegate.isStreamingLocally ? liveMetricsBox.top : parent.bottom
+            anchors.bottomMargin: pcCardDelegate.isStreamingLocally ? 6 : 16
             anchors.left: parent.left
             anchors.leftMargin: 18
             anchors.right: parent.right
             anchors.rightMargin: 18
             color: model.online ? window.theme.textPrimary : window.theme.textSecondary
-            font.pointSize: 20
+            font.pointSize: pcCardDelegate.isStreamingLocally ? 17 : 20
             font.weight: Font.Medium
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignTop
             wrapMode: Text.Wrap
+            maximumLineCount: pcCardDelegate.isStreamingLocally ? 1 : 2
             elide: Text.ElideRight
+        }
+
+        Rectangle {
+            id: liveMetricsBox
+            visible: pcCardDelegate.isStreamingLocally
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            anchors.bottomMargin: 16
+            height: liveMetricsColumn.implicitHeight + 12
+            radius: 8
+            color: window.theme.isDark ? "#1c2128" : "#f3f4f6"
+            border.width: 1
+            border.color: window.theme.border
+
+            Column {
+                id: liveMetricsColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: 8
+                anchors.rightMargin: 8
+                spacing: 3
+
+                RowLayout {
+                    width: parent.width
+                    spacing: 4
+
+                    Label {
+                        id: clientMetricTitle
+                        text: qsTr("Client")
+                        color: window.theme.accent
+                        font.pointSize: 8.5
+                        font.weight: Font.DemiBold
+                        Layout.minimumWidth: 34
+                        Layout.maximumWidth: 58
+                        elide: Text.ElideRight
+                    }
+
+                    Label {
+                        readonly property var m: pcCardDelegate.liveMetrics
+                        text: m ? ("CPU " + pcCardDelegate.formatMetricPct(m.clientCpu)
+                                   + " · GPU " + pcCardDelegate.formatMetricPct(m.clientGpu)
+                                   + " · " + pcCardDelegate.formatMetricMem(m.clientRamBytes)
+                                   + "/" + pcCardDelegate.formatMetricMem(m.clientVramBytes))
+                                : "—"
+                        color: window.theme.textPrimary
+                        font.pointSize: 8.5
+                        fontSizeMode: Text.HorizontalFit
+                        minimumPointSize: 6.5
+                        Layout.fillWidth: true
+                        elide: Text.ElideNone
+                        horizontalAlignment: Text.AlignRight
+                    }
+                }
+
+                RowLayout {
+                    width: parent.width
+                    spacing: 4
+
+                    Label {
+                        text: qsTr("Host")
+                        color: window.theme.successText
+                        font.pointSize: 8.5
+                        font.weight: Font.DemiBold
+                        Layout.minimumWidth: 34
+                        Layout.maximumWidth: 58
+                        elide: Text.ElideRight
+                    }
+
+                    Label {
+                        readonly property var m: pcCardDelegate.liveMetrics
+                        text: m ? ("CPU " + pcCardDelegate.formatMetricPct(m.hostCpu)
+                                   + " · GPU " + pcCardDelegate.formatMetricPct(m.hostGpu)
+                                   + " · " + pcCardDelegate.formatMetricMem(m.hostRamBytes)
+                                   + "/" + pcCardDelegate.formatMetricMem(m.hostVramBytes))
+                                : "—"
+                        color: window.theme.textPrimary
+                        font.pointSize: 8.5
+                        fontSizeMode: Text.HorizontalFit
+                        minimumPointSize: 6.5
+                        Layout.fillWidth: true
+                        elide: Text.ElideNone
+                        horizontalAlignment: Text.AlignRight
+                    }
+                }
+            }
+
+            MouseArea {
+                id: liveMetricsHover
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.NoButton
+            }
+
+            ToolTip.delay: 300
+            ToolTip.timeout: 6000
+            ToolTip.visible: liveMetricsHover.containsMouse
+            ToolTip.text: {
+                var m = pcCardDelegate.liveMetrics
+                if (!m) {
+                    return ""
+                }
+                return qsTr("Process resource usage (CPU · GPU · RAM / VRAM)\nMoonlight (Client): CPU %1 · GPU %2 · RAM %3 · VRAM %4\nSunshine (Host): CPU %5 · GPU %6 · RAM %7 · VRAM %8")
+                    .arg(pcCardDelegate.formatMetricPct(m.clientCpu))
+                    .arg(pcCardDelegate.formatMetricPct(m.clientGpu))
+                    .arg(pcCardDelegate.formatMetricMem(m.clientRamBytes))
+                    .arg(pcCardDelegate.formatMetricMem(m.clientVramBytes))
+                    .arg(pcCardDelegate.formatMetricPct(m.hostCpu))
+                    .arg(pcCardDelegate.formatMetricPct(m.hostGpu))
+                    .arg(pcCardDelegate.formatMetricMem(m.hostRamBytes))
+                    .arg(pcCardDelegate.formatMetricMem(m.hostVramBytes))
+            }
         }
 
         // Display a tooltip with the full name if it's truncated
         ToolTip.text: model.name
         ToolTip.delay: 1000
         ToolTip.timeout: 5000
-        ToolTip.visible: (hovered || highlighted) && pcNameText.truncated
+        ToolTip.visible: (hovered || highlighted) && !liveMetricsHover.containsMouse && pcNameText.truncated
 
         Loader {
             id: pcContextMenuLoader

@@ -1,11 +1,158 @@
+#include "backend/processmetrics.h"
 #include "backend/streamsessionmanager.h"
+#include "testcerts.h"
 #include "tests.h"
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
 #include <QSignalSpy>
+#include <QSslEllipticCurve>
+#include <QSslServer>
+#include <QSslSocket>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
+
+#include <memory>
+
+namespace {
+
+class MetricsTlsServer : public QObject
+{
+    Q_OBJECT
+
+public:
+    enum GroupMode {
+        PqGroup,
+        ClassicalOnlyGroup,
+        DefaultGroup,
+    };
+
+    MetricsTlsServer(const TestCert& serverId,
+                     const QSslCertificate& expectedClientCert,
+                     int responseStatus,
+                     QByteArray responseBody,
+                     GroupMode groupMode = PqGroup,
+                     QByteArray extraHeaders = QByteArray())
+        : m_ResponseStatus(responseStatus),
+          m_ResponseBody(std::move(responseBody)),
+          m_ExtraHeaders(std::move(extraHeaders))
+    {
+        QSslConfiguration config = QSslConfiguration::defaultConfiguration();
+        config.setLocalCertificate(serverId.cert());
+        config.setPrivateKey(serverId.key());
+        config.setProtocol(QSsl::TlsV1_3OrLater);
+        if (!expectedClientCert.isNull()) {
+            config.setCaCertificates({expectedClientCert});
+            config.setPeerVerifyMode(QSslSocket::VerifyPeer);
+        } else {
+            config.setPeerVerifyMode(QSslSocket::VerifyNone);
+        }
+        if (groupMode == PqGroup) {
+            config.setEllipticCurves(QVector<QSslEllipticCurve>());
+            config.setBackendConfigurationOption("Groups", "X25519MLKEM768");
+        } else if (groupMode == ClassicalOnlyGroup) {
+            config.setEllipticCurves(QVector<QSslEllipticCurve>());
+            config.setBackendConfigurationOption("Groups", "X25519:P-256");
+        }
+        m_Server.setSslConfiguration(config);
+        connect(&m_Server, &QSslServer::pendingConnectionAvailable, this, &MetricsTlsServer::acceptPending);
+        listening = m_Server.listen(QHostAddress::LocalHost, 0);
+    }
+
+    void setResponse(int status, const QByteArray& body, const QByteArray& extraHeaders = QByteArray())
+    {
+        m_ResponseStatus = status;
+        m_ResponseBody = body;
+        m_ExtraHeaders = extraHeaders;
+    }
+
+    quint16 port() const { return m_Server.serverPort(); }
+
+    bool listening = false;
+    int requestCount = 0;
+    QString lastRequestLine;
+    bool clientCertMatched = false;
+
+private slots:
+    void acceptPending()
+    {
+        while (QTcpSocket* socket = m_Server.nextPendingConnection()) {
+            auto* sslSock = qobject_cast<QSslSocket*>(socket);
+            auto connBuf = std::make_shared<QByteArray>();
+            connect(socket, &QTcpSocket::readyRead, this, [this, socket, sslSock, connBuf]() {
+                connBuf->append(socket->readAll());
+                if (connBuf->contains("\r\n\r\n")) {
+                    const int eol = connBuf->indexOf("\r\n");
+                    if (eol > 0) {
+                        lastRequestLine = QString::fromUtf8(connBuf->left(eol));
+                    }
+                    if (sslSock && !sslSock->peerCertificate().isNull()) {
+                        clientCertMatched = true;
+                    }
+                    connBuf->clear();
+                    requestCount++;
+                    QByteArray statusText = QByteArrayLiteral("200 OK");
+                    if (m_ResponseStatus == 404) {
+                        statusText = QByteArrayLiteral("404 Not Found");
+                    } else if (m_ResponseStatus == 409) {
+                        statusText = QByteArrayLiteral("409 Conflict");
+                    } else if (m_ResponseStatus == 302) {
+                        statusText = QByteArrayLiteral("302 Found");
+                    }
+                    QByteArray resp = "HTTP/1.1 " + statusText +
+                            "\r\nContent-Type: application/json"
+                            "\r\nCache-Control: no-store" +
+                            m_ExtraHeaders +
+                            "\r\nContent-Length: " + QByteArray::number(m_ResponseBody.size()) +
+                            "\r\nConnection: close\r\n\r\n" + m_ResponseBody;
+                    socket->write(resp);
+                    socket->disconnectFromHost();
+                }
+            });
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        }
+    }
+
+private:
+    QSslServer m_Server;
+    int m_ResponseStatus = 200;
+    QByteArray m_ResponseBody;
+    QByteArray m_ExtraHeaders;
+};
+
+void configureTestLaunchCommand(StreamSessionManager& manager,
+                                const QString& unixCmd,
+                                const QString& winReadyDir = QString(),
+                                const QString& winStdoutCmd = QString())
+{
+#ifdef Q_OS_WIN
+    QString readyPart;
+    if (!winReadyDir.isEmpty()) {
+        readyPart = QStringLiteral("[System.IO.File]::WriteAllText((Join-Path '%1' ($args[2] + '.ready')), 'ok'); ").arg(winReadyDir);
+    }
+    const QString winScript = QStringLiteral(
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$f = New-Object System.Windows.Forms.Form; "
+        "$f.ShowInTaskbar = $false; "
+        "$f.WindowState = 'Minimized'; "
+        "$f.add_Shown({ %1%2}); "
+        "[System.Windows.Forms.Application]::Run($f) #").arg(readyPart, winStdoutCmd);
+    manager.setExecutableOverrideForTest(QStringLiteral("powershell.exe"),
+                                         {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"), QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"),
+                                          QStringLiteral("-Command"), winScript});
+#else
+    Q_UNUSED(winReadyDir);
+    Q_UNUSED(winStdoutCmd);
+    manager.setExecutableOverrideForTest(QStringLiteral("/bin/sh"),
+                                         {QStringLiteral("-c"), unixCmd});
+#endif
+}
+
+} // namespace
 
 class TestStreamSessionManager : public QObject
 {
@@ -15,24 +162,11 @@ private slots:
     void launchesMultipleStreamsAndStopsIndependently()
     {
         StreamSessionManager manager;
-#ifdef Q_OS_WIN
         QTemporaryDir readyDir;
         QVERIFY(readyDir.isValid());
-        const QString readyPath = readyDir.path();
-        const QString winScript = QStringLiteral(
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$f = New-Object System.Windows.Forms.Form; "
-            "$f.ShowInTaskbar = $false; "
-            "$f.WindowState = 'Minimized'; "
-            "$f.add_Shown({ [System.IO.File]::WriteAllText((Join-Path '%1' ($args[2] + '.ready')), 'ok') }); "
-            "[System.Windows.Forms.Application]::Run($f) #").arg(readyPath);
-        manager.setExecutableOverrideForTest(QStringLiteral("powershell.exe"),
-                                             {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"), QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"),
-                                              QStringLiteral("-Command"), winScript});
-#else
-        manager.setExecutableOverrideForTest(QStringLiteral("/bin/sh"),
-                                             {QStringLiteral("-c"), QStringLiteral("exec sleep 30")});
-#endif
+        configureTestLaunchCommand(manager,
+                                   QStringLiteral("exec sleep 30"),
+                                   readyDir.path());
 
         QSignalSpy activeSpy(&manager, &StreamSessionManager::activeStreamsChanged);
         QSignalSpy duplicateSpy(&manager, &StreamSessionManager::streamAlreadyRunning);
@@ -58,8 +192,8 @@ private slots:
 
 #ifdef Q_OS_WIN
         // Wait until both WinForms message loops have created an HWND that responds to WM_CLOSE.
-        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyPath + QStringLiteral("/uuid-pc-1.ready")), 10000);
-        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyPath + QStringLiteral("/uuid-pc-2.ready")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyDir.path() + QStringLiteral("/uuid-pc-1.ready")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyDir.path() + QStringLiteral("/uuid-pc-2.ready")), 10000);
 #endif
 
         // Stop only the first stream; the second keeps running
@@ -76,6 +210,260 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
         QVERIFY(!manager.isComputerStreaming(QStringLiteral("uuid-pc-2")));
         QCOMPARE(failedSpy.count(), 1);
+    }
+
+    void processMetricsSamplerAndParsersWorkCorrectly()
+    {
+        ProcessMetrics::SampleState state;
+        const auto s1 = ProcessMetrics::sampleProcess(QCoreApplication::applicationPid(), state);
+        QVERIFY(s1.valid);
+        QVERIFY(s1.ramBytes > 0);
+        QCOMPARE(s1.cpuPercent, -1.0); // First sample only seeds baseline
+
+        QTest::qWait(80);
+        volatile qint64 busy = 0;
+        for (int i = 0; i < 200000; ++i) {
+            busy += i;
+        }
+        Q_UNUSED(busy);
+        const auto s2 = ProcessMetrics::sampleProcess(QCoreApplication::applicationPid(), state);
+        QVERIFY(s2.valid);
+        QVERIFY(s2.ramBytes > 0);
+        QVERIFY(s2.cpuPercent >= 0.0 && s2.cpuPercent <= 100.0);
+
+        // Invalid PID returns invalid snapshot cleanly
+        ProcessMetrics::SampleState badState;
+        const auto bad = ProcessMetrics::sampleProcess(-1, badState);
+        QVERIFY(!bad.valid);
+
+        // Linux procfs / DRM fdinfo pure parser checks
+        QCOMPARE(ProcessMetrics::parseProcStatusRssBytes("VmRSS:\t  4096 kB\n"), std::optional<quint64>(4096ULL * 1024ULL));
+        QCOMPARE(ProcessMetrics::parseProcStatTicks("100 (Moonlight) S 1 1 1 0 -1 0 0 0 0 0 15 5 0 0"), std::optional<quint64>(20ULL));
+        const auto drm = ProcessMetrics::parseLinuxDrmFdinfoEntries({
+            "drm-driver:\tamdgpu\ndrm-client-id:\t9\ndrm-resident-vram:\t32 MiB\ndrm-engine-gfx:\t100 ns\n",
+            "drm-driver:\tamdgpu\ndrm-client-id:\t9\ndrm-resident-vram:\t32 MiB\ndrm-engine-gfx:\t100 ns\n",
+            "drm-driver:\ti915\ndrm-client-id:\t2\ndrm-memory-vram:\t1024 KiB\ndrm-engine-render:\t50 ns\n"
+        });
+        QCOMPARE(drm.vramBytes, std::optional<quint64>(32ULL * 1024ULL * 1024ULL + 1024ULL * 1024ULL));
+        QCOMPARE(drm.engineTimeNs, std::optional<quint64>(150ULL));
+    }
+
+    void parsesClientGpuAndHostMetricsJsonSafely()
+    {
+        double gpu = -1.0;
+        qint64 vram = -1;
+        QVERIFY(StreamSessionManager::parseClientGpuMetricsLine(
+            "SDS_CLIENT_GPU {\"gpu_percent\":12.34,\"vram_bytes\":268435456}", gpu, vram));
+        QCOMPARE(gpu, 12.3);
+        QCOMPARE(vram, qint64(268435456));
+
+        QVERIFY(StreamSessionManager::parseClientGpuMetricsLine(
+            "SDS_CLIENT_GPU {\"gpu_percent\":0.0,\"vram_bytes\":-1}", gpu, vram));
+        QCOMPARE(gpu, 0.0);
+        QCOMPARE(vram, qint64(-1));
+
+        QVERIFY(!StreamSessionManager::parseClientGpuMetricsLine("not a metric line", gpu, vram));
+        QVERIFY(!StreamSessionManager::parseClientGpuMetricsLine(
+            "SDS_CLIENT_GPU {\"gpu_percent\":105.0,\"vram_bytes\":10}", gpu, vram));
+
+        double hCpu = -1.0;
+        double hGpu = -1.0;
+        qint64 hRam = -1;
+        qint64 hVram = -1;
+        QVERIFY(StreamSessionManager::parseHostMetricsJson(
+            "{\"cpu_percent\":24.6,\"gpu_percent\":null,\"ram_bytes\":536870912,\"vram_bytes\":null}",
+            hCpu, hGpu, hRam, hVram));
+        QCOMPARE(hCpu, 24.6);
+        QCOMPARE(hGpu, -1.0);
+        QCOMPARE(hRam, qint64(536870912));
+        QCOMPARE(hVram, qint64(-1));
+
+        QVERIFY(!StreamSessionManager::parseHostMetricsJson("{bad json", hCpu, hGpu, hRam, hVram));
+        QVERIFY(!StreamSessionManager::parseHostMetricsJson(
+            "{\"cpu_percent\":150,\"ram_bytes\":100}", hCpu, hGpu, hRam, hVram));
+        QVERIFY(!StreamSessionManager::parseHostMetricsJson(
+            "{\"cpu_percent\":10,\"ram_bytes\":-1}", hCpu, hGpu, hRam, hVram));
+    }
+
+    void recoversFromOversizedStdoutLineBeforeValidClientMetric()
+    {
+        StreamSessionManager manager;
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+        const QString metricLine = QStringLiteral("SDS_CLIENT_GPU {\"gpu_percent\":22.5,\"vram_bytes\":67108864}");
+        const QString unixCmd = QStringLiteral(
+            "python3 -c 'import sys; sys.stdout.write(\"X\" * 5000 + \"\\n%1\\n\"); sys.stdout.flush()' 2>/dev/null || "
+            "{ printf '%5000s\\n' '' | tr ' ' 'X'; printf '%1\\n'; }; exec sleep 30")
+            .arg(metricLine);
+        const QString winStdout = QStringLiteral(
+            "[Console]::Out.WriteLine(('X' * 5000)); [Console]::Out.WriteLine('%1'); [Console]::Out.Flush(); ").arg(metricLine);
+        configureTestLaunchCommand(manager, unixCmd, readyDir.path(), winStdout);
+
+        QVERIFY(manager.launchStream(QStringLiteral("uuid-oversize-out"), QStringLiteral("Host"), QStringLiteral("Desktop")));
+#ifdef Q_OS_WIN
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyDir.path() + QStringLiteral("/uuid-oversize-out.ready")), 10000);
+#endif
+        QTRY_COMPARE_WITH_TIMEOUT(manager.streamMetrics(QStringLiteral("uuid-oversize-out")).value(QStringLiteral("clientGpu")).toDouble(), 22.5, 5000);
+        QCOMPARE(manager.streamMetrics(QStringLiteral("uuid-oversize-out")).value(QStringLiteral("clientVramBytes")).toLongLong(), qint64(67108864));
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+    }
+
+    void pollsHostMetricsOverPqPinnedMtlsAndEnforcesSecurityGuards()
+    {
+        const TestCert hostA = TestCerts::makeSelfSigned("sds-host-a");
+        const TestCert hostB = TestCerts::makeSelfSigned("sds-host-b");
+        const TestCert clientId = TestCerts::makeSelfSigned("sds-client");
+        QVERIFY(!hostA.cert().isNull() && !hostB.cert().isNull() && !clientId.cert().isNull());
+
+        // Expected TLS pinning / group rejection warnings in negative subtests
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:|does not match the pinned certificate")));
+
+        MetricsTlsServer pinnedServer(
+            hostA,
+            clientId.cert(),
+            200,
+            R"({"cpu_percent":33.4,"gpu_percent":18.2,"ram_bytes":419430400,"vram_bytes":1073741824})",
+            MetricsTlsServer::PqGroup);
+        QVERIFY(pinnedServer.listening);
+
+        // Wrong server cert presented when pin expects hostA.cert() -> must be rejected
+        MetricsTlsServer impostorServer(
+            hostB,
+            clientId.cert(),
+            200,
+            R"({"cpu_percent":99.0,"gpu_percent":99.0,"ram_bytes":999999999,"vram_bytes":999999999})",
+            MetricsTlsServer::DefaultGroup);
+        QVERIFY(impostorServer.listening);
+
+        // Correctly pinned cert, but server offers ONLY classical TLS groups (no X25519MLKEM768) -> must fail PQ handshake
+        MetricsTlsServer classicalOnlyServer(
+            hostA,
+            clientId.cert(),
+            200,
+            R"({"cpu_percent":77.0,"gpu_percent":77.0,"ram_bytes":77777777,"vram_bytes":77777777})",
+            MetricsTlsServer::ClassicalOnlyGroup);
+        QVERIFY(classicalOnlyServer.listening);
+
+        // Legacy host returning 404
+        MetricsTlsServer legacyServer(
+            hostB,
+            clientId.cert(),
+            404,
+            R"({"error":"not_found"})",
+            MetricsTlsServer::PqGroup);
+        QVERIFY(legacyServer.listening);
+
+        // Host returning 302 redirect -> must not follow & must reject
+        MetricsTlsServer redirectServer(
+            hostA,
+            clientId.cert(),
+            302,
+            R"({})",
+            MetricsTlsServer::PqGroup,
+            "\r\nLocation: https://127.0.0.1:1/steal");
+        QVERIFY(redirectServer.listening);
+
+        // Host returning >16 KiB body -> must abort cleanly before reading arbitrary payload
+        const QByteArray hugeBody(32768, 'A');
+        MetricsTlsServer hugeBodyServer(
+            hostA,
+            clientId.cert(),
+            200,
+            hugeBody,
+            MetricsTlsServer::PqGroup);
+        QVERIFY(hugeBodyServer.listening);
+
+        StreamSessionManager manager;
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+        const QString stdoutMetric = QStringLiteral("SDS_CLIENT_GPU {\"gpu_percent\":9.5,\"vram_bytes\":134217728}");
+        const QString winStdout = QStringLiteral("[Console]::Out.WriteLine('%1'); [Console]::Out.Flush(); ").arg(stdoutMetric);
+        configureTestLaunchCommand(
+            manager,
+            QStringLiteral("printf '%1\\n'; exec sleep 30").arg(stdoutMetric),
+            readyDir.path(),
+            winStdout);
+
+        StreamSessionManager::HostMetricsTarget validTarget;
+        validTarget.host = QStringLiteral("127.0.0.1");
+        validTarget.httpsPort = pinnedServer.port();
+        validTarget.serverCert = hostA.cert();
+        validTarget.clientCert = clientId.cert();
+        validTarget.clientKey = clientId.key();
+        manager.setHostMetricsTargetForTest(QStringLiteral("uuid-pinned"), validTarget);
+
+        auto addTarget = [&](const QString& uuid, quint16 port, const QSslCertificate& cert) {
+            StreamSessionManager::HostMetricsTarget t = validTarget;
+            t.httpsPort = port;
+            t.serverCert = cert;
+            manager.setHostMetricsTargetForTest(uuid, t);
+        };
+        addTarget(QStringLiteral("uuid-impostor"), impostorServer.port(), hostA.cert());
+        addTarget(QStringLiteral("uuid-classical"), classicalOnlyServer.port(), hostA.cert());
+        addTarget(QStringLiteral("uuid-legacy"), legacyServer.port(), hostB.cert());
+        addTarget(QStringLiteral("uuid-redirect"), redirectServer.port(), hostA.cert());
+        addTarget(QStringLiteral("uuid-huge"), hugeBodyServer.port(), hostA.cert());
+
+        for (const char* u : {"uuid-pinned", "uuid-impostor", "uuid-classical", "uuid-legacy", "uuid-redirect", "uuid-huge"}) {
+            QVERIFY(manager.launchStream(QString::fromLatin1(u), QString::fromLatin1(u), QStringLiteral("Desktop")));
+        }
+
+#ifdef Q_OS_WIN
+        for (const char* u : {"uuid-pinned", "uuid-impostor", "uuid-classical", "uuid-legacy", "uuid-redirect", "uuid-huge"}) {
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyDir.path() + QStringLiteral("/%1.ready").arg(QString::fromLatin1(u))), 10000);
+        }
+#endif
+
+        QTRY_COMPARE_WITH_TIMEOUT(manager.streamMetrics(QStringLiteral("uuid-pinned")).value(QStringLiteral("clientGpu")).toDouble(), 9.5, 5000);
+        QCOMPARE(manager.streamMetrics(QStringLiteral("uuid-pinned")).value(QStringLiteral("clientVramBytes")).toLongLong(), qint64(134217728));
+
+        manager.pollMetricsNowForTest();
+        for (const char* u : {"uuid-pinned", "uuid-impostor", "uuid-classical", "uuid-legacy", "uuid-redirect", "uuid-huge"}) {
+            QTRY_VERIFY_WITH_TIMEOUT(!manager.isHostMetricsRequestInFlightForTest(QString::fromLatin1(u)), 5000);
+        }
+
+        // Valid PQ pinned mTLS host delivers metrics
+        const QVariantMap mPinned = manager.streamMetrics(QStringLiteral("uuid-pinned"));
+        QVERIFY(mPinned.value(QStringLiteral("hasHostMetrics")).toBool());
+        QCOMPARE(mPinned.value(QStringLiteral("hostCpu")).toDouble(), 33.4);
+        QCOMPARE(mPinned.value(QStringLiteral("hostGpu")).toDouble(), 18.2);
+        QCOMPARE(mPinned.value(QStringLiteral("hostRamBytes")).toLongLong(), qint64(419430400));
+        QCOMPARE(mPinned.value(QStringLiteral("hostVramBytes")).toLongLong(), qint64(1073741824));
+        QVERIFY(pinnedServer.clientCertMatched);
+        QCOMPARE(pinnedServer.lastRequestLine, QStringLiteral("GET /sds/v1/metrics HTTP/1.1"));
+
+        // Impostor, classical-only TLS (no X25519MLKEM768), redirect, and >16KB responses are all rejected
+        QCOMPARE(impostorServer.requestCount, 0);
+        QVERIFY(!manager.streamMetrics(QStringLiteral("uuid-impostor")).value(QStringLiteral("hasHostMetrics")).toBool());
+        QCOMPARE(classicalOnlyServer.requestCount, 0);
+        QVERIFY(!manager.streamMetrics(QStringLiteral("uuid-classical")).value(QStringLiteral("hasHostMetrics")).toBool());
+        QVERIFY(!manager.streamMetrics(QStringLiteral("uuid-redirect")).value(QStringLiteral("hasHostMetrics")).toBool());
+        QVERIFY(!manager.streamMetrics(QStringLiteral("uuid-huge")).value(QStringLiteral("hasHostMetrics")).toBool());
+
+        // Legacy 404 host sets unsupported flag so second poll does not hit server again
+        const int legacyCountAfterFirst = legacyServer.requestCount;
+        QCOMPARE(legacyCountAfterFirst, 1);
+        manager.pollMetricsNowForTest();
+        QVERIFY(!manager.isHostMetricsRequestInFlightForTest(QStringLiteral("uuid-legacy")));
+        QCOMPARE(legacyServer.requestCount, 1);
+
+        // Returning 409 on a previously succeeding host clears stale host metrics immediately
+        pinnedServer.setResponse(409, R"({"error":"no_active_stream"})");
+        manager.pollMetricsNowForTest();
+        QTRY_VERIFY_WITH_TIMEOUT(!manager.isHostMetricsRequestInFlightForTest(QStringLiteral("uuid-pinned")), 5000);
+        QVERIFY(!manager.streamMetrics(QStringLiteral("uuid-pinned")).value(QStringLiteral("hasHostMetrics")).toBool());
+        QCOMPARE(manager.streamMetrics(QStringLiteral("uuid-pinned")).value(QStringLiteral("hostCpu")).toDouble(), -1.0);
+
+        // Total client metrics aggregates across the 6 active streams
+        const QVariantMap totals = manager.totalClientMetrics();
+        QCOMPARE(totals.value(QStringLiteral("activeCount")).toInt(), 6);
+        QVERIFY(totals.value(QStringLiteral("clientRamBytes")).toLongLong() > 0);
+        QVERIFY(totals.value(QStringLiteral("clientVramBytes")).toLongLong() >= 134217728LL);
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
     }
 };
 

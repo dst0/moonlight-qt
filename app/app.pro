@@ -179,6 +179,7 @@ SOURCES += \
     backend/nvhttp.cpp \
     backend/nvpairingmanager.cpp \
     backend/computermanager.cpp \
+    backend/processmetrics.cpp \
     backend/streamsessionmanager.cpp \
     backend/boxartmanager.cpp \
     backend/certpinning.cpp \
@@ -204,6 +205,7 @@ SOURCES += \
     streaming/streamutils.cpp \
     streaming/video/adaptiverefinement.cpp \
     streaming/video/adaptiverefinement_codec.cpp \
+    streaming/video/clientgpumetrics.cpp \
     streaming/video/packed444.cpp \
     path.cpp \
     settings/mappingmanager.cpp \
@@ -225,6 +227,7 @@ HEADERS += \
     backend/sdslaunchparams.h \
     backend/nvpairingmanager.h \
     backend/computermanager.h \
+    backend/processmetrics.h \
     backend/streamsessionmanager.h \
     backend/boxartmanager.h \
     backend/certpinning.h \
@@ -252,6 +255,7 @@ HEADERS += \
     settings/mappingmanager.h \
     gui/sdlgamepadkeynavigation.h \
     streaming/video/overlaymanager.h \
+    streaming/video/clientgpumetrics.h \
     backend/systemproperties.h
 
 # secure-desktop-stream: shared clipboard and in-stream file transfer

@@ -3,6 +3,7 @@
 #include "lossless_hash.h"
 #include "path.h"
 #include "streaming/streamutils.h"
+#include "streaming/video/clientgpumetrics.h"
 
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -20,6 +21,21 @@
 #include <vector>
 
 namespace {
+
+void recordCompletedCmdMetrics(id<MTLCommandBuffer> completedCmd)
+{
+    if (!ClientGpuMetrics::isEnabled() || !completedCmd || completedCmd.status != MTLCommandBufferStatusCompleted) {
+        return;
+    }
+    const double dt = completedCmd.GPUEndTime - completedCmd.GPUStartTime;
+    if (dt > 0.0) {
+        ClientGpuMetrics::recordGpuWorkNs(static_cast<quint64>(dt * 1e9));
+    }
+    if (id<MTLDevice> dev = completedCmd.device) {
+        ClientGpuMetrics::setVramBytes(static_cast<quint64>([dev currentAllocatedSize]));
+    }
+    ClientGpuMetrics::maybeEmitStdoutReport();
+}
 
 struct alignas(16) MetalCopyRectParam
 {
@@ -763,6 +779,7 @@ struct LosslessMetalRenderer::Impl
             if (synchronous) {
                 [cmd commit];
                 [cmd waitUntilCompleted];
+                recordCompletedCmdMetrics(cmd);
                 bool cmdOk = false;
                 bool hashOk = false;
                 evaluateCompletedFrame(cmd, res, dstBuf, w, h, stride, verifyHash, hashAlgo, expectedHash,
@@ -788,6 +805,7 @@ struct LosslessMetalRenderer::Impl
             dispatch_semaphore_t sem = inflightSem;
             LosslessMetalRenderer* ownerPtr = owner;
             [cmd addCompletedHandler:^(id<MTLCommandBuffer> completedCmd) {
+                recordCompletedCmdMetrics(completedCmd);
                 bool cmdOk = false;
                 bool hashOk = false;
                 std::uint64_t hUs = 0;
@@ -1138,6 +1156,11 @@ void LosslessMetalRenderer::renderThreadLoop()
             }
 
             [re endEncoding];
+            if (ClientGpuMetrics::isEnabled()) {
+                [cmd addCompletedHandler:^(id<MTLCommandBuffer> completedCmd) {
+                    recordCompletedCmdMetrics(completedCmd);
+                }];
+            }
             [cmd presentDrawable:drawable];
             [cmd commit];
             [activeBuf release];

@@ -108,6 +108,8 @@ ApplicationWindow {
 
         // Display any modal dialogs for configuration warnings
         if (isGuiLaunch) {
+            StreamSessionManager.setComputerManager(ComputerManager)
+
             if (SystemProperties.isWow64) {
                 wow64Dialog.open()
             }
@@ -382,6 +384,24 @@ ApplicationWindow {
                 implicitWidth: activeStreamsLabel.implicitWidth + 18
                 implicitHeight: activeStreamsLabel.implicitHeight + 8
 
+                readonly property var clientTotal: StreamSessionManager.metricsRevision >= 0
+                                                   ? StreamSessionManager.totalClientMetrics
+                                                   : null
+
+                function formatPct(val) {
+                    return (val === undefined || val === null || val < 0) ? "—" : Math.round(val) + "%"
+                }
+
+                function formatMem(bytes) {
+                    if (bytes === undefined || bytes === null || bytes < 0) {
+                        return "—"
+                    }
+                    if (bytes >= 1073741824) {
+                        return (bytes / 1073741824).toFixed(1) + "G"
+                    }
+                    return Math.round(bytes / 1048576) + "M"
+                }
+
                 Label {
                     id: activeStreamsLabel
                     anchors.centerIn: parent
@@ -390,6 +410,24 @@ ApplicationWindow {
                     font.pointSize: 10
                     font.weight: Font.DemiBold
                 }
+
+                MouseArea {
+                    id: activeStreamsHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.NoButton
+                }
+
+                ToolTip.delay: 300
+                ToolTip.timeout: 6000
+                ToolTip.visible: activeStreamsHover.containsMouse
+                ToolTip.text: clientTotal
+                              ? qsTr("Moonlight clients total — CPU: %1 · GPU: %2 · RAM: %3 · VRAM: %4")
+                                    .arg(formatPct(clientTotal.clientCpu))
+                                    .arg(formatPct(clientTotal.clientGpu))
+                                    .arg(formatMem(clientTotal.clientRamBytes))
+                                    .arg(formatMem(clientTotal.clientVramBytes))
+                              : ""
             }
 
             NavigableToolButton {

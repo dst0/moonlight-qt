@@ -1,23 +1,105 @@
 #include "streamsessionmanager.h"
+
+#include "backend/certpinning.h"
+#include "backend/identitymanager.h"
+#include "backend/lanpolicy.h"
 #include "settings/streamingpreferences.h"
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QHostAddress>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QMetaObject>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcessEnvironment>
+#include <QSslConfiguration>
+#include <QUrl>
 #include <QtDebug>
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+
+constexpr qsizetype kMaxStdoutLineBytes = 4096;
+constexpr qsizetype kMaxStderrTailBytes = 2048;
+constexpr qint64 kMaxHostMetricsBodyBytes = 16384;
+constexpr int kMetricsPollIntervalMs = 2000;
+constexpr int kHostMetricsTimeoutMs = 3000;
+constexpr const char kClientGpuPrefix[] = "SDS_CLIENT_GPU ";
+
+bool parseOptionalPercent(const QJsonValue& val, double& out)
+{
+    if (val.isNull() || val.isUndefined()) {
+        out = -1.0;
+        return true;
+    }
+    if (!val.isDouble()) {
+        return false;
+    }
+    const double d = val.toDouble();
+    if (!std::isfinite(d) || d < 0.0 || d > 100.0) {
+        return false;
+    }
+    out = std::round(d * 10.0) / 10.0;
+    return true;
+}
+
+bool parseOptionalByteCount(const QJsonValue& val, bool allowMinusOne, qint64& out)
+{
+    if (val.isNull() || val.isUndefined()) {
+        out = -1;
+        return true;
+    }
+    if (!val.isDouble()) {
+        return false;
+    }
+    const double d = val.toDouble();
+    if (!std::isfinite(d) || std::floor(d) != d) {
+        return false;
+    }
+    if (allowMinusOne && d == -1.0) {
+        out = -1;
+        return true;
+    }
+    if (d < 0.0 || d > 9007199254740992.0) {
+        return false;
+    }
+    out = static_cast<qint64>(d);
+    return true;
+}
+
+} // namespace
 
 StreamSessionManager::StreamSessionManager(QObject* parent)
     : QObject(parent)
 {
+    m_Nam = new QNetworkAccessManager(this);
+    m_Nam->setProxy(QNetworkProxy::NoProxy);
+    m_Nam->setRedirectPolicy(QNetworkRequest::ManualRedirectPolicy);
+
+    m_MetricsTimer = new QTimer(this);
+    m_MetricsTimer->setInterval(kMetricsPollIntervalMs);
+    connect(m_MetricsTimer, &QTimer::timeout, this, &StreamSessionManager::pollAllStreamMetrics);
 }
 
 StreamSessionManager::~StreamSessionManager()
 {
+    if (m_MetricsTimer) {
+        m_MetricsTimer->stop();
+    }
     const auto keys = m_Streams.keys();
     for (const QString& uuid : keys) {
         auto it = m_Streams.find(uuid);
         if (it == m_Streams.end()) {
             continue;
         }
+        cancelHostMetricsReply(*it);
         QProcess* proc = it->process;
         m_Streams.erase(it);
         if (!proc) {
@@ -45,15 +127,173 @@ QStringList StreamSessionManager::activeComputerUuids() const
     return m_Streams.keys();
 }
 
+int StreamSessionManager::metricsRevision() const
+{
+    return m_MetricsRevision;
+}
+
+QVariantMap StreamSessionManager::totalClientMetrics() const
+{
+    double cpuSum = 0.0;
+    bool hasCpu = false;
+    double gpuSum = 0.0;
+    bool hasGpu = false;
+    qint64 ramSum = 0;
+    bool hasRam = false;
+    qint64 vramSum = 0;
+    bool hasVram = false;
+
+    for (auto it = m_Streams.cbegin(); it != m_Streams.cend(); ++it) {
+        if (it->clientCpuPercent >= 0.0) {
+            cpuSum += it->clientCpuPercent;
+            hasCpu = true;
+        }
+        if (it->clientGpuPercent >= 0.0) {
+            gpuSum += it->clientGpuPercent;
+            hasGpu = true;
+        }
+        if (it->clientRamBytes >= 0) {
+            ramSum += it->clientRamBytes;
+            hasRam = true;
+        }
+        if (it->clientVramBytes >= 0) {
+            vramSum += it->clientVramBytes;
+            hasVram = true;
+        }
+    }
+
+    QVariantMap out;
+    out.insert(QStringLiteral("activeCount"), m_Streams.size());
+    out.insert(QStringLiteral("clientCpu"), hasCpu ? std::clamp(std::round(cpuSum * 10.0) / 10.0, 0.0, 100.0) : -1.0);
+    out.insert(QStringLiteral("clientGpu"), hasGpu ? std::clamp(std::round(gpuSum * 10.0) / 10.0, 0.0, 100.0) : -1.0);
+    out.insert(QStringLiteral("clientRamBytes"), hasRam ? ramSum : -1);
+    out.insert(QStringLiteral("clientVramBytes"), hasVram ? vramSum : -1);
+    return out;
+}
+
+void StreamSessionManager::setComputerManager(QObject* computerManager)
+{
+    m_ComputerManagerObj = computerManager;
+}
+
 bool StreamSessionManager::isComputerStreaming(const QString& computerUuid) const
 {
     return !computerUuid.isEmpty() && m_Streams.contains(computerUuid);
+}
+
+QVariantMap StreamSessionManager::streamMetrics(const QString& computerUuid) const
+{
+    QVariantMap out;
+    auto it = m_Streams.constFind(computerUuid);
+    if (it == m_Streams.constEnd()) {
+        out.insert(QStringLiteral("clientCpu"), -1.0);
+        out.insert(QStringLiteral("clientGpu"), -1.0);
+        out.insert(QStringLiteral("clientRamBytes"), -1);
+        out.insert(QStringLiteral("clientVramBytes"), -1);
+        out.insert(QStringLiteral("hostCpu"), -1.0);
+        out.insert(QStringLiteral("hostGpu"), -1.0);
+        out.insert(QStringLiteral("hostRamBytes"), -1);
+        out.insert(QStringLiteral("hostVramBytes"), -1);
+        out.insert(QStringLiteral("hasHostMetrics"), false);
+        return out;
+    }
+
+    out.insert(QStringLiteral("clientCpu"), it->clientCpuPercent);
+    out.insert(QStringLiteral("clientGpu"), it->clientGpuPercent);
+    out.insert(QStringLiteral("clientRamBytes"), it->clientRamBytes);
+    out.insert(QStringLiteral("clientVramBytes"), it->clientVramBytes);
+    out.insert(QStringLiteral("hostCpu"), it->hostCpuPercent);
+    out.insert(QStringLiteral("hostGpu"), it->hostGpuPercent);
+    out.insert(QStringLiteral("hostRamBytes"), it->hostRamBytes);
+    out.insert(QStringLiteral("hostVramBytes"), it->hostVramBytes);
+    out.insert(QStringLiteral("hasHostMetrics"), it->hasHostMetrics);
+    return out;
 }
 
 void StreamSessionManager::setExecutableOverrideForTest(const QString& path, const QStringList& prefixArgs)
 {
     m_ExecutableOverride = path;
     m_PrefixArgsOverride = prefixArgs;
+}
+
+void StreamSessionManager::setHostMetricsTargetForTest(const QString& computerUuid, const HostMetricsTarget& target)
+{
+    if (target.host.isEmpty()) {
+        m_TestHostTargets.remove(computerUuid);
+    } else {
+        m_TestHostTargets.insert(computerUuid, target);
+    }
+}
+
+void StreamSessionManager::pollMetricsNowForTest()
+{
+    pollAllStreamMetrics();
+}
+
+bool StreamSessionManager::isHostMetricsRequestInFlightForTest(const QString& computerUuid) const
+{
+    const auto it = m_Streams.constFind(computerUuid);
+    return it != m_Streams.constEnd() && it->hostMetricsReply != nullptr;
+}
+
+bool StreamSessionManager::parseClientGpuMetricsLine(const QByteArray& line, double& gpuPercent, qint64& vramBytes)
+{
+    const QByteArray trimmed = line.trimmed();
+    constexpr qsizetype prefixLen = static_cast<qsizetype>(sizeof(kClientGpuPrefix) - 1);
+    if (!trimmed.startsWith(kClientGpuPrefix) || trimmed.size() <= prefixLen) {
+        return false;
+    }
+
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(trimmed.mid(prefixLen), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return false;
+    }
+
+    const QJsonObject obj = doc.object();
+    double gpu = -1.0;
+    qint64 vram = -1;
+    if (!parseOptionalPercent(obj.value(QStringLiteral("gpu_percent")), gpu) ||
+        !parseOptionalByteCount(obj.value(QStringLiteral("vram_bytes")), true, vram)) {
+        return false;
+    }
+    gpuPercent = gpu;
+    vramBytes = vram;
+    return true;
+}
+
+bool StreamSessionManager::parseHostMetricsJson(const QByteArray& jsonBytes,
+                                                double& cpuPercent,
+                                                double& gpuPercent,
+                                                qint64& ramBytes,
+                                                qint64& vramBytes)
+{
+    if (jsonBytes.isEmpty() || jsonBytes.size() > kMaxHostMetricsBodyBytes) {
+        return false;
+    }
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonBytes, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return false;
+    }
+
+    const QJsonObject obj = doc.object();
+    double cpu = -1.0;
+    double gpu = -1.0;
+    qint64 ram = -1;
+    qint64 vram = -1;
+    if (!parseOptionalPercent(obj.value(QStringLiteral("cpu_percent")), cpu) ||
+        !parseOptionalPercent(obj.value(QStringLiteral("gpu_percent")), gpu) ||
+        !parseOptionalByteCount(obj.value(QStringLiteral("ram_bytes")), false, ram) ||
+        !parseOptionalByteCount(obj.value(QStringLiteral("vram_bytes")), false, vram)) {
+        return false;
+    }
+
+    cpuPercent = cpu;
+    gpuPercent = gpu;
+    ramBytes = ram;
+    vramBytes = vram;
+    return true;
 }
 
 bool StreamSessionManager::launchStream(const QString& computerUuid, const QString& computerName, const QString& appName)
@@ -77,6 +317,9 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
 
     auto* process = new QProcess(this);
     process->setWorkingDirectory(QDir::currentPath());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("MOONLIGHT_METRICS_PIPE"), QStringLiteral("1"));
+    process->setProcessEnvironment(env);
 
     ActiveStream entry;
     entry.computerUuid = trimmedUuid;
@@ -113,10 +356,25 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
 
     // If FailedToStart fired synchronously inside start(), m_Streams no longer contains trimmedUuid.
     if (!m_Streams.contains(trimmedUuid)) {
+        updateMetricsTimerState();
         return false;
     }
 
+    // Seed CPU/RAM baseline immediately for this child PID.
+    if (auto it = m_Streams.find(trimmedUuid); it != m_Streams.end() && it->process) {
+        const qint64 pid = it->process->processId();
+        if (pid > 0) {
+            const ProcessMetrics::Snapshot snap = ProcessMetrics::sampleProcess(pid, it->localState);
+            if (snap.ramBytes >= 0) {
+                it->clientRamBytes = snap.ramBytes;
+            }
+        }
+    }
+
+    updateMetricsTimerState();
+    ++m_MetricsRevision;
     emit activeStreamsChanged();
+    emit streamMetricsChanged();
     return true;
 }
 
@@ -128,6 +386,7 @@ bool StreamSessionManager::stopStream(const QString& computerUuid)
     }
 
     it->stopping = true;
+    cancelHostMetricsReply(*it);
     if (it->process && it->process->state() != QProcess::NotRunning) {
         it->process->terminate();
     }
@@ -138,6 +397,7 @@ void StreamSessionManager::stopAllStreams()
 {
     for (auto it = m_Streams.begin(); it != m_Streams.end(); ++it) {
         it->stopping = true;
+        cancelHostMetricsReply(*it);
         if (it->process && it->process->state() != QProcess::NotRunning) {
             it->process->terminate();
         }
@@ -150,8 +410,57 @@ void StreamSessionManager::handleProcessReadyReadStdOut(const QString& computerU
     if (it == m_Streams.end() || it->process != process || !process) {
         return;
     }
-    // Drain stdout continuously so child processes never block on a full OS pipe buffer.
-    process->readAllStandardOutput();
+
+    // Drain stdout continuously so child processes never block on a full OS pipe buffer,
+    // while keeping line assembly strictly bounded.
+    const QByteArray chunk = process->readAllStandardOutput();
+    qsizetype start = 0;
+    bool updated = false;
+
+    while (start < chunk.size()) {
+        const qsizetype nl = chunk.indexOf('\n', start);
+        if (nl < 0) {
+            if (!it->discardingOversizedStdoutLine) {
+                const qsizetype rem = chunk.size() - start;
+                if (it->stdoutLineBuffer.size() + rem > kMaxStdoutLineBytes) {
+                    it->stdoutLineBuffer.clear();
+                    it->discardingOversizedStdoutLine = true;
+                } else {
+                    it->stdoutLineBuffer.append(chunk.constData() + start, rem);
+                }
+            }
+            break;
+        }
+
+        if (it->discardingOversizedStdoutLine) {
+            it->discardingOversizedStdoutLine = false;
+            it->stdoutLineBuffer.clear();
+        } else {
+            const qsizetype segLen = nl - start;
+            QByteArray fullLine;
+            if (it->stdoutLineBuffer.size() + segLen <= kMaxStdoutLineBytes) {
+                fullLine = std::move(it->stdoutLineBuffer);
+                fullLine.append(chunk.constData() + start, segLen);
+            }
+            it->stdoutLineBuffer.clear();
+
+            double gpu = -1.0;
+            qint64 vram = -1;
+            if (!fullLine.isEmpty() && parseClientGpuMetricsLine(fullLine, gpu, vram)) {
+                it->clientGpuPercent = gpu;
+                if (vram >= 0) {
+                    it->clientVramBytes = vram;
+                }
+                updated = true;
+            }
+        }
+        start = nl + 1;
+    }
+
+    if (updated) {
+        ++m_MetricsRevision;
+        emit streamMetricsChanged();
+    }
 }
 
 void StreamSessionManager::handleProcessReadyReadStdErr(const QString& computerUuid, QProcess* process)
@@ -160,7 +469,6 @@ void StreamSessionManager::handleProcessReadyReadStdErr(const QString& computerU
     if (it == m_Streams.end() || it->process != process || !process) {
         return;
     }
-    constexpr qsizetype kMaxStderrTailBytes = 2048;
     it->stderrTail.append(process->readAllStandardError());
     if (it->stderrTail.size() > kMaxStderrTailBytes) {
         it->stderrTail = it->stderrTail.right(kMaxStderrTailBytes);
@@ -181,6 +489,7 @@ void StreamSessionManager::handleProcessError(const QString& computerUuid, QProc
     const QString displayName = it->computerName;
     const bool stopping = it->stopping;
     const QString errorText = process ? process->errorString() : tr("Failed to start stream process.");
+    cancelHostMetricsReply(*it);
     m_Streams.erase(it);
 
     if (process) {
@@ -188,7 +497,10 @@ void StreamSessionManager::handleProcessError(const QString& computerUuid, QProc
         process->deleteLater();
     }
 
+    updateMetricsTimerState();
+    ++m_MetricsRevision;
     emit activeStreamsChanged();
+    emit streamMetricsChanged();
 
     if (!stopping) {
         emit streamLaunchFailed(displayName, errorText);
@@ -209,6 +521,7 @@ void StreamSessionManager::handleProcessFinished(const QString& computerUuid, QP
         tail.append(process->readAllStandardError());
     }
     const QString stderrText = QString::fromUtf8(tail).trimmed();
+    cancelHostMetricsReply(*it);
     m_Streams.erase(it);
 
     if (process) {
@@ -216,7 +529,10 @@ void StreamSessionManager::handleProcessFinished(const QString& computerUuid, QP
         process->deleteLater();
     }
 
+    updateMetricsTimerState();
+    ++m_MetricsRevision;
     emit activeStreamsChanged();
+    emit streamMetricsChanged();
 
     if (!stopping && (exitStatus != QProcess::NormalExit || exitCode != 0)) {
         QString detail = stderrText;
@@ -228,4 +544,248 @@ void StreamSessionManager::handleProcessFinished(const QString& computerUuid, QP
                 : detail;
         emit streamLaunchFailed(displayName, msg);
     }
+}
+
+void StreamSessionManager::updateMetricsTimerState()
+{
+    if (!m_MetricsTimer) {
+        return;
+    }
+    if (m_Streams.isEmpty()) {
+        if (m_MetricsTimer->isActive()) {
+            m_MetricsTimer->stop();
+        }
+    } else {
+        if (!m_MetricsTimer->isActive()) {
+            m_MetricsTimer->start();
+        }
+    }
+}
+
+void StreamSessionManager::cancelHostMetricsReply(ActiveStream& stream)
+{
+    if (stream.hostMetricsReply) {
+        QNetworkReply* reply = stream.hostMetricsReply;
+        stream.hostMetricsReply = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+}
+
+StreamSessionManager::HostMetricsTarget StreamSessionManager::resolveHostMetricsTarget(const QString& computerUuid) const
+{
+    if (const auto testIt = m_TestHostTargets.constFind(computerUuid); testIt != m_TestHostTargets.constEnd()) {
+        return *testIt;
+    }
+
+    HostMetricsTarget target;
+    if (!m_ComputerManagerObj) {
+        return target;
+    }
+
+    QVariantMap info;
+    if (!QMetaObject::invokeMethod(m_ComputerManagerObj,
+                                   "sdsMetricsTarget",
+                                   Qt::DirectConnection,
+                                   Q_RETURN_ARG(QVariantMap, info),
+                                   Q_ARG(QString, computerUuid))) {
+        return target;
+    }
+
+    target.host = info.value(QStringLiteral("host")).toString();
+    const int port = info.value(QStringLiteral("httpsPort")).toInt();
+    if (port > 0 && port <= 65535) {
+        target.httpsPort = static_cast<quint16>(port);
+    }
+    const QByteArray certPem = info.value(QStringLiteral("serverCertPem")).toByteArray();
+    if (!certPem.isEmpty()) {
+        target.serverCert = QSslCertificate(certPem, QSsl::Pem);
+    }
+
+    QSslConfiguration identity = IdentityManager::get()->getSslConfig();
+    target.clientCert = identity.localCertificate();
+    target.clientKey = identity.privateKey();
+    return target;
+}
+
+void StreamSessionManager::pollAllStreamMetrics()
+{
+    if (m_Streams.isEmpty()) {
+        updateMetricsTimerState();
+        return;
+    }
+
+    const QStringList uuids = m_Streams.keys();
+    bool localUpdated = false;
+
+    for (const QString& uuid : uuids) {
+        auto it = m_Streams.find(uuid);
+        if (it == m_Streams.end()) {
+            continue;
+        }
+        if (it->process && it->process->state() == QProcess::Running) {
+            const qint64 pid = it->process->processId();
+            if (pid > 0) {
+                const ProcessMetrics::Snapshot snap = ProcessMetrics::sampleProcess(pid, it->localState);
+                if (snap.valid) {
+                    if (snap.cpuPercent >= 0.0) {
+                        it->clientCpuPercent = snap.cpuPercent;
+                    }
+                    if (snap.ramBytes >= 0) {
+                        it->clientRamBytes = snap.ramBytes;
+                    }
+                    if (snap.gpuPercent >= 0.0) {
+                        it->clientGpuPercent = snap.gpuPercent;
+                    }
+                    if (snap.vramBytes >= 0) {
+                        it->clientVramBytes = snap.vramBytes;
+                    }
+                    localUpdated = true;
+                }
+            }
+        }
+        if (!it->stopping && !it->hostMetricsUnsupported && !it->hostMetricsReply) {
+            pollHostMetricsForStream(uuid);
+        }
+    }
+
+    if (localUpdated) {
+        ++m_MetricsRevision;
+        emit streamMetricsChanged();
+    }
+}
+
+void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid)
+{
+    auto it = m_Streams.find(computerUuid);
+    if (it == m_Streams.end() || !m_Nam) {
+        return;
+    }
+
+    const HostMetricsTarget target = resolveHostMetricsTarget(computerUuid);
+    QHostAddress parsedHost;
+    if (target.host.isEmpty() ||
+        !parsedHost.setAddress(target.host) ||
+        !LanPolicy::isPermittedConnectionTarget(parsedHost) ||
+        target.httpsPort == 0 ||
+        target.serverCert.isNull() ||
+        target.clientCert.isNull() ||
+        target.clientKey.isNull()) {
+        return;
+    }
+
+    QUrl url;
+    url.setScheme(QStringLiteral("https"));
+    url.setHost(parsedHost.toString());
+    url.setPort(target.httpsPort);
+    url.setPath(QStringLiteral("/sds/v1/metrics"));
+    if (!url.isValid()) {
+        return;
+    }
+
+    // Strict pinning + TLS 1.3+ + post-quantum X25519MLKEM768 + mTLS client identity.
+    QSslConfiguration ssl = CertPinning::restrictToPinned(QSslConfiguration::defaultConfiguration(), target.serverCert);
+    ssl.setPeerVerifyMode(QSslSocket::VerifyPeer);
+    ssl.setLocalCertificate(target.clientCert);
+    ssl.setPrivateKey(target.clientKey);
+
+    QNetworkRequest request(url);
+    request.setSslConfiguration(ssl);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+    request.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    request.setTransferTimeout(kHostMetricsTimeoutMs);
+
+    QNetworkReply* reply = m_Nam->get(request);
+    reply->setReadBufferSize(kMaxHostMetricsBodyBytes + 1);
+    CertPinning::enforce(reply, target.serverCert);
+    it->hostMetricsReply = reply;
+
+    connect(reply, &QNetworkReply::downloadProgress, this, [reply](qint64 bytesReceived, qint64 bytesTotal) {
+        if (bytesReceived > kMaxHostMetricsBodyBytes || bytesTotal > kMaxHostMetricsBodyBytes) {
+            reply->setProperty("sdsOversize", true);
+            reply->abort();
+        }
+    });
+    connect(reply, &QIODevice::readyRead, this, [reply]() {
+        if (reply->bytesAvailable() > kMaxHostMetricsBodyBytes) {
+            reply->setProperty("sdsOversize", true);
+            reply->abort();
+        }
+    });
+
+    connect(reply, &QNetworkReply::finished, this, [this, computerUuid, reply]() {
+        auto streamIt = m_Streams.find(computerUuid);
+        if (streamIt == m_Streams.end() || streamIt->hostMetricsReply != reply) {
+            reply->deleteLater();
+            return;
+        }
+        streamIt->hostMetricsReply = nullptr;
+
+        auto clearStaleHostMetrics = [this, &streamIt]() {
+            if (streamIt->hasHostMetrics) {
+                streamIt->hasHostMetrics = false;
+                streamIt->hostCpuPercent = -1.0;
+                streamIt->hostGpuPercent = -1.0;
+                streamIt->hostRamBytes = -1;
+                streamIt->hostVramBytes = -1;
+                ++m_MetricsRevision;
+                emit streamMetricsChanged();
+            }
+        };
+
+        const bool rejected = CertPinning::wasRejected(reply);
+        const bool oversize = reply->property("sdsOversize").toBool();
+        const bool hasRedirect = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).isValid();
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QNetworkReply::NetworkError netErr = reply->error();
+        const QByteArray payload = (!rejected && !oversize && !hasRedirect && httpStatus == 200 && netErr == QNetworkReply::NoError)
+                ? reply->read(kMaxHostMetricsBodyBytes + 1)
+                : QByteArray();
+        reply->deleteLater();
+
+        if (rejected || hasRedirect || (httpStatus >= 300 && httpStatus < 400)) {
+            clearStaleHostMetrics();
+            return;
+        }
+        if (httpStatus == 404) {
+            streamIt->hostMetricsUnsupported = true;
+            clearStaleHostMetrics();
+            return;
+        }
+        if (httpStatus == 401 || httpStatus == 403 || httpStatus == 409) {
+            clearStaleHostMetrics();
+            return;
+        }
+        if (oversize || payload.size() > kMaxHostMetricsBodyBytes || netErr != QNetworkReply::NoError || httpStatus != 200) {
+            if (httpStatus != 429) {
+                ++streamIt->hostMetricsConsecutiveFailures;
+                if (streamIt->hostMetricsConsecutiveFailures >= 3) {
+                    clearStaleHostMetrics();
+                }
+            }
+            return;
+        }
+
+        double cpu = -1.0;
+        double gpu = -1.0;
+        qint64 ram = -1;
+        qint64 vram = -1;
+        if (!parseHostMetricsJson(payload, cpu, gpu, ram, vram)) {
+            return;
+        }
+
+        streamIt->hostMetricsConsecutiveFailures = 0;
+        streamIt->hostCpuPercent = cpu;
+        streamIt->hostGpuPercent = gpu;
+        streamIt->hostRamBytes = ram;
+        streamIt->hostVramBytes = vram;
+        streamIt->hasHostMetrics = true;
+        ++m_MetricsRevision;
+        emit streamMetricsChanged();
+    });
 }

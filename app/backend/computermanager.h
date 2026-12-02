@@ -236,6 +236,8 @@ public:
 
     QVector<NvComputer*> getComputers();
 
+    Q_INVOKABLE QVariantMap sdsMetricsTarget(const QString& uuid);
+
     // computer is deleted inside this call
     void deleteHost(NvComputer* computer);
 
