@@ -12,6 +12,7 @@
 
 #include "streaming/video/lossless_client.h"
 #include "streaming/video/lossless_codec.h"
+#include "streaming/video/lossless_cursor.h"
 #include "streaming/video/lossless_hash.h"
 #include "testcerts.h"
 #include "tests.h"
@@ -1663,6 +1664,126 @@ private slots:
         QVERIFY(!hadShape);
         QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(1));
         QCOMPARE(host.upgrades, 1);
+    }
+
+    void cursorHeaderAndRenderPolicyAreBounded()
+    {
+        using namespace sds::lossless;
+        cursor_packet_t c;
+        c.flags = CURSOR_FLAG_VISIBLE | CURSOR_FLAG_SHAPE;
+        c.width = MAX_CURSOR_DIM;
+        c.height = MAX_CURSOR_DIM;
+        c.hot_x = MAX_CURSOR_DIM - 1;
+        c.hot_y = 0;
+        c.bgra.assign(static_cast<std::size_t>(MAX_CURSOR_DIM) * MAX_CURSOR_DIM * 4u, 0x22u);
+        std::vector<uint8_t> wire;
+        QVERIFY(serialize_cursor_packet(c, wire));
+        cursor_packet_t meta;
+        std::uint32_t shapeLen = 0;
+        QVERIFY(parse_cursor_header(wire.data(), wire.size(), meta, shapeLen));
+        QCOMPARE(shapeLen, static_cast<std::uint32_t>(MAX_CURSOR_DIM * MAX_CURSOR_DIM * 4));
+
+        auto withU16 = [&](int off, uint16_t v) {
+            std::vector<uint8_t> x(wire.begin(), wire.begin() + CURSOR_HEADER_SIZE);
+            x[static_cast<std::size_t>(off)] = static_cast<uint8_t>(v & 0xFFu);
+            x[static_cast<std::size_t>(off) + 1] = static_cast<uint8_t>(v >> 8);
+            return x;
+        };
+        auto withU32 = [&](int off, uint32_t v) {
+            std::vector<uint8_t> x(wire.begin(), wire.begin() + CURSOR_HEADER_SIZE);
+            for (int i = 0; i < 4; ++i) {
+                x[static_cast<std::size_t>(off + i)] = static_cast<uint8_t>(v >> (8 * i));
+            }
+            return x;
+        };
+        const std::vector<std::vector<uint8_t>> rejected = {
+            withU16(4, 2),                                  // protocol version
+            withU16(6, 0x0004),                             // unknown flag bit
+            withU16(20, 0),                                 // zero width with a shape
+            withU16(22, MAX_CURSOR_DIM + 1),                // height above the cap
+            withU16(16, MAX_CURSOR_DIM),                    // hotspot x == width
+            withU16(18, MAX_CURSOR_DIM),                    // hotspot y == height
+            withU32(24, MAX_CURSOR_DIM * MAX_CURSOR_DIM * 4 - 4), // short image
+            withU32(24, MAX_CURSOR_DIM * MAX_CURSOR_DIM * 4 + 4), // long image
+            withU32(24, 0xFFFFFFFFu),                       // huge image
+        };
+        for (const auto& x : rejected) {
+            QVERIFY(!parse_cursor_header(x.data(), x.size(), meta, shapeLen));
+            QCOMPARE(shapeLen, 0u);
+        }
+        {
+            // No shape: no image bytes allowed
+            std::vector<uint8_t> x = withU16(6, CURSOR_FLAG_VISIBLE);
+            QVERIFY(!parse_cursor_header(x.data(), x.size(), meta, shapeLen));
+            x = withU32(24, 0);
+            x[6] = static_cast<uint8_t>(CURSOR_FLAG_VISIBLE);
+            QVERIFY(parse_cursor_header(x.data(), x.size(), meta, shapeLen));
+            QVERIFY(!parse_cursor_header(x.data(), CURSOR_HEADER_SIZE - 1, meta, shapeLen));
+        }
+
+        // The render-time check never trusts the fields on their own
+        QVERIFY(cursor_image_renderable(c));
+        cursor_packet_t r = c;
+        r.flags = CURSOR_FLAG_SHAPE;
+        QVERIFY(!cursor_image_renderable(r));
+        r = c;
+        r.bgra.pop_back();
+        QVERIFY(!cursor_image_renderable(r));
+        r = c;
+        r.width = MAX_CURSOR_DIM + 1;
+        r.bgra.resize(static_cast<std::size_t>(r.width) * r.height * 4u);
+        QVERIFY(!cursor_image_renderable(r));
+        r = c;
+        r.hot_x = c.width;
+        QVERIFY(!cursor_image_renderable(r));
+        r = c;
+        r.width = 0;
+        r.bgra.clear();
+        QVERIFY(!cursor_image_renderable(r));
+
+        // Scaled size and hotspot stay within MAX_CURSOR_DIM whatever the window size
+        cursor_geometry_t g;
+        QVERIFY(compute_cursor_geometry(c, 640, 360, 7680, 4320, g));
+        QCOMPARE(g.width, MAX_CURSOR_DIM);
+        QCOMPARE(g.height, MAX_CURSOR_DIM);
+        QVERIFY(g.hot_x >= 0 && g.hot_x < g.width);
+        QCOMPARE(g.hot_y, 0);
+        QVERIFY(compute_cursor_geometry(c, 1, 1, 16384, 16384, g));
+        QCOMPARE(g.width, MAX_CURSOR_DIM);
+        QVERIFY(compute_cursor_geometry(c, 16384, 16384, 1, 1, g));
+        QCOMPARE(g.width, 1);
+        QCOMPARE(g.height, 1);
+        QCOMPARE(g.hot_x, 0);
+        QVERIFY(compute_cursor_geometry(c, 0, -5, 0, 0, g));
+        QVERIFY(g.width >= 1 && g.width <= MAX_CURSOR_DIM);
+        cursor_packet_t small = c;
+        small.width = 32;
+        small.height = 32;
+        small.hot_x = 31;
+        small.hot_y = 31;
+        small.bgra.assign(32u * 32u * 4u, 0u);
+        QVERIFY(compute_cursor_geometry(small, 1920, 1080, 1920, 1080, g));
+        QCOMPARE(g.width, 32);
+        QCOMPARE(g.height, 32);
+        QCOMPARE(g.hot_x, 31);
+        QCOMPARE(g.hot_y, 31);
+        QVERIFY(!compute_cursor_geometry(r, 1920, 1080, 1920, 1080, g));
+
+        // OS cursors are created at most once per kMinCursorApplyIntervalMs
+        cursor_rate_gate_t gate;
+        QCOMPARE(gate.admit(1000), 0);
+        QCOMPARE(gate.admit(1005), kMinCursorApplyIntervalMs - 5);
+        QCOMPARE(gate.admit(1000 + kMinCursorApplyIntervalMs), 0);
+        QCOMPARE(gate.admit(500), 0); // clock went backwards: restart, never block
+        gate.reset();
+        int applied = 0;
+        for (int t = 0; t < 1000; ++t) {
+            if (gate.admit(10000 + t) == 0) {
+                ++applied;
+            }
+        }
+        QVERIFY(applied <= kMaxCursorAppliesPerSecond + 1);
+        QVERIFY(applied >= kMaxCursorAppliesPerSecond - 1);
     }
 
     void cpuEncoderBench()

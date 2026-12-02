@@ -61,6 +61,7 @@ SOURCES += \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.cpp \
     $$APP_DIR/streaming/video/lossless_client.cpp \
     $$APP_DIR/streaming/video/lossless_codec.cpp \
+    $$APP_DIR/streaming/video/lossless_cursor.cpp \
     $$APP_DIR/streaming/video/lossless_hash.cpp \
     $$APP_DIR/streaming/video/packed444.cpp
 
@@ -75,6 +76,7 @@ HEADERS += \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.h \
     $$APP_DIR/streaming/video/lossless_client.h \
     $$APP_DIR/streaming/video/lossless_codec.h \
+    $$APP_DIR/streaming/video/lossless_cursor.h \
     $$APP_DIR/streaming/video/lossless_hash.h \
     $$APP_DIR/streaming/video/packed444.h
 

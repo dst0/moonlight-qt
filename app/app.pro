@@ -298,12 +298,14 @@ macx {
 SOURCES += \
     streaming/video/lossless_client.cpp \
     streaming/video/lossless_codec.cpp \
+    streaming/video/lossless_cursor.cpp \
     streaming/video/lossless_decoder.cpp \
     streaming/video/lossless_hash.cpp \
     streaming/video/lossless_sdl.cpp
 HEADERS += \
     streaming/video/lossless_client.h \
     streaming/video/lossless_codec.h \
+    streaming/video/lossless_cursor.h \
     streaming/video/lossless_decoder.h \
     streaming/video/lossless_hash.h \
     streaming/video/lossless_renderer.h \

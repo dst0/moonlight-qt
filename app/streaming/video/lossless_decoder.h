@@ -3,6 +3,7 @@
 #include "decoder.h"
 #include "lossless_client.h"
 #include "lossless_codec.h"
+#include "lossless_cursor.h"
 #include "lossless_renderer.h"
 #include "streaming/video/overlaymanager.h"
 
@@ -59,6 +60,10 @@ private:
     bool m_LastCursorConnected = false;
     sds::lossless::cursor_packet_t m_LastCursorPkt {};
     SDL_Cursor* m_ActiveCursor = nullptr;
+    sds::lossless::cursor_rate_gate_t m_CursorGate;
+    bool m_CursorDeferred = false;
+    std::int64_t m_CursorDeferredUntilMs = 0;
+    int m_CursorTimer = 0;
 
     std::atomic<std::uint64_t> m_ReceivedFrames {0};
     std::atomic<std::uint64_t> m_DecodedFrames {0};
