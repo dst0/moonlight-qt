@@ -1152,3 +1152,73 @@ bool LosslessMetalRenderer::runHeadlessPresentSelfTest(int streamWidth,
     }
     return true;
 }
+
+bool LosslessMetalRenderer::runHeadlessInnerChecksSelfTest(int streamWidth,
+                                                           int streamHeight,
+                                                           const std::vector<std::uint8_t>& wrongSizePacket,
+                                                           HeadlessInnerCheckResult& out)
+{
+    out = HeadlessInnerCheckResult {};
+    sds::lossless::frame_header_t hdr {};
+    if (!sds::lossless::parse_frame_header(wrongSizePacket.data(), wrongSizePacket.size(), hdr) ||
+        (static_cast<int>(hdr.width) == streamWidth && static_cast<int>(hdr.height) == streamHeight)) {
+        return false;
+    }
+
+    LosslessMetalRenderer r;
+    r.m_StreamWidth = streamWidth;
+    r.m_StreamHeight = streamHeight;
+    r.m_CpuDecoder.set_expected_size(streamWidth, streamHeight);
+    r.m_Impl = new Impl();
+    r.m_Impl->owner = &r;
+    r.m_Impl->expectedWidth = streamWidth;
+    r.m_Impl->expectedHeight = streamHeight;
+    if (!r.m_Impl->init(true, nullptr, false)) {
+        return false;
+    }
+    r.m_GpuPipelineReady = true;
+
+    bool hashOk = false;
+    std::uint64_t hashUs = 0;
+    out.ringAcceptedWrongSize = r.m_Impl->gpuDecodeFrame(wrongSizePacket.data(), wrongSizePacket.size(), hdr,
+                                                         true, true, hashOk, nullptr, hashUs);
+    sds::lossless::frame_header_t claimed = hdr;
+    claimed.width = static_cast<std::uint32_t>(streamWidth);
+    claimed.height = static_cast<std::uint32_t>(streamHeight);
+    out.ringAcceptedMismatchedHeader = r.m_Impl->gpuDecodeFrame(wrongSizePacket.data(), wrongSizePacket.size(), claimed,
+                                                                true, true, hashOk, nullptr, hashUs);
+    r.m_Impl->drainInFlight();
+    for (int i = 0; i < Impl::kInFlight; ++i) {
+        out.ringPacketBytes = std::max(out.ringPacketBytes, r.m_Impl->ring[i].capPacketBytes);
+    }
+
+    @autoreleasepool {
+        const NSUInteger goodBytes = static_cast<NSUInteger>(streamWidth) * static_cast<NSUInteger>(streamHeight) * 4u;
+        const NSUInteger wrongBytes = static_cast<NSUInteger>(hdr.width) * static_cast<NSUInteger>(hdr.height) * 4u;
+        id<MTLBuffer> wrongBuf = [r.m_Impl->device newBufferWithLength:wrongBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> shortBuf = [r.m_Impl->device newBufferWithLength:goodBytes - 4u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> goodBuf = [r.m_Impl->device newBufferWithLength:goodBytes options:MTLResourceStorageModeShared];
+        if (!wrongBuf || !shortBuf || !goodBuf) {
+            [wrongBuf release];
+            [shortBuf release];
+            [goodBuf release];
+            return false;
+        }
+        auto published = [&r]() {
+            std::lock_guard lock(r.m_RenderMutex);
+            return r.m_PublishedCount;
+        };
+        r.publishFrame(wrongBuf, static_cast<int>(hdr.width), static_cast<int>(hdr.height), 1);
+        out.publishedWrongSize = published() != 0;
+        r.publishFrame(shortBuf, streamWidth, streamHeight, 2);
+        out.publishedShortBuffer = published() != 0;
+        r.publishFrame(goodBuf, streamWidth, streamHeight, 3);
+        out.publishedValid = published() == 1;
+        [wrongBuf release];
+        [shortBuf release];
+        [goodBuf release];
+    }
+    out.rejectedPublishes = r.m_RejectedPublishes.load(std::memory_order_relaxed);
+    out.publishedFrames = r.m_PublishedCount;
+    return true;
+}

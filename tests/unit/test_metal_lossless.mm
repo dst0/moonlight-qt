@@ -404,6 +404,23 @@ private slots:
         QCOMPARE(res.accepted, (std::vector<bool>{false, false}));
         QCOMPARE(res.publishedFrames, static_cast<std::uint64_t>(0));
         QCOMPARE(res.maxRingPacketBytes, static_cast<std::size_t>(0));
+
+        // The inner checks on their own (presentPacket() bypassed): the decode ring refuses
+        // the wrong-size frame both under its own header and when told the negotiated size,
+        // without growing a ring buffer; publishFrame() refuses a wrong size and a short
+        // buffer and accepts only the negotiated size with a full buffer.
+        LosslessMetalRenderer::HeadlessInnerCheckResult inner;
+        QVERIFY(LosslessMetalRenderer::runHeadlessInnerChecksSelfTest(w, h, wrongKey, inner));
+        QVERIFY(!inner.ringAcceptedWrongSize);
+        QVERIFY(!inner.ringAcceptedMismatchedHeader);
+        QCOMPARE(inner.ringPacketBytes, static_cast<std::size_t>(0));
+        QVERIFY(!inner.publishedWrongSize);
+        QVERIFY(!inner.publishedShortBuffer);
+        QVERIFY(inner.publishedValid);
+        QCOMPARE(inner.rejectedPublishes, static_cast<std::uint64_t>(2));
+        QCOMPARE(inner.publishedFrames, static_cast<std::uint64_t>(1));
+        // The helper refuses a packet that already has the negotiated size
+        QVERIFY(!LosslessMetalRenderer::runHeadlessInnerChecksSelfTest(w, h, key, inner));
     }
 
     void metalGpuComputeEncodeAndDecodeCrossParity()

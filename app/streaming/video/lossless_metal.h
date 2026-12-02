@@ -77,6 +77,26 @@ public:
                                            const std::vector<const std::vector<std::uint8_t>*>& packets,
                                            HeadlessPresentResult& out);
 
+    struct HeadlessInnerCheckResult
+    {
+        bool ringAcceptedWrongSize = true;        // gpuDecodeFrame() with the packet's own header
+        bool ringAcceptedMismatchedHeader = true; // gpuDecodeFrame() told the negotiated size
+        std::size_t ringPacketBytes = 0;          // largest ring packet buffer afterwards
+        bool publishedWrongSize = true;           // publishFrame() with the packet's size
+        bool publishedShortBuffer = true;         // publishFrame() with a too small buffer
+        bool publishedValid = false;              // control: negotiated size, full buffer
+        std::uint64_t rejectedPublishes = 0;
+        std::uint64_t publishedFrames = 0;
+    };
+
+    // Calls the decode ring (gpuDecodeFrame) and publishFrame() directly, bypassing
+    // presentPacket()'s size check, for a streamWidth x streamHeight stream and a packet of
+    // another size, so their own checks are exercised.
+    static bool runHeadlessInnerChecksSelfTest(int streamWidth,
+                                               int streamHeight,
+                                               const std::vector<std::uint8_t>& wrongSizePacket,
+                                               HeadlessInnerCheckResult& out);
+
 private:
     void publishFrame(void* mtlBufferPtr, int w, int h, std::uint64_t seq);
     void renderThreadLoop();
