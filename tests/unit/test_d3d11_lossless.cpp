@@ -1,4 +1,7 @@
-#ifdef Q_OS_WIN32
+// Q_OS_WIN32 is not defined until a Qt header is included, so this prologue must
+// test the compiler macro; otherwise <windows.h> (pulled in through QtTest)
+// defines min()/max() macros that break std::max(...) below.
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
