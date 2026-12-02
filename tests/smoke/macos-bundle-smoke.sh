@@ -12,13 +12,15 @@
 # Every launch carries canary plants in its environment: SDL3_DYNAMIC_API, QT_VULKAN_LIB with
 # QSG_RHI_BACKEND=vulkan, OPENSSL_CONF (naming a provider module) and QT_PLUGIN_PATH. Each
 # points at a canary dylib built here whose constructor writes a marker file when it loads.
-#   1. Control: the canaries work (loaded outside the app), and the real binary started
-#      directly (bypassing the launcher) shows the pre-main() gap: sdl2-compat's constructor
-#      loads the SDL3_DYNAMIC_API canary. The in-process second layer must still stop the
-#      Vulkan, OpenSSL and plugin-path plants.
-#   2. The bundle as macOS launches it (CFBundleExecutable = launcher): no marker may appear.
-# For both launches the test checks that the main window loaded, the app exited normally, no
-# QML or plugin errors were logged, and every loaded Qt/QML plugin lives inside the bundle.
+#   1. Controls: the canaries work (loaded outside the app); the real binary started directly
+#      (bypassing the launcher) with SDL3_DYNAMIC_API shows the pre-main() gap: sdl2-compat's
+#      constructor loads the canary (plain SDL then aborts on the bogus library); and the real
+#      binary started directly with the other plants shows the in-process second layer and the
+#      Metal pin stop them.
+#   2. The bundle as macOS launches it (CFBundleExecutable = launcher), with every plant: no
+#      marker may appear.
+# For the full launches the test checks that the main window loaded, the app exited normally,
+# no QML or plugin errors were logged, and every loaded Qt/QML plugin lives inside the bundle.
 # Finally it deletes the test Keychain item and the temporary folder. The user's real settings
 # and identity are never touched. A window appears for a few seconds per launch; no input is
 # sent.
@@ -122,13 +124,14 @@ if [[ -n "$OPENSSL_BIN" ]]; then
     clear_markers
 fi
 
-CANARY_ENV=(
-    "SDL3_DYNAMIC_API=$CANARY/canary-sdl.dylib"
+SDL_PLANT=("SDL3_DYNAMIC_API=$CANARY/canary-sdl.dylib")
+OTHER_PLANTS=(
     "QT_VULKAN_LIB=$CANARY/canary-vulkan.dylib"
     "QSG_RHI_BACKEND=vulkan"
     "OPENSSL_CONF=$CANARY/openssl.cnf"
     "QT_PLUGIN_PATH=$CANARY/plugins"
 )
+CANARY_ENV=()
 
 # ---- launches -----------------------------------------------------------------------------
 touch "$WORK/portable.dat"
@@ -140,7 +143,7 @@ run_app() { # <label> <executable>
     rm -f "$WORK"/Moonlight-*.log
     echo "-- [$label] launching $exe in portable mode from $WORK"
     set +e
-    env "${CANARY_ENV[@]}" SDS_STARTUP_SMOKE_TEST=1 QML_IMPORT_TRACE=1 QT_DEBUG_PLUGINS=1 \
+    env ${CANARY_ENV[@]+"${CANARY_ENV[@]}"} SDS_STARTUP_SMOKE_TEST=1 QML_IMPORT_TRACE=1 QT_DEBUG_PLUGINS=1 \
         /usr/bin/timeout 120 "$exe" >"$WORK/stdout-$label.txt" 2>&1
     status=$?
     set -e
@@ -189,21 +192,31 @@ run_app() { # <label> <executable>
     echo "-- [$label] $(wc -l <"$WORK/loaded-plugins-$label.txt" | tr -d ' ') plugin(s) loaded, all checked; markers: $(markers)"
 }
 
-# 1. Control: the real binary without the launcher
-run_app direct "$REAL_BIN"
+# 1a. Control: the real binary without the launcher, SDL3_DYNAMIC_API only. The variable is
+#     read before main(), so the canary loads (and plain SDL then aborts on it).
+echo "-- [direct-sdl] launching $REAL_BIN with SDL3_DYNAMIC_API"
+env "${SDL_PLANT[@]}" SDS_STARTUP_SMOKE_TEST=1 /usr/bin/timeout 120 "$REAL_BIN" \
+    >"$WORK/stdout-direct-sdl.txt" 2>&1 || true
 if [[ ! -f "$CANARY/marker-sdl" ]]; then
     echo "error: control: SDL3_DYNAMIC_API did not reach the real binary; the canary is ineffective" >&2
     fail=1
+else
+    echo "-- [direct-sdl] canary loaded before main(), as expected without the launcher"
 fi
-for name in vulkan openssl plugin; do
-    if [[ -f "$CANARY/marker-$name" ]]; then
-        echo "error: control: the in-process layer let the $name canary load" >&2
-        fail=1
-    fi
-done
 clear_markers
 
-# 2. The bundle as macOS starts it
+# 1b. Control: the real binary without the launcher, the other plants: the in-process layer
+#     (macOS bundle only) and the Metal pin must stop them, and the app must start.
+CANARY_ENV=("${OTHER_PLANTS[@]}")
+run_app direct "$REAL_BIN"
+if [[ -n "$(markers)" ]]; then
+    echo "error: control: the in-process layer let canary code run: $(markers)" >&2
+    fail=1
+fi
+clear_markers
+
+# 2. The bundle as macOS starts it, with every plant
+CANARY_ENV=("${SDL_PLANT[@]}" "${OTHER_PLANTS[@]}")
 run_app bundle "$LAUNCHER"
 if [[ -n "$(markers)" ]]; then
     echo "error: canary code ran in the app: $(markers)" >&2
