@@ -111,7 +111,11 @@ QList<QPair<int, QStringList>> conditionsAtUses(const QString& source, const QSt
     QStringList conditions;
     const QStringList lines = source.split(QLatin1Char('\n'));
     for (int i = 0; i < lines.size(); ++i) {
-        const QString line = lines.at(i).trimmed();
+        QString line = lines.at(i).trimmed();
+        if (line.startsWith(QLatin1Char('#'))) {
+            // "#  ifdef X" -> "#ifdef X"
+            line = QLatin1Char('#') + line.mid(1).trimmed();
+        }
         if (line.startsWith(QLatin1String("#if"))) {
             conditions.append(line);
             continue;
@@ -133,6 +137,34 @@ QList<QPair<int, QStringList>> conditionsAtUses(const QString& source, const QSt
         }
     }
     return uses;
+}
+
+// Uses that sit under any preprocessor condition (line and condition), for rules that must
+// hold on every platform.
+QStringList conditionalUses(const QList<QPair<int, QStringList>>& uses)
+{
+    QStringList problems;
+    for (const auto& use : uses) {
+        if (!use.second.isEmpty()) {
+            problems.append(QStringLiteral("line %1 under %2").arg(use.first).arg(use.second.join(QLatin1String(" / "))));
+        }
+    }
+    return problems;
+}
+
+// True when one of the active conditions is exactly `#ifdef QT_TESTCASE_BUILDDIR` or
+// `#if defined(QT_TESTCASE_BUILDDIR)` (unit-test builds only). Negations, #elif and #else
+// branches and compound conditions never count.
+bool underTestOnlyGuard(const QStringList& conditions)
+{
+    static const QRegularExpression guard(QStringLiteral(
+        "^#\\s*(?:ifdef\\s+QT_TESTCASE_BUILDDIR|if\\s+defined\\s*\\(\\s*QT_TESTCASE_BUILDDIR\\s*\\))\\s*$"));
+    for (const QString& condition : conditions) {
+        if (guard.match(condition.trimmed()).hasMatch()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 QStringList appSources()
@@ -811,42 +843,41 @@ private slots:
     {
         // d371cfd1 made the Windows download folder work, but every write of received bytes
         // still sat inside `#ifdef Q_OS_UNIX` while the file hash was computed over the bytes in
-        // memory, so Windows saved empty files that passed the X-SDS-File-Sha256 check.
+        // memory, so Windows saved empty files that passed the X-SDS-File-Sha256 check. Every
+        // writeAll() use must be unconditional: any #if/#ifdef/#ifndef/#else around one could
+        // leave out a platform.
         const QString src = stripComments(readFile(sourceRoot() + QStringLiteral("/app/backend/sdsclient.cpp")));
         QVERIFY(!src.isEmpty());
-        QStringList problems;
         const auto uses = conditionsAtUses(src, QStringLiteral("writeAll("));
-        for (const auto& use : uses) {
-            for (const QString& condition : use.second) {
-                if (condition.contains(QLatin1String("Q_OS_UNIX")) || condition.contains(QLatin1String("Q_OS_DARWIN")) ||
-                    condition.contains(QLatin1String("Q_OS_MAC"))) {
-                    problems.append(QStringLiteral("line %1 under %2").arg(use.first).arg(condition));
-                }
-            }
-        }
+        const QStringList problems = conditionalUses(uses);
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QLatin1Char('\n'))));
         // The definition, the outbox download and the lazy clipboard staging
         QVERIFY(uses.size() >= 3);
+
+        // The scanner flags writes under any condition, whatever its direction
+        const QString sample = QStringLiteral(
+            "writeAll(a);\n"
+            "#ifdef Q_OS_UNIX\nwriteAll(b);\n#endif\n"
+            "#ifndef Q_OS_WIN\nwriteAll(c);\n#endif\n"
+            "#if !defined(Q_OS_WIN)\nwriteAll(d);\n#endif\n"
+            "#ifdef Q_OS_WIN\n#else\nwriteAll(e);\n#endif\n");
+        QCOMPARE(conditionalUses(conditionsAtUses(sample, QStringLiteral("writeAll("))).size(), 4);
     }
 
     void shaderSourceNeverComesFromTheEnvironment()
     {
         // d18bb785 let loadMetalShaderSource() fall back to $SDS_SOURCE_ROOT/app/shaders in the
         // app itself. Shaders come only from the built-in resources (security review finding
-        // 5); the environment fallback may exist only in unit-test builds.
+        // 5); the environment fallback may exist only in unit-test builds. Only a positive
+        // `#ifdef QT_TESTCASE_BUILDDIR` / `#if defined(QT_TESTCASE_BUILDDIR)` counts as test-only;
+        // #ifndef, !defined, #elif and #else branches do not.
         QStringList problems;
         int uses = 0;
         for (const QString& path : appSources()) {
             const QString src = stripComments(readFile(path));
             for (const auto& use : conditionsAtUses(src, QStringLiteral("SDS_SOURCE_ROOT"))) {
                 ++uses;
-                bool testOnly = false;
-                for (const QString& condition : use.second) {
-                    if (condition.startsWith(QLatin1String("#if")) && condition.contains(QLatin1String("QT_TESTCASE_BUILDDIR"))) {
-                        testOnly = true;
-                    }
-                }
-                if (!testOnly) {
+                if (!underTestOnlyGuard(use.second)) {
                     problems.append(QStringLiteral("%1:%2").arg(path).arg(use.first));
                 }
             }
@@ -854,16 +885,23 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QLatin1Char('\n'))));
         QVERIFY(uses >= 1);
 
-        // The scanner flags an unguarded lookup and accepts a test-only one
+        // The scanner accepts only positive test guards
         const QString sample = QStringLiteral(
             "a = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n"
-            "#ifdef QT_TESTCASE_BUILDDIR\n"
-            "b = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n"
-            "#endif\n");
-        const auto sampleUses = conditionsAtUses(sample, QStringLiteral("SDS_SOURCE_ROOT"));
-        QCOMPARE(sampleUses.size(), 2);
-        QVERIFY(sampleUses.at(0).second.isEmpty());
-        QCOMPARE(sampleUses.at(1).second, QStringList{QStringLiteral("#ifdef QT_TESTCASE_BUILDDIR")});
+            "#ifdef QT_TESTCASE_BUILDDIR\nb = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n#endif\n"
+            "#if defined(QT_TESTCASE_BUILDDIR)\nc = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n#endif\n"
+            "#  ifdef QT_TESTCASE_BUILDDIR\n#ifdef Q_OS_MAC\nd = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n#endif\n#endif\n"
+            "#ifndef QT_TESTCASE_BUILDDIR\ne = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n#endif\n"
+            "#if !defined(QT_TESTCASE_BUILDDIR)\nf = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n#endif\n"
+            "#ifdef QT_TESTCASE_BUILDDIR\n#else\ng = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n#endif\n"
+            "#if 0\n#elif defined(QT_TESTCASE_BUILDDIR)\nh = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n#endif\n"
+            "#if defined(QT_TESTCASE_BUILDDIR) || 1\ni = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n#endif\n"
+            "#ifdef QT_TESTCASE_BUILDDIR_X\nj = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n#endif\n");
+        QList<bool> accepted;
+        for (const auto& use : conditionsAtUses(sample, QStringLiteral("SDS_SOURCE_ROOT"))) {
+            accepted.append(underTestOnlyGuard(use.second));
+        }
+        QCOMPARE(accepted, (QList<bool>{false, true, true, true, false, false, false, false, false, false}));
     }
 };
 
