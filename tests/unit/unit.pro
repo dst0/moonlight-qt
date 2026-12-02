@@ -50,6 +50,7 @@ SOURCES += \
     $$APP_DIR/backend/nvaddress.cpp \
     $$APP_DIR/backend/certpinning.cpp \
     $$APP_DIR/backend/lanpolicy.cpp \
+    $$APP_DIR/backend/wakeplan.cpp \
     $$APP_DIR/backend/identitymanager.cpp \
     $$APP_DIR/gui/qmlnetworkpolicy.cpp \
     $$APP_DIR/settings/streamingpreferences.cpp \

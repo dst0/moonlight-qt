@@ -932,6 +932,28 @@ private slots:
         QCOMPARE(decoder.count(QStringLiteral("SDL_CreateColorCursor(")), sinkBody.count(QStringLiteral("SDL_CreateColorCursor(")));
         QVERIFY(session.contains(QStringLiteral("notifyPointerMoved(event.motion.x, event.motion.y)")));
     }
+
+    void wakeOnLanGoesThroughTheLanPlanner()
+    {
+        // A live test saw magic packets to 255.255.255.255, a VPN subnet broadcast and ff02::1
+        // on utun/llw interfaces. NvComputer::wake() may only send to WakePlan::planTargets().
+        const QString src = stripComments(readFile(sourceRoot() + QStringLiteral("/app/backend/nvcomputer.cpp")));
+        QVERIFY(!src.isEmpty());
+        const qsizetype fn = src.indexOf(QStringLiteral("bool NvComputer::wake() const"));
+        const qsizetype end = src.indexOf(QStringLiteral("\n}\n"), fn);
+        QVERIFY(fn >= 0 && end > fn);
+        const QString body = src.mid(fn, end - fn);
+        QVERIFY(body.contains(QStringLiteral("WakePlan::planTargets(")));
+        QVERIFY(!body.contains(QStringLiteral("allInterfaces")));
+        QVERIFY(!body.contains(QStringLiteral("255.255.255.255")));
+        QVERIFY(!body.contains(QStringLiteral("FF02::1"), Qt::CaseInsensitive));
+        // Every datagram in the app is a magic packet sent from this function
+        int datagrams = 0;
+        for (const QString& path : appSources()) {
+            datagrams += stripComments(readFile(path)).count(QStringLiteral("writeDatagram("));
+        }
+        QCOMPARE(datagrams, body.count(QStringLiteral("writeDatagram(")));
+    }
 };
 
 int runSourcePolicyTests(int argc, char** argv)

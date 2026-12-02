@@ -182,6 +182,7 @@ SOURCES += \
     backend/boxartmanager.cpp \
     backend/certpinning.cpp \
     backend/lanpolicy.cpp \
+    backend/wakeplan.cpp \
     cli/commandlineparser.cpp \
     cli/listapps.cpp \
     cli/quitstream.cpp \
@@ -229,6 +230,7 @@ HEADERS += \
     backend/boxartmanager.h \
     backend/certpinning.h \
     backend/lanpolicy.h \
+    backend/wakeplan.h \
     cli/commandlineparser.h \
     cli/listapps.h \
     cli/quitstream.h \

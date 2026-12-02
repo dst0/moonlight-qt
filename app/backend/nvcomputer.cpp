@@ -1,6 +1,7 @@
 #include "nvcomputer.h"
 #include "nvapp.h"
 #include "lanpolicy.h"
+#include "wakeplan.h"
 
 #include <QUdpSocket>
 #include <QNetworkInterface>
@@ -456,104 +457,72 @@ bool NvComputer::wake() const
         47998, 47999, 48000, 48002, 48010, // Ports opened by GFE
     };
 
-    // Add the addresses that we know this host to be
-    // and broadcast addresses for this link just in
-    // case the host has timed out in ARP entries.
-    QMap<QString, quint16> addressMap;
+    // LAN only (WakePlan): the host's known private/link-local addresses that lie on a
+    // physical LAN interface, the directed broadcast of that subnet (in case the host timed out
+    // of ARP caches) and, for IPv6, ff02::1 on the interface where the host was seen. Never
+    // 255.255.255.255, VPN/tunnel/AWDL interfaces or other subnets the client is on.
+    QList<WakePlan::HostAddress> hostAddresses;
     QSet<quint16> basePortSet;
     const auto uniqueHostAddresses = uniqueAddresses();
     for (const NvAddress& addr : uniqueHostAddresses) {
-        addressMap.insert(addr.address(), addr.port());
-        basePortSet.insert(addr.port());
+        QHostAddress literal;
+        // Literals only: QHostInfo::fromName() could do a slow (and non-LAN) DNS lookup
+        if (literal.setAddress(addr.address())) {
+            hostAddresses.append({literal, addr.port()});
+            basePortSet.insert(addr.port());
+        }
     }
-    addressMap.insert("255.255.255.255", 0);
 
-    // Try to broadcast on all available NICs
-    const auto allInterfaces = QNetworkInterface::allInterfaces();
-    for (const QNetworkInterface& nic : allInterfaces) {
-        // Ensure the interface is up and skip the loopback adapter
-        if ((nic.flags() & QNetworkInterface::IsUp) == 0 ||
-                (nic.flags() & QNetworkInterface::IsLoopBack) != 0) {
+    const QList<WakePlan::Target> targets = WakePlan::planTargets(WakePlan::systemInterfaces(), hostAddresses);
+    if (targets.isEmpty()) {
+        qInfo().noquote() << "Not sending WoL packets to" << name << "- no known address on a local physical LAN";
+    }
+
+    bool success = false;
+    for (const WakePlan::Target& target : targets) {
+        const QHostAddress& address = target.address;
+        // WakePlan only yields LAN targets; check again before sending
+        if (!LanPolicy::isPermittedWakeTarget(address) || address == QHostAddress(QHostAddress::Broadcast)) {
+            qInfo().noquote() << "Not sending WoL packet to non-LAN address" << address.toString();
             continue;
         }
 
-        QHostAddress allNodesMulticast("FF02::1");
-        const auto allInterfaceAddresses = nic.addressEntries();
-        for (const QNetworkAddressEntry& addr : allInterfaceAddresses) {
-            // Store the scope ID for this NIC if IPv6 is enabled
-            if (!addr.ip().scopeId().isEmpty()) {
-                allNodesMulticast.setScopeId(addr.ip().scopeId());
-            }
+        QUdpSocket sock;
 
-            // Skip IPv6 which doesn't support broadcast
-            if (!addr.broadcast().isNull()) {
-                addressMap.insert(addr.broadcast().toString(), 0);
+        // Send to all static ports
+        for (quint16 port : STATIC_WOL_PORTS) {
+            if (sock.writeDatagram(wolPayload, address, port)) {
+                qInfo().nospace().noquote() << "Sent WoL packet to " << name << " via " << address.toString() << ":" << port
+                                            << " (" << target.nic << ")";
+                success = true;
+            }
+            else {
+                qWarning() << "Send failed:" << sock.error();
             }
         }
 
-        if (!allNodesMulticast.scopeId().isEmpty()) {
-            addressMap.insert(allNodesMulticast.toString(), 0);
-        }
-    }
-
-    // Try all unique address strings or host names
-    bool success = false;
-    for (auto i = addressMap.constBegin(); i != addressMap.constEnd(); i++) {
-        QHostAddress literalAddress;
-        QList<QHostAddress> addressList;
-
-        // If this is an IPv4/IPv6 literal, don't use QHostInfo::fromName() because that will
-        // try to perform a reverse DNS lookup that leads to delays sending WoL packets.
-        if (literalAddress.setAddress(i.key())) {
-            addressList.append(literalAddress);
+        QList<quint16> basePorts;
+        if (target.basePort != 0) {
+            // If we have a known base port for this address, use only that port
+            basePorts.append(target.basePort);
         }
         else {
-            continue;
+            // A broadcast/multicast target: try every known HTTP base port of this host
+            basePorts.append(basePortSet.values());
         }
 
-        // Try all IP addresses that this string resolves to
-        for (QHostAddress& address : addressList) {
-            // Only wake via private, link-local or LAN broadcast/multicast addresses
-            if (!LanPolicy::isPermittedWakeTarget(address)) {
-                qInfo().noquote() << "Not sending WoL packet to non-LAN address" << address.toString();
-                continue;
-            }
+        // Send to all dynamic ports using the HTTP port offset(s) for this address
+        for (quint16 basePort : basePorts) {
+            for (quint16 port : DYNAMIC_WOL_PORTS) {
+                port = (port - 47989) + basePort;
 
-            QUdpSocket sock;
-
-            // Send to all static ports
-            for (quint16 port : STATIC_WOL_PORTS) {
                 if (sock.writeDatagram(wolPayload, address, port)) {
-                    qInfo().nospace().noquote() << "Sent WoL packet to " << name << " via " << address.toString() << ":" << port;
+                    qInfo().nospace().noquote() << "Sent WoL packet to " << name << " via " << address.toString() << ":" << port
+                                                << " (" << target.nic << ")";
                     success = true;
                 }
                 else {
                     qWarning() << "Send failed:" << sock.error();
-                }
-            }
-
-            QList<quint16> basePorts;
-            if (i.value() != 0) {
-                // If we have a known base port for this address, use only that port
-                basePorts.append(i.value());
-            }
-            else {
-                // If this is a broadcast address without a known HTTP port, try all of them
-                basePorts.append(basePortSet.values());
-            }
-
-            // Send to all dynamic ports using the HTTP port offset(s) for this address
-            for (quint16 basePort : basePorts) {
-                for (quint16 port : DYNAMIC_WOL_PORTS) {
-                    port = (port - 47989) + basePort;
-
-                    if (sock.writeDatagram(wolPayload, address, port)) {
-                        qInfo().nospace().noquote() << "Sent WoL packet to " << name << " via " << address.toString() << ":" << port;
-                        success = true;
-                    }
-                    else {
-                        qWarning() << "Send failed:" << sock.error();
-                    }
                 }
             }
         }
