@@ -947,6 +947,14 @@ private slots:
         QVERIFY(!body.contains(QStringLiteral("allInterfaces")));
         QVERIFY(!body.contains(QStringLiteral("255.255.255.255")));
         QVERIFY(!body.contains(QStringLiteral("FF02::1"), Qt::CaseInsensitive));
+        // Every socket is bound to the planned interface (its address, then the OS option) before
+        // the first datagram, and a failed bind skips the target
+        const qsizetype bindAddr = body.indexOf(QStringLiteral("sock.bind(target.localAddress"));
+        const qsizetype bindIf = body.indexOf(QStringLiteral("WakePlan::bindToPlannedInterface(sock.socketDescriptor(), target)"));
+        const qsizetype firstSend = body.indexOf(QStringLiteral("writeDatagram("));
+        QVERIFY(bindAddr > 0 && bindIf > bindAddr && firstSend > bindIf);
+        QVERIFY(body.mid(bindIf, firstSend - bindIf).contains(QStringLiteral("continue;")));
+        QVERIFY(body.mid(bindAddr, bindIf - bindAddr).contains(QStringLiteral("continue;")));
         // Every datagram in the app is a magic packet sent from this function
         int datagrams = 0;
         for (const QString& path : appSources()) {

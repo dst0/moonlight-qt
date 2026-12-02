@@ -487,7 +487,20 @@ bool NvComputer::wake() const
             continue;
         }
 
+        // Tie the socket to the planned interface: bound to that interface's own address and
+        // pinned with the OS option (IP_BOUND_IF / SO_BINDTODEVICE / IP_UNICAST_IF), so routing
+        // (e.g. a more specific VPN route) can never send it elsewhere. No bind, no packet.
         QUdpSocket sock;
+        if (!sock.bind(target.localAddress, 0)) {
+            qWarning().noquote() << "Not sending WoL packets via" << address.toString() << "- cannot bind to"
+                                 << target.localAddress.toString() << "on" << target.nic << ":" << sock.errorString();
+            continue;
+        }
+        if (!WakePlan::bindToPlannedInterface(sock.socketDescriptor(), target)) {
+            qWarning().noquote() << "Not sending WoL packets via" << address.toString() << "- cannot bind the socket to"
+                                 << target.nic;
+            continue;
+        }
 
         // Send to all static ports
         for (quint16 port : STATIC_WOL_PORTS) {
