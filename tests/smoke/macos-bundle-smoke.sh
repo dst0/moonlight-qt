@@ -9,6 +9,9 @@
 # The app's SDS_STARTUP_SMOKE_TEST hook (portable mode only) logs when the main QML window has
 # loaded and quits a few seconds later.
 #
+# The bundled SDL3 and sdl2-compat must have their dynamic APIs compiled out (no
+# SDL3_DYNAMIC_API or SDL_DYNAMIC_API lookup), and sdl2-compat must name only the SDL3 next to it
+# (@loader_path/libSDL3.dylib); tools/build-client-mac.sh builds both from pinned sources.
 # Every launch carries canary plants in its environment: SDL3_DYNAMIC_API (read before main()
 # by sdl2-compat's constructor unless the bundled SDL3 has the dynamic API compiled out),
 # SDL_DYNAMIC_API (sdl2-compat's own loader), QT_VULKAN_LIB with QSG_RHI_BACKEND=vulkan,
@@ -16,7 +19,8 @@
 # built here whose constructor writes a marker file when it loads.
 #   0. Controls: each canary leaves its marker when loaded outside the app, and OpenSSL loads
 #      the canary provider named by the planted config.
-#   1. The app binary started directly (no LaunchServices), with every plant.
+#   1. The app binary started directly (no LaunchServices), with every plant. While it runs,
+#      lsof must show that the SDL3 and sdl2-compat it mapped are the bundle's copies.
 #   2. The bundle started through LaunchServices (open -n), with every plant; the
 #      SDS_SMOKE_WORKDIR hook moves it into the portable folder (LaunchServices starts in /).
 # For both launches no marker may appear, the main window must load, the app must exit
@@ -32,6 +36,7 @@ EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Conten
 EXE="$APP/Contents/MacOS/$EXECUTABLE"
 [[ -x "$EXE" ]] || { echo "error: $EXE not found" >&2; exit 2; }
 SDL3_LIB="$APP/Contents/Frameworks/libSDL3.dylib"
+SDL2_LIB="$APP/Contents/Frameworks/libSDL2-2.0.0.dylib"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/sds-smoke.XXXXXX")
 WORK=$(cd "$WORK" && pwd -P)
@@ -141,6 +146,46 @@ if [[ -f "$SDL3_LIB" ]] && strings -a "$SDL3_LIB" | grep -x 'SDL3_DYNAMIC_API' >
     echo "error: the bundled SDL3 still reads SDL3_DYNAMIC_API (dynamic API not compiled out)" >&2
     fail=1
 fi
+# ... and so must sdl2-compat's SDL2 dynamic API (SDL_DYNAMIC_API); it may open only the SDL3
+# next to it, never ~/Library/Frameworks, /Library/Frameworks or the dyld search paths
+if [[ -f "$SDL2_LIB" ]]; then
+    if strings -a "$SDL2_LIB" | grep -x 'SDL_DYNAMIC_API' >/dev/null; then
+        echo "error: the bundled sdl2-compat still reads SDL_DYNAMIC_API (dynamic API not compiled out)" >&2
+        fail=1
+    fi
+    if [[ "$(strings -a "$SDL2_LIB" | grep -E 'libSDL3|SDL3\.framework' | sort -u)" != "@loader_path/libSDL3.dylib" ]]; then
+        echo "error: the bundled sdl2-compat searches for SDL3 outside Contents/Frameworks" >&2
+        fail=1
+    fi
+fi
+
+# Record the SDL images a running launch has mapped (lsof lists mapped dylibs)
+record_sdl_images() { # <pid of /usr/bin/timeout> <label>
+    local runner=$1 out="$WORK/sdl-images-$2.txt" i
+    : >"$out"
+    for (( i = 0; i < 600; i++ )); do
+        kill -0 "$runner" 2>/dev/null || break
+        lsof -n -P -Fn -p "$(pgrep -P "$runner" | tr '\n' ',')$runner" 2>/dev/null |
+            sed -n 's/^n//p' | grep -E '/libSDL[23][^/]*$' | sort -u >"$out" || true
+        grep -q '/libSDL3' "$out" && grep -q '/libSDL2-' "$out" && break
+        sleep 0.2
+    done
+}
+check_sdl_images() { # <label>
+    local label=$1 out="$WORK/sdl-images-$1.txt" path
+    if ! grep -qxF "$SDL3_LIB" "$out" || ! grep -qxF "$SDL2_LIB" "$out"; then
+        echo "error: [$label] the app did not map the bundled SDL3 and sdl2-compat:" >&2
+        cat "$out" >&2
+        fail=1
+    fi
+    while IFS= read -r path; do
+        case "$path" in
+            "$APP"/Contents/Frameworks/*) ;;
+            *) echo "error: [$label] SDL image mapped from outside the bundle: $path" >&2; fail=1 ;;
+        esac
+    done <"$out"
+    echo "-- [$label] SDL images: $(tr '\n' ' ' <"$out")"
+}
 
 check_run() { # <label> <exit status>
     local label=$1 status=$2
@@ -199,10 +244,14 @@ check_run() { # <label> <exit status>
 echo "-- [direct] launching $EXE in portable mode from $WORK"
 set +e
 env "${PLANTS[@]}" SDS_STARTUP_SMOKE_TEST=1 QML_IMPORT_TRACE=1 QT_DEBUG_PLUGINS=1 \
-    /usr/bin/timeout 120 "$EXE" >"$WORK/stdout-direct.txt" 2>&1
+    /usr/bin/timeout 120 "$EXE" >"$WORK/stdout-direct.txt" 2>&1 &
+runner=$!
+record_sdl_images "$runner" direct
+wait "$runner"
 status=$?
 set -e
 check_run direct "$status"
+check_sdl_images direct
 
 # 2. The bundle started through LaunchServices, with every plant
 OPEN_ENV=()
