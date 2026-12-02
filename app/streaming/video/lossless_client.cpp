@@ -300,11 +300,14 @@ private slots:
             m_Upgraded = true;
             m_Owner->setConnectedState(true);
 
-            // Enable end-to-end ACK pacing, sync hash mode & trigger immediate clean keyframe
+            // Enable end-to-end ACK pacing, sync hash mode, cursor mode & trigger immediate clean keyframe
             sendControlSlot(static_cast<quint8>(sds::lossless::control_msg_e::ack_frame), 0);
             if (m_Cfg.hashAlgo != sds::lossless::hash_algo_e::crc32c) {
                 sendControlSlot(static_cast<quint8>(sds::lossless::control_msg_e::set_hash_algo),
                                 static_cast<quint32>(m_Cfg.hashAlgo));
+            }
+            if (m_Cfg.clientCursor) {
+                sendControlSlot(static_cast<quint8>(sds::lossless::control_msg_e::set_cursor_mode), 1);
             }
             sendControlSlot(static_cast<quint8>(sds::lossless::control_msg_e::request_keyframe), 0);
         }
@@ -326,36 +329,86 @@ private slots:
 
                 if (m_HeaderTarget == 4u) {
                     if (std::memcmp(m_HeaderBuf.data(), sds::lossless::SDLL_MAGIC.data(), 4) == 0) {
+                        m_HeaderKind = PacketKind::Frame;
                         m_HeaderTarget = sds::lossless::HEADER_SIZE;
                         continue;
                     }
-                    abortAndReconnect(QStringLiteral("Corrupt SDLL frame header"));
+                    if (std::memcmp(m_HeaderBuf.data(), sds::lossless::SDCU_MAGIC.data(), 4) == 0) {
+                        m_HeaderKind = PacketKind::Cursor;
+                        m_HeaderTarget = sds::lossless::CURSOR_HEADER_SIZE;
+                        continue;
+                    }
+                    abortAndReconnect(QStringLiteral("Corrupt SDLL/SDCU header"));
                     return;
                 }
 
-                sds::lossless::frame_header_t hdr {};
-                if (!sds::lossless::parse_frame_header(m_HeaderBuf.data(), sds::lossless::HEADER_SIZE, hdr)) {
-                    abortAndReconnect(QStringLiteral("Corrupt SDLL frame header"));
-                    return;
-                }
+                if (m_HeaderKind == PacketKind::Cursor) {
+                    sds::lossless::cursor_packet_t curMeta {};
+                    std::uint32_t shapeLen = 0;
+                    if (!sds::lossless::parse_cursor_header(
+                            m_HeaderBuf.data(), sds::lossless::CURSOR_HEADER_SIZE, curMeta, shapeLen)) {
+                        abortAndReconnect(QStringLiteral("Corrupt SDCU cursor header"));
+                        return;
+                    }
+                    m_HeaderFill = 0;
+                    m_HeaderTarget = 4u;
+                    if (shapeLen == 0u) {
+                        m_Owner->pushCursorUpdate(std::move(curMeta));
+                        continue;
+                    }
+                    m_CurCursor = std::move(curMeta);
+                    m_CursorBuf.resize(shapeLen);
+                    m_PayloadFill = 0;
+                    m_PayloadTarget = shapeLen;
+                    m_RxStage = RxStage::ReadCursorPayload;
+                } else {
+                    sds::lossless::frame_header_t hdr {};
+                    if (!sds::lossless::parse_frame_header(m_HeaderBuf.data(), sds::lossless::HEADER_SIZE, hdr)) {
+                        abortAndReconnect(QStringLiteral("Corrupt SDLL frame header"));
+                        return;
+                    }
 
-                const std::uint64_t maxPayload = std::min<std::uint64_t>(
-                    maxPlausiblePayloadBytes(hdr.width, hdr.height),
-                    sds::lossless::MAX_PAYLOAD_BYTES);
-                if (hdr.payload_len > maxPayload) {
-                    abortAndReconnect(QStringLiteral("Implausible SDLL payload length"));
-                    return;
-                }
+                    const std::uint64_t maxPayload = std::min<std::uint64_t>(
+                        maxPlausiblePayloadBytes(hdr.width, hdr.height),
+                        sds::lossless::MAX_PAYLOAD_BYTES);
+                    if (hdr.payload_len > maxPayload) {
+                        abortAndReconnect(QStringLiteral("Implausible SDLL payload length"));
+                        return;
+                    }
 
-                const std::size_t totalPacketSize = sds::lossless::HEADER_SIZE + static_cast<std::size_t>(hdr.payload_len);
-                m_CurHdr = hdr;
-                m_PayloadBuf = QByteArray(static_cast<int>(totalPacketSize), Qt::Uninitialized);
-                std::memcpy(m_PayloadBuf.data(), m_HeaderBuf.data(), sds::lossless::HEADER_SIZE);
-                m_PayloadFill = sds::lossless::HEADER_SIZE;
-                m_PayloadTarget = totalPacketSize;
-                m_HeaderFill = 0;
-                m_HeaderTarget = 4u;
-                m_RxStage = RxStage::ReadPayload;
+                    const std::size_t totalPacketSize = sds::lossless::HEADER_SIZE + static_cast<std::size_t>(hdr.payload_len);
+                    m_CurHdr = hdr;
+                    m_PayloadBuf = QByteArray(static_cast<int>(totalPacketSize), Qt::Uninitialized);
+                    std::memcpy(m_PayloadBuf.data(), m_HeaderBuf.data(), sds::lossless::HEADER_SIZE);
+                    m_PayloadFill = sds::lossless::HEADER_SIZE;
+                    m_PayloadTarget = totalPacketSize;
+                    m_HeaderFill = 0;
+                    m_HeaderTarget = 4u;
+                    m_RxStage = RxStage::ReadPayload;
+                }
+            }
+
+            if (m_RxStage == RxStage::ReadCursorPayload) {
+                while (m_PayloadFill < m_PayloadTarget) {
+                    const qint64 got = readNextBytes(
+                        reinterpret_cast<char*>(m_CursorBuf.data() + m_PayloadFill),
+                        m_PayloadTarget - m_PayloadFill);
+                    if (got <= 0) {
+                        break;
+                    }
+                    m_PayloadFill += static_cast<std::size_t>(got);
+                }
+                if (m_PayloadFill < m_PayloadTarget) {
+                    break;
+                }
+                m_CurCursor.bgra = std::move(m_CursorBuf);
+                m_CursorBuf.clear();
+                m_PayloadFill = 0;
+                m_PayloadTarget = 0;
+                m_RxStage = RxStage::ReadHeader;
+                m_Owner->pushCursorUpdate(std::move(m_CurCursor));
+                m_CurCursor = {};
+                continue;
             }
 
             if (m_RxStage == RxStage::ReadPayload) {
@@ -397,19 +450,28 @@ private:
     enum class RxStage {
         ReadHeader,
         ReadPayload,
+        ReadCursorPayload,
+    };
+
+    enum class PacketKind {
+        Frame,
+        Cursor,
     };
 
     void resetRxStateMachine()
     {
         m_RxStage = RxStage::ReadHeader;
+        m_HeaderKind = PacketKind::Frame;
         m_HeaderFill = 0;
         m_HeaderTarget = 4u;
         m_PayloadBuf.clear();
+        m_CursorBuf.clear();
         m_PayloadFill = 0;
         m_PayloadTarget = 0;
         m_HasPendingPacket = false;
         m_PendingPacket = {};
         m_CurHdr = {};
+        m_CurCursor = {};
     }
 
     qint64 readNextBytes(char* dst, std::size_t maxBytes)
@@ -482,10 +544,13 @@ private:
     QByteArray m_RxBuffer;
     std::size_t m_RxConsumed = 0;
     RxStage m_RxStage = RxStage::ReadHeader;
+    PacketKind m_HeaderKind = PacketKind::Frame;
     std::array<std::uint8_t, sds::lossless::HEADER_SIZE> m_HeaderBuf {};
     std::size_t m_HeaderFill = 0;
     std::size_t m_HeaderTarget = 4u;
     sds::lossless::frame_header_t m_CurHdr {};
+    sds::lossless::cursor_packet_t m_CurCursor {};
+    std::vector<std::uint8_t> m_CursorBuf;
     QByteArray m_PayloadBuf;
     std::size_t m_PayloadFill = 0;
     std::size_t m_PayloadTarget = 0;
@@ -497,8 +562,11 @@ private:
     int m_RetryDelayMs = 50;
 };
 
-SdsLosslessClient::SdsLosslessClient(const Config& config, std::function<void()> onFrameReady)
+SdsLosslessClient::SdsLosslessClient(const Config& config,
+                                     std::function<void()> onFrameReady,
+                                     std::function<void()> onCursorReady)
     : m_OnFrameReady(std::move(onFrameReady))
+    , m_OnCursorReady(std::move(onCursorReady))
 {
     m_Worker = new SdsLosslessWorker(this, config);
     m_Worker->moveToThread(&m_Thread);
@@ -621,6 +689,35 @@ bool SdsLosslessClient::popFrame(FramePacket& out, int timeoutMs)
     return true;
 }
 
+void SdsLosslessClient::pushCursorUpdate(sds::lossless::cursor_packet_t&& cursor)
+{
+    {
+        QMutexLocker lk(&m_StateMutex);
+        if (m_Stopped) {
+            return;
+        }
+        m_PendingCursor = std::move(cursor);
+        m_HasPendingCursor = true;
+        m_CursorConnected = true;
+    }
+    if (m_OnCursorReady) {
+        m_OnCursorReady();
+    }
+}
+
+bool SdsLosslessClient::popLatestCursor(sds::lossless::cursor_packet_t& outCursor, bool& outConnected)
+{
+    QMutexLocker lk(&m_StateMutex);
+    if (!m_HasPendingCursor) {
+        return false;
+    }
+    outCursor = std::move(m_PendingCursor);
+    m_PendingCursor = {};
+    outConnected = m_CursorConnected;
+    m_HasPendingCursor = false;
+    return true;
+}
+
 std::size_t SdsLosslessClient::queuedFrameCount() const
 {
     QMutexLocker lk(&m_StateMutex);
@@ -647,8 +744,20 @@ QString SdsLosslessClient::lastError() const
 
 void SdsLosslessClient::setConnectedState(bool connected)
 {
-    QMutexLocker lk(&m_StateMutex);
-    m_Connected = connected;
+    bool notifyDisconnect = false;
+    {
+        QMutexLocker lk(&m_StateMutex);
+        m_Connected = connected;
+        if (!connected && m_CursorConnected) {
+            m_CursorConnected = false;
+            m_PendingCursor = {};
+            m_HasPendingCursor = true;
+            notifyDisconnect = true;
+        }
+    }
+    if (notifyDisconnect && m_OnCursorReady) {
+        m_OnCursorReady();
+    }
 }
 
 void SdsLosslessClient::setPinFailure(const QString& reason)

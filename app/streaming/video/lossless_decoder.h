@@ -13,6 +13,11 @@
 #include <atomic>
 #include <memory>
 
+#define SDL_CODE_LOSSLESS_CURSOR 120
+
+class SdlInputHandler;
+struct SDL_Cursor;
+
 class LosslessVideoDecoder final : public IVideoDecoder, public Overlay::IOverlayRenderer
 {
 public:
@@ -32,6 +37,7 @@ public:
     void setHdrMode(bool enabled) override;
     bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;
     void notifyOverlayUpdated(Overlay::OverlayType type) override;
+    void applyCursorOnMainThread(SdlInputHandler* input);
 
 private:
     static int decodeThreadProc(void* context);
@@ -45,8 +51,14 @@ private:
     SDL_Thread* m_DecodeThread = nullptr;
     std::atomic_bool m_Stopping {false};
     std::atomic_bool m_RenderPending {false};
+    std::atomic_bool m_CursorPending {false};
+    std::atomic_bool m_ReapplyCursor {false};
     std::atomic_bool m_RuntimeUseGpu {false};
     bool m_OverlayRegistered = false;
+    bool m_HasCursorPkt = false;
+    bool m_LastCursorConnected = false;
+    sds::lossless::cursor_packet_t m_LastCursorPkt {};
+    SDL_Cursor* m_ActiveCursor = nullptr;
 
     std::atomic<std::uint64_t> m_ReceivedFrames {0};
     std::atomic<std::uint64_t> m_DecodedFrames {0};

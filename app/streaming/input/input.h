@@ -148,6 +148,8 @@ public:
 
     void setCaptureActive(bool active);
 
+    void setClientSideCursorActive(bool active);
+
     bool isMouseInVideoRegion(int mouseX, int mouseY, int windowWidth = -1, int windowHeight = -1);
 
     void updateKeyboardGrabState();
@@ -232,6 +234,7 @@ private:
     QStringList m_IgnoreDeviceGuids;
     StreamingPreferences::CaptureSysKeysMode m_CaptureSystemKeysMode;
     int m_MouseCursorCapturedVisibilityState;
+    bool m_ClientSideCursor;
 
     struct {
         KeyCombo keyCombo;

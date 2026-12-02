@@ -30,6 +30,7 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
       m_KeyboardCaptureActive(false),
       m_CaptureSystemKeysMode(prefs.captureSysKeysMode),
       m_MouseCursorCapturedVisibilityState(SDL_DISABLE),
+      m_ClientSideCursor(false),
       m_LongPressTimer(0),
       m_StreamWidth(streamWidth),
       m_StreamHeight(streamHeight),
@@ -441,7 +442,9 @@ void SdlInputHandler::setCaptureActive(bool active)
         // If we're in relative mode, try to activate SDL's relative mouse mode
         if (m_AbsoluteMouseMode || SDL_SetRelativeMouseMode(SDL_TRUE) < 0) {
             // Relative mouse mode didn't work or was disabled, so we'll just hide the cursor
-            SDL_ShowCursor(m_MouseCursorCapturedVisibilityState);
+            SDL_ShowCursor((m_ClientSideCursor && m_AbsoluteMouseMode)
+                           ? SDL_ENABLE
+                           : m_MouseCursorCapturedVisibilityState);
             m_FakeMouseCaptureActive = true;
         }
 
@@ -487,6 +490,16 @@ void SdlInputHandler::setCaptureActive(bool active)
 
     // Now update the keyboard grab
     updateKeyboardGrabState();
+}
+
+void SdlInputHandler::setClientSideCursorActive(bool active)
+{
+    m_ClientSideCursor = active;
+    if (m_Window && m_FakeMouseCaptureActive && m_AbsoluteMouseMode && m_MouseWasInVideoRegion) {
+        SDL_ShowCursor((m_ClientSideCursor || m_MouseCursorCapturedVisibilityState == SDL_ENABLE)
+                       ? SDL_ENABLE
+                       : SDL_DISABLE);
+    }
 }
 
 void SdlInputHandler::handleTouchFingerEvent(SDL_TouchFingerEvent* event)

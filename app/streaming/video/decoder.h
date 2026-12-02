@@ -67,6 +67,7 @@ typedef struct _DECODER_PARAMETERS {
     QSslCertificate losslessServerCert = QSslCertificate();
     QSslCertificate losslessClientCert = QSslCertificate();
     QSslKey losslessClientKey = QSslKey();
+    bool losslessClientCursor = false;
 } DECODER_PARAMETERS, *PDECODER_PARAMETERS;
 
 #define WINDOW_STATE_CHANGE_SIZE 0x01

@@ -226,7 +226,8 @@ private:
                        quint16 losslessHttpsPort = 0,
                        const QSslCertificate& losslessServerCert = QSslCertificate(),
                        const QSslCertificate& losslessClientCert = QSslCertificate(),
-                       const QSslKey& losslessClientKey = QSslKey());
+                       const QSslKey& losslessClientKey = QSslKey(),
+                       bool losslessClientCursor = false);
 
     static
     void clStageStarting(int stage);

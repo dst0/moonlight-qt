@@ -288,7 +288,8 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
                             quint16 losslessHttpsPort,
                             const QSslCertificate& losslessServerCert,
                             const QSslCertificate& losslessClientCert,
-                            const QSslKey& losslessClientKey)
+                            const QSslKey& losslessClientKey,
+                            bool losslessClientCursor)
 {
     DECODER_PARAMETERS params{};
 
@@ -320,6 +321,7 @@ bool Session::chooseDecoder(StreamingPreferences::VideoDecoderSelection vds,
     params.losslessServerCert = losslessServerCert;
     params.losslessClientCert = losslessClientCert;
     params.losslessClientKey = losslessClientKey;
+    params.losslessClientCursor = losslessClientCursor;
 
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "V-sync %s",
@@ -583,7 +585,8 @@ bool Session::populateDecoderProperties(SDL_Window* window)
                        m_LosslessHttpsPort,
                        m_LosslessServerCert,
                        m_LosslessClientCert,
-                       m_LosslessClientKey)) {
+                       m_LosslessClientKey,
+                       m_Preferences->absoluteMouseMode)) {
         return false;
     }
 
@@ -2586,6 +2589,11 @@ void Session::exec()
                     m_VideoDecoder->renderFrameOnMainThread();
                 }
                 break;
+            case SDL_CODE_LOSSLESS_CURSOR:
+                if (auto* losslessDec = dynamic_cast<LosslessVideoDecoder*>(m_VideoDecoder)) {
+                    losslessDec->applyCursorOnMainThread(m_InputHandler);
+                }
+                break;
             case SDL_CODE_FLUSH_WINDOW_EVENT_BARRIER:
                 m_FlushingWindowEventsRef--;
                 break;
@@ -2859,7 +2867,8 @@ void Session::exec()
                                    s_ActiveSession->m_LosslessHttpsPort,
                                    s_ActiveSession->m_LosslessServerCert,
                                    s_ActiveSession->m_LosslessClientCert,
-                                   s_ActiveSession->m_LosslessClientKey)) {
+                                   s_ActiveSession->m_LosslessClientKey,
+                                   m_Preferences->absoluteMouseMode)) {
                     SDL_UnlockMutex(m_DecoderLock);
                     SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                                  "Failed to recreate decoder after reset");

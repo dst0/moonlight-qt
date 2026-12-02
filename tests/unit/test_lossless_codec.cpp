@@ -918,6 +918,145 @@ private slots:
         QCOMPARE(ackedArgs[1], 42u);
     }
 
+    void cursorPacketRoundtripAndSdcuLoopback()
+    {
+        // 1) Pure wire serialize / parse roundtrip + malformed guards
+        sds::lossless::cursor_packet_t pkt;
+        pkt.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+        pkt.serial = 0xCAFEBABEu;
+        pkt.x = -5;
+        pkt.y = 300;
+        pkt.hot_x = 4;
+        pkt.hot_y = 6;
+        pkt.width = 16;
+        pkt.height = 16;
+        pkt.bgra.resize(16u * 16u * 4u, 0xA5u);
+
+        std::vector<uint8_t> sdcuWire;
+        QVERIFY(sds::lossless::serialize_cursor_packet(pkt, sdcuWire));
+        sds::lossless::cursor_packet_t parsed {};
+        QVERIFY(sds::lossless::parse_cursor_packet(sdcuWire.data(), sdcuWire.size(), parsed));
+        QCOMPARE(parsed.flags, pkt.flags);
+        QCOMPARE(parsed.serial, pkt.serial);
+        QCOMPARE(parsed.width, pkt.width);
+        QCOMPARE(parsed.height, pkt.height);
+        QCOMPARE(parsed.hot_x, pkt.hot_x);
+        QCOMPARE(parsed.hot_y, pkt.hot_y);
+        QCOMPARE(parsed.bgra, pkt.bgra);
+
+        auto badWire = sdcuWire;
+        badWire[20] = 1;
+        badWire[21] = 1; // width = 257 > MAX_CURSOR_DIM
+        QVERIFY(!sds::lossless::parse_cursor_packet(badWire.data(), badWire.size(), parsed));
+
+        // 2) Loopback: client with clientCursor=true sends set_cursor_mode(1) & receives SDCU + SDLL
+        const TestCert hostCert = TestCerts::makeSelfSigned("SDS Cursor Host");
+        const TestCert clientCert = TestCerts::makeSelfSigned("SDS Cursor Client");
+
+        QSslConfiguration srvCfg = QSslConfiguration::defaultConfiguration();
+        srvCfg.setLocalCertificate(hostCert.cert());
+        srvCfg.setPrivateKey(hostCert.key());
+        srvCfg.setPeerVerifyMode(QSslSocket::VerifyNone);
+
+        QSslServer server;
+        server.setSslConfiguration(srvCfg);
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        bool sawUpgrade = false;
+        bool sawCursorMode1 = false;
+        bool sentSdcuAndFrame = false;
+        QByteArray rxBuf;
+
+        std::vector<uint8_t> sdllWire;
+        {
+            const int w = 32;
+            const int h = 32;
+            std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4u, 0x33u);
+            sds::lossless::cpu_encoder_t enc(1);
+            QVERIFY(enc.encode_frame(bgra.data(), w * 4, w, h, 1, 1000,
+                                     sds::lossless::hash_algo_e::crc32c, true, sdllWire));
+        }
+
+        QObject::connect(&server, &QSslServer::pendingConnectionAvailable, &server, [&]() {
+            while (QTcpSocket* sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    rxBuf.append(sock->readAll());
+                    if (!sawUpgrade) {
+                        const int end = rxBuf.indexOf("\r\n\r\n");
+                        if (end >= 0) {
+                            rxBuf.remove(0, end + 4);
+                            sawUpgrade = true;
+                            sock->write("HTTP/1.1 101 Switching Protocols\r\n"
+                                        "Upgrade: sds-lossless-v1\r\n"
+                                        "Connection: Upgrade\r\n\r\n");
+                            sock->flush();
+                        }
+                    }
+                    while (sawUpgrade && rxBuf.size() >= static_cast<int>(sds::lossless::CONTROL_MSG_SIZE)) {
+                        sds::lossless::control_msg_t msg {};
+                        if (sds::lossless::parse_control_msg(
+                                reinterpret_cast<const uint8_t*>(rxBuf.constData()),
+                                sds::lossless::CONTROL_MSG_SIZE, msg)) {
+                            if (msg.type == sds::lossless::control_msg_e::set_cursor_mode && msg.arg == 1u) {
+                                sawCursorMode1 = true;
+                                if (!sentSdcuAndFrame) {
+                                    sentSdcuAndFrame = true;
+                                    sock->write(reinterpret_cast<const char*>(sdcuWire.data()),
+                                                static_cast<qint64>(sdcuWire.size()));
+                                    sock->write(reinterpret_cast<const char*>(sdllWire.data()),
+                                                static_cast<qint64>(sdllWire.size()));
+                                    sock->flush();
+                                }
+                            }
+                        }
+                        rxBuf.remove(0, static_cast<int>(sds::lossless::CONTROL_MSG_SIZE));
+                    }
+                });
+            }
+        });
+
+        SdsLosslessClient::Config cfg;
+        cfg.host = QStringLiteral("127.0.0.1");
+        cfg.httpsPort = server.serverPort();
+        cfg.serverCert = hostCert.cert();
+        cfg.clientCert = clientCert.cert();
+        cfg.clientKey = clientCert.key();
+        cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
+        cfg.clientCursor = true;
+
+        std::atomic_int cursorCallbacks {0};
+        SdsLosslessClient client(cfg, {}, [&]() { cursorCallbacks.fetch_add(1); });
+        client.start();
+
+        sds::lossless::cursor_packet_t gotCursor {};
+        bool gotCursorConn = false;
+        bool hasCursor = false;
+        SdsLosslessClient::FramePacket gotFrame;
+        bool hasFrame = false;
+
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && (!hasCursor || !hasFrame)) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            if (!hasCursor && client.popLatestCursor(gotCursor, gotCursorConn)) {
+                hasCursor = true;
+            }
+            if (!hasFrame && client.popFrame(gotFrame, 10)) {
+                hasFrame = true;
+            }
+        }
+        client.stop();
+
+        QVERIFY(sawCursorMode1);
+        QVERIFY(cursorCallbacks.load() >= 1);
+        QVERIFY(hasCursor);
+        QVERIFY(gotCursorConn);
+        QCOMPARE(gotCursor.serial, pkt.serial);
+        QCOMPARE(gotCursor.bgra, pkt.bgra);
+        QVERIFY(hasFrame);
+        QCOMPARE(gotFrame.header.frame_id, static_cast<std::uint64_t>(1u));
+    }
+
     void cpuEncoderBench()
     {
         auto makePatternBgra = [](int w, int h, int seed) {
