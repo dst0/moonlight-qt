@@ -85,6 +85,9 @@ QByteArray loadMetalShaderSource()
         return srcFile.readAll();
     }
 #endif
+#ifdef QT_TESTCASE_BUILDDIR
+    // Unit-test binaries only (they embed no shader): the app never reads a shader path from
+    // the environment.
     const QString srcRoot = qEnvironmentVariable("SDS_SOURCE_ROOT");
     if (!srcRoot.isEmpty()) {
         QFile envFile(srcRoot + QStringLiteral("/app/shaders/sds_lossless.metal"));
@@ -92,6 +95,7 @@ QByteArray loadMetalShaderSource()
             return envFile.readAll();
         }
     }
+#endif
     return {};
 }
 

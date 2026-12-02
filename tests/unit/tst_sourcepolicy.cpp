@@ -103,6 +103,38 @@ int lineOf(const QString& text, qsizetype offset)
 }
 
 // All C/C++/Objective-C/QML/JS sources under app/ (excluding the gamepad DB submodule)
+// For every line of comment-stripped `source` that contains `needle`: its 1-based line number
+// and the preprocessor conditions active there (outermost first).
+QList<QPair<int, QStringList>> conditionsAtUses(const QString& source, const QString& needle)
+{
+    QList<QPair<int, QStringList>> uses;
+    QStringList conditions;
+    const QStringList lines = source.split(QLatin1Char('\n'));
+    for (int i = 0; i < lines.size(); ++i) {
+        const QString line = lines.at(i).trimmed();
+        if (line.startsWith(QLatin1String("#if"))) {
+            conditions.append(line);
+            continue;
+        }
+        if (line.startsWith(QLatin1String("#elif")) || line.startsWith(QLatin1String("#else"))) {
+            if (!conditions.isEmpty()) {
+                conditions.last() = line;
+            }
+            continue;
+        }
+        if (line.startsWith(QLatin1String("#endif"))) {
+            if (!conditions.isEmpty()) {
+                conditions.removeLast();
+            }
+            continue;
+        }
+        if (line.contains(needle)) {
+            uses.append({i + 1, conditions});
+        }
+    }
+    return uses;
+}
+
 QStringList appSources()
 {
     QStringList files;
@@ -782,42 +814,56 @@ private slots:
         // memory, so Windows saved empty files that passed the X-SDS-File-Sha256 check.
         const QString src = stripComments(readFile(sourceRoot() + QStringLiteral("/app/backend/sdsclient.cpp")));
         QVERIFY(!src.isEmpty());
-        QStringList conditions;
         QStringList problems;
-        int uses = 0;
-        const QStringList lines = src.split(QLatin1Char('\n'));
-        for (int i = 0; i < lines.size(); ++i) {
-            const QString line = lines.at(i).trimmed();
-            if (line.startsWith(QLatin1String("#if"))) {
-                conditions.append(line);
-                continue;
-            }
-            if (line.startsWith(QLatin1String("#elif")) || line.startsWith(QLatin1String("#else"))) {
-                if (!conditions.isEmpty()) {
-                    conditions.last() = line;
-                }
-                continue;
-            }
-            if (line.startsWith(QLatin1String("#endif"))) {
-                if (!conditions.isEmpty()) {
-                    conditions.removeLast();
-                }
-                continue;
-            }
-            if (!line.contains(QLatin1String("writeAll("))) {
-                continue;
-            }
-            ++uses;
-            for (const QString& condition : std::as_const(conditions)) {
+        const auto uses = conditionsAtUses(src, QStringLiteral("writeAll("));
+        for (const auto& use : uses) {
+            for (const QString& condition : use.second) {
                 if (condition.contains(QLatin1String("Q_OS_UNIX")) || condition.contains(QLatin1String("Q_OS_DARWIN")) ||
                     condition.contains(QLatin1String("Q_OS_MAC"))) {
-                    problems.append(QStringLiteral("line %1 (%2) under %3").arg(i + 1).arg(line, condition));
+                    problems.append(QStringLiteral("line %1 under %2").arg(use.first).arg(condition));
                 }
             }
         }
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QLatin1Char('\n'))));
         // The definition, the outbox download and the lazy clipboard staging
-        QVERIFY(uses >= 3);
+        QVERIFY(uses.size() >= 3);
+    }
+
+    void shaderSourceNeverComesFromTheEnvironment()
+    {
+        // d18bb785 let loadMetalShaderSource() fall back to $SDS_SOURCE_ROOT/app/shaders in the
+        // app itself. Shaders come only from the built-in resources (security review finding
+        // 5); the environment fallback may exist only in unit-test builds.
+        QStringList problems;
+        int uses = 0;
+        for (const QString& path : appSources()) {
+            const QString src = stripComments(readFile(path));
+            for (const auto& use : conditionsAtUses(src, QStringLiteral("SDS_SOURCE_ROOT"))) {
+                ++uses;
+                bool testOnly = false;
+                for (const QString& condition : use.second) {
+                    if (condition.startsWith(QLatin1String("#if")) && condition.contains(QLatin1String("QT_TESTCASE_BUILDDIR"))) {
+                        testOnly = true;
+                    }
+                }
+                if (!testOnly) {
+                    problems.append(QStringLiteral("%1:%2").arg(path).arg(use.first));
+                }
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join(QLatin1Char('\n'))));
+        QVERIFY(uses >= 1);
+
+        // The scanner flags an unguarded lookup and accepts a test-only one
+        const QString sample = QStringLiteral(
+            "a = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n"
+            "#ifdef QT_TESTCASE_BUILDDIR\n"
+            "b = qEnvironmentVariable(\"SDS_SOURCE_ROOT\");\n"
+            "#endif\n");
+        const auto sampleUses = conditionsAtUses(sample, QStringLiteral("SDS_SOURCE_ROOT"));
+        QCOMPARE(sampleUses.size(), 2);
+        QVERIFY(sampleUses.at(0).second.isEmpty());
+        QCOMPARE(sampleUses.at(1).second, QStringList{QStringLiteral("#ifdef QT_TESTCASE_BUILDDIR")});
     }
 };
 
