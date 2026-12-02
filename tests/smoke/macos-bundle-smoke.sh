@@ -9,31 +9,29 @@
 # The app's SDS_STARTUP_SMOKE_TEST hook (portable mode only) logs when the main QML window has
 # loaded and quits a few seconds later.
 #
-# Every launch carries canary plants in its environment: SDL3_DYNAMIC_API, QT_VULKAN_LIB with
-# QSG_RHI_BACKEND=vulkan, OPENSSL_CONF (naming a provider module) and QT_PLUGIN_PATH. Each
-# points at a canary dylib built here whose constructor writes a marker file when it loads.
-#   1. Controls: the canaries work (loaded outside the app); the real binary started directly
-#      (bypassing the launcher) with SDL3_DYNAMIC_API shows the pre-main() gap: sdl2-compat's
-#      constructor loads the canary (plain SDL then aborts on the bogus library); and the real
-#      binary started directly with the other plants shows the in-process second layer and the
-#      Metal pin stop them.
-#   2. The bundle as macOS launches it (CFBundleExecutable = launcher), with every plant: no
-#      marker may appear.
-# For the full launches the test checks that the main window loaded, the app exited normally,
-# no QML or plugin errors were logged, and every loaded Qt/QML plugin lives inside the bundle.
-# Finally it deletes the test Keychain item and the temporary folder. The user's real settings
-# and identity are never touched. A window appears for a few seconds per launch; no input is
-# sent.
+# Every launch carries canary plants in its environment: SDL3_DYNAMIC_API (read before main()
+# by sdl2-compat's constructor unless the bundled SDL3 has the dynamic API compiled out),
+# SDL_DYNAMIC_API (sdl2-compat's own loader), QT_VULKAN_LIB with QSG_RHI_BACKEND=vulkan,
+# OPENSSL_CONF (naming a provider module) and QT_PLUGIN_PATH. Each points at a canary dylib
+# built here whose constructor writes a marker file when it loads.
+#   0. Controls: each canary leaves its marker when loaded outside the app, and OpenSSL loads
+#      the canary provider named by the planted config.
+#   1. The app binary started directly (no LaunchServices), with every plant.
+#   2. The bundle started through LaunchServices (open -n), with every plant; the
+#      SDS_SMOKE_WORKDIR hook moves it into the portable folder (LaunchServices starts in /).
+# For both launches no marker may appear, the main window must load, the app must exit
+# normally, no QML or plugin errors may be logged, and every loaded Qt/QML plugin must live
+# inside the bundle. Finally the test deletes the test Keychain item and the temporary folder.
+# The user's real settings and identity are never touched. A window appears for a few seconds
+# per launch; no input is sent.
 set -euo pipefail
 
 APP=${1:?usage: $0 <Moonlight.app>}
 APP=$(cd "$APP" && pwd -P)
-LAUNCHER="$APP/Contents/MacOS/Moonlight"
-REAL_BIN="$APP/Contents/MacOS/Moonlight-bin"
-[[ -x "$LAUNCHER" ]] || { echo "error: $LAUNCHER not found" >&2; exit 2; }
-[[ -x "$REAL_BIN" ]] || { echo "error: $REAL_BIN not found (bundle built without the launcher?)" >&2; exit 2; }
 EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")
-[[ "$EXECUTABLE" == "Moonlight" ]] || { echo "error: CFBundleExecutable is '$EXECUTABLE', not the launcher" >&2; exit 2; }
+EXE="$APP/Contents/MacOS/$EXECUTABLE"
+[[ -x "$EXE" ]] || { echo "error: $EXE not found" >&2; exit 2; }
+SDL3_LIB="$APP/Contents/Frameworks/libSDL3.dylib"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/sds-smoke.XXXXXX")
 WORK=$(cd "$WORK" && pwd -P)
@@ -85,7 +83,7 @@ build_canary() { # <name>
     clang -dynamiclib -O0 -DSDS_CANARY_MARKER="\"$CANARY/marker-$1\"" \
         -o "$CANARY/canary-$1.dylib" "$CANARY/canary.c"
 }
-for name in sdl vulkan openssl plugin; do
+for name in sdl3 sdl2 vulkan openssl plugin; do
     build_canary "$name"
 done
 for dir in platforms imageformats tls; do
@@ -106,10 +104,10 @@ markers() { find "$CANARY" -maxdepth 1 -name 'marker-*' -exec basename {} \; | s
 clear_markers() { rm -f "$CANARY"/marker-*; }
 
 # The canaries themselves work: loading each one leaves its marker
-for name in sdl vulkan openssl plugin; do
+for name in sdl3 sdl2 vulkan openssl plugin; do
     python3 -I -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$CANARY/canary-$name.dylib"
 done
-[[ "$(markers)" == "marker-openssl marker-plugin marker-sdl marker-vulkan " ]] ||
+[[ "$(markers)" == "marker-openssl marker-plugin marker-sdl2 marker-sdl3 marker-vulkan " ]] ||
     { echo "error: canary dylibs do not leave markers: $(markers)" >&2; exit 1; }
 clear_markers
 # ... and OpenSSL loads the canary provider module named by the planted config
@@ -124,37 +122,37 @@ if [[ -n "$OPENSSL_BIN" ]]; then
     clear_markers
 fi
 
-SDL_PLANT=("SDL3_DYNAMIC_API=$CANARY/canary-sdl.dylib")
-OTHER_PLANTS=(
+PLANTS=(
+    "SDL3_DYNAMIC_API=$CANARY/canary-sdl3.dylib"
+    "SDL_DYNAMIC_API=$CANARY/canary-sdl2.dylib"
     "QT_VULKAN_LIB=$CANARY/canary-vulkan.dylib"
     "QSG_RHI_BACKEND=vulkan"
     "OPENSSL_CONF=$CANARY/openssl.cnf"
     "QT_PLUGIN_PATH=$CANARY/plugins"
 )
-CANARY_ENV=()
 
 # ---- launches -----------------------------------------------------------------------------
 touch "$WORK/portable.dat"
 cd "$WORK"
 fail=0
 
-run_app() { # <label> <executable>
-    local label=$1 exe=$2 status
-    rm -f "$WORK"/Moonlight-*.log
-    echo "-- [$label] launching $exe in portable mode from $WORK"
-    set +e
-    env ${CANARY_ENV[@]+"${CANARY_ENV[@]}"} SDS_STARTUP_SMOKE_TEST=1 QML_IMPORT_TRACE=1 QT_DEBUG_PLUGINS=1 \
-        /usr/bin/timeout 120 "$exe" >"$WORK/stdout-$label.txt" 2>&1
-    status=$?
-    set -e
+# The SDL3_DYNAMIC_API lookup must be compiled out of the bundled SDL3 (build-client-mac.sh)
+if [[ -f "$SDL3_LIB" ]] && strings -a "$SDL3_LIB" | grep -qx 'SDL3_DYNAMIC_API'; then
+    echo "error: the bundled SDL3 still reads SDL3_DYNAMIC_API (dynamic API not compiled out)" >&2
+    fail=1
+fi
+
+check_run() { # <label> <exit status>
+    local label=$1 status=$2
     LOG=$(find "$WORK" -maxdepth 1 -name 'Moonlight-*.log' | head -1)
     if [[ -z "$LOG" ]]; then
         echo "error: [$label] the app wrote no log" >&2
-        cat "$WORK/stdout-$label.txt" >&2
+        cat "$WORK"/stdout-"$label".txt >&2 2>/dev/null || true
         fail=1
         return
     fi
-    cp "$LOG" "$WORK/log-$label.txt"
+    mv "$LOG" "$WORK/log-$label.txt"
+    LOG="$WORK/log-$label.txt"
     if ! grep -q "SDS startup smoke test: main window loaded" "$LOG"; then
         echo "error: [$label] the main QML window did not load" >&2
         fail=1
@@ -189,42 +187,39 @@ run_app() { # <label> <executable>
         grep -F "$CANARY" "$LOG" | head -5 >&2
         fail=1
     fi
+    if [[ -n "$(markers)" ]]; then
+        echo "error: [$label] canary code ran in the app: $(markers)" >&2
+        fail=1
+    fi
     echo "-- [$label] $(wc -l <"$WORK/loaded-plugins-$label.txt" | tr -d ' ') plugin(s) loaded, all checked; markers: $(markers)"
+    clear_markers
 }
 
-# 1a. Control: the real binary without the launcher, SDL3_DYNAMIC_API only. The variable is
-#     read before main(), so the canary loads (and plain SDL then aborts on it).
-echo "-- [direct-sdl] launching $REAL_BIN with SDL3_DYNAMIC_API"
-env "${SDL_PLANT[@]}" SDS_STARTUP_SMOKE_TEST=1 /usr/bin/timeout 120 "$REAL_BIN" \
-    >"$WORK/stdout-direct-sdl.txt" 2>&1 || true
-if [[ ! -f "$CANARY/marker-sdl" ]]; then
-    echo "error: control: SDL3_DYNAMIC_API did not reach the real binary; the canary is ineffective" >&2
-    fail=1
-else
-    echo "-- [direct-sdl] canary loaded before main(), as expected without the launcher"
-fi
-clear_markers
+# 1. The app binary started directly, with every plant
+echo "-- [direct] launching $EXE in portable mode from $WORK"
+set +e
+env "${PLANTS[@]}" SDS_STARTUP_SMOKE_TEST=1 QML_IMPORT_TRACE=1 QT_DEBUG_PLUGINS=1 \
+    /usr/bin/timeout 120 "$EXE" >"$WORK/stdout-direct.txt" 2>&1
+status=$?
+set -e
+check_run direct "$status"
 
-# 1b. Control: the real binary without the launcher, the other plants: the in-process layer
-#     (macOS bundle only) and the Metal pin must stop them, and the app must start.
-CANARY_ENV=("${OTHER_PLANTS[@]}")
-run_app direct "$REAL_BIN"
-if [[ -n "$(markers)" ]]; then
-    echo "error: control: the in-process layer let canary code run: $(markers)" >&2
-    fail=1
-fi
-clear_markers
-
-# 2. The bundle as macOS starts it, with every plant
-CANARY_ENV=("${SDL_PLANT[@]}" "${OTHER_PLANTS[@]}")
-run_app bundle "$LAUNCHER"
-if [[ -n "$(markers)" ]]; then
-    echo "error: canary code ran in the app: $(markers)" >&2
-    fail=1
-fi
+# 2. The bundle started through LaunchServices, with every plant
+OPEN_ENV=()
+for entry in "${PLANTS[@]}" "SDS_STARTUP_SMOKE_TEST=1" "SDS_SMOKE_WORKDIR=$WORK" \
+        "QML_IMPORT_TRACE=1" "QT_DEBUG_PLUGINS=1"; do
+    OPEN_ENV+=(--env "$entry")
+done
+echo "-- [launchservices] open -n $APP"
+set +e
+/usr/bin/timeout 150 open -n -W --stdout "$WORK/stdout-launchservices.txt" \
+    --stderr "$WORK/stdout-launchservices.txt" "${OPEN_ENV[@]}" "$APP"
+status=$?
+set -e
+check_run launchservices "$status"
 
 if (( fail != 0 )); then
     echo "-- logs: $WORK/log-*.txt" >&2
     exit 1
 fi
-echo "PASS: startup smoke test (launcher blocks every canary; control shows the pre-main SDL gap)"
+echo "PASS: startup smoke test (direct and LaunchServices launches; no canary loaded)"

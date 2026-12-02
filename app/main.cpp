@@ -443,6 +443,16 @@ int main(int argc, char *argv[])
     }
 #endif
 
+    // Smoke-test hook (tests/smoke/macos-bundle-smoke.sh): LaunchServices starts apps in "/",
+    // so a LaunchServices smoke launch names its portable folder. Only a folder that already
+    // holds portable.dat is accepted, which allows nothing beyond starting the app from there.
+    if (qEnvironmentVariableIsSet("SDS_STARTUP_SMOKE_TEST")) {
+        const QString smokeDir = qEnvironmentVariable("SDS_SMOKE_WORKDIR");
+        if (!smokeDir.isEmpty() && QFileInfo(smokeDir + QStringLiteral("/portable.dat")).isFile()) {
+            QDir::setCurrent(smokeDir);
+        }
+    }
+
     SDL_SetMainReady();
 
     // Set the app version for the QCommandLineParser's showVersion() command
