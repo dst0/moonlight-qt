@@ -16,6 +16,7 @@
 #include <QElapsedTimer>
 #include <QTemporaryFile>
 #include <QRegularExpression>
+#include <QTimer>
 
 #ifdef Q_OS_UNIX
 #include <sys/socket.h>
@@ -445,7 +446,8 @@ int main(int argc, char *argv[])
     QCoreApplication::setOrganizationDomain("secure-desktop-stream.local");
     QCoreApplication::setApplicationName("Moonlight");
 
-    if (QFile(QDir::currentPath() + "/portable.dat").exists()) {
+    const bool portableMode = QFile(QDir::currentPath() + "/portable.dat").exists();
+    if (portableMode) {
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QDir::currentPath());
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, QDir::currentPath());
@@ -1101,6 +1103,16 @@ int main(int argc, char *argv[])
         engine.load(QUrl(QStringLiteral("qrc:/gui/main.qml")));
         if (engine.rootObjects().isEmpty())
             return -1;
+
+        // Startup smoke test hook (tests/smoke/macos-bundle-smoke.sh): only in portable mode,
+        // where settings and the Keychain identity are isolated from the user's real ones.
+        if (portableMode && qEnvironmentVariableIsSet("SDS_STARTUP_SMOKE_TEST")) {
+            qInfo() << "SDS startup smoke test: main window loaded";
+            QTimer::singleShot(3000, &app, [] {
+                qInfo() << "SDS startup smoke test: quitting";
+                QCoreApplication::quit();
+            });
+        }
     }
 
     int err = app.exec();
