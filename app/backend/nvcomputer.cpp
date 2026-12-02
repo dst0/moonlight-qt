@@ -27,8 +27,27 @@
 
 QString NvComputer::sanitizeHostName(const QString& name)
 {
+    return sanitizeHostString(name, kMaxHostNameLength);
+}
+
+bool NvComputer::isSafeHostToken(const QString& token)
+{
+    if (token.isEmpty() || token.size() > 32) {
+        return false;
+    }
+    for (const QChar c : token) {
+        const ushort u = c.unicode();
+        if (!((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '.' || u == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+QString NvComputer::sanitizeHostString(const QString& name, int maxLength)
+{
     QString out;
-    out.reserve(std::min<qsizetype>(name.size(), kMaxHostNameLength));
+    out.reserve(std::min<qsizetype>(name.size(), maxLength));
     bool pendingSpace = false;
     for (qsizetype i = 0; i < name.size(); ++i) {
         const QChar c = name.at(i);
@@ -56,7 +75,7 @@ QString NvComputer::sanitizeHostName(const QString& name)
             continue;
         }
         const qsizetype needed = (pendingSpace ? 1 : 0) + units;
-        if (out.size() + needed > kMaxHostNameLength) {
+        if (out.size() + needed > maxLength) {
             break;
         }
         if (pendingSpace) {
@@ -322,7 +341,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
         const QStringList encoders = NvHTTP::getXmlString(serverInfo, "sdsEncoders").split(',', Qt::SkipEmptyParts);
         for (const QString& enc : encoders) {
             QString e = enc.trimmed().toLower();
-            if (!e.isEmpty() && !this->sdsEncoders.contains(e)) {
+            if (isSafeHostToken(e) && !this->sdsEncoders.contains(e)) {
                 this->sdsEncoders.append(e);
             }
         }
@@ -330,7 +349,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
         const QStringList backends = NvHTTP::getXmlString(serverInfo, "sdsLosslessBackends").split(',', Qt::SkipEmptyParts);
         for (const QString& b : backends) {
             QString bn = b.trimmed().toLower();
-            if (!bn.isEmpty() && !this->sdsLosslessBackends.contains(bn)) {
+            if (isSafeHostToken(bn) && !this->sdsLosslessBackends.contains(bn)) {
                 this->sdsLosslessBackends.append(bn);
             }
         }
@@ -353,10 +372,11 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
                         this->sdsAdapters.last().id = xmlReader.readElementText().trimmed();
                     }
                     else if (xmlReader.name() == QStringLiteral("Name")) {
-                        this->sdsAdapters.last().name = xmlReader.readElementText().trimmed();
+                        // Shown in the GPU selection combo boxes
+                        this->sdsAdapters.last().name = sanitizeHostString(xmlReader.readElementText(), kMaxHostLabelLength);
                     }
                     else if (xmlReader.name() == QStringLiteral("PciSlot")) {
-                        this->sdsAdapters.last().pciSlot = xmlReader.readElementText().trimmed();
+                        this->sdsAdapters.last().pciSlot = sanitizeHostString(xmlReader.readElementText(), kMaxHostNameLength);
                     }
                     else if (xmlReader.name() == QStringLiteral("Default")) {
                         this->sdsAdapters.last().isDefault = (xmlReader.readElementText().trimmed().toInt() != 0);
@@ -372,9 +392,12 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
                 }
             }
         }
+        // The id is sent back to the host unchanged, so an adapter whose id would need
+        // sanitizing (markup, controls, overlong) is dropped instead.
         this->sdsAdapters.erase(std::remove_if(this->sdsAdapters.begin(), this->sdsAdapters.end(),
                                                [](const NvHostAdapter& adapter) {
-                                                   return adapter.id.isEmpty();
+                                                   return adapter.id.isEmpty() ||
+                                                          sanitizeHostString(adapter.id, 256) != adapter.id;
                                                }),
                                 this->sdsAdapters.end());
     }
