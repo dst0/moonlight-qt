@@ -18,6 +18,7 @@
 #include <QNetworkRequest>
 #include <QProcessEnvironment>
 #include <QSslConfiguration>
+#include <QTimer>
 #include <QUrl>
 #include <QtDebug>
 
@@ -693,14 +694,23 @@ void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid)
     QNetworkRequest request(url);
     request.setSslConfiguration(ssl);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+#endif
     request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
     request.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
     request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
     request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
     request.setTransferTimeout(kHostMetricsTimeoutMs);
+#endif
 
     QNetworkReply* reply = m_Nam->get(request);
+#if QT_VERSION < QT_VERSION_CHECK(5, 15, 0)
+    QTimer::singleShot(kHostMetricsTimeoutMs, reply, [reply]() {
+        reply->abort();
+    });
+#endif
     reply->setReadBufferSize(kMaxHostMetricsBodyBytes + 1);
     CertPinning::enforce(reply, target.serverCert);
     it->hostMetricsReply = reply;
