@@ -122,5 +122,5 @@ win32:!winrt {
         test_d3d11_lossless.h \
         $$APP_DIR/streaming/video/lossless_d3d11_hlsl.h
     SOURCES += test_d3d11_lossless.cpp
-    LIBS += -ld3d11 -ld3dcompiler -ldxgi
+    LIBS += -ld3d11 -ld3dcompiler -ldxgi -lshell32
 }

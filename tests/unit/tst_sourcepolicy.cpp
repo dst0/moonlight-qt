@@ -963,6 +963,27 @@ private slots:
         QCOMPARE(datagrams, body.count(QStringLiteral("writeDatagram(")));
     }
 
+    void qtNeverSeesTheCommandLine()
+    {
+        // Review F3: QGuiApplication gets argv[0] only (tested by behaviour in
+        // tst_streamsessionmanager::streamWindowArgvCarriesNoHostText, "hardened" probe);
+        // every app parser reads the saved arguments.
+        const QString mainSrc = stripComments(readFile(sourceRoot() + QStringLiteral("/app/main.cpp")));
+        QVERIFY(!mainSrc.isEmpty());
+        QVERIFY(mainSrc.contains(QStringLiteral("static int qtArgc = 1;")));
+        QVERIFY(mainSrc.contains(QStringLiteral("static char* qtArgv[] = { argv[0], nullptr };")));
+        QCOMPARE(mainSrc.count(QRegularExpression(QStringLiteral("\\bQ(Gui|Core)?Application\\s+app\\s*\\("))), 1);
+        QVERIFY(mainSrc.contains(QStringLiteral("QGuiApplication app(qtArgc, qtArgv);")));
+        QVERIFY(mainSrc.contains(QStringLiteral(
+            "StartupHardening::withoutToolkitOptions(\n                StartupHardening::processArguments(argc, argv), &droppedToolkitOptions)")));
+        for (const QString& path : appSources()) {
+            const QString src = stripComments(readFile(path));
+            QVERIFY2(!src.contains(QStringLiteral(".arguments()")) && !src.contains(QStringLiteral("::arguments()")) &&
+                         !src.contains(QStringLiteral("application.arguments")),
+                     qPrintable(path));
+        }
+    }
+
     void streamWindowsUseTheTestedHostAndErrorPolicies()
     {
         // Multi-stream: a stream window process finds its host only through

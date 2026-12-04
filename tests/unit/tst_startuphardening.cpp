@@ -5,6 +5,7 @@
 
 #include <QtTest>
 
+#include <QFileInfo>
 #include <QProcess>
 #include <QSslSocket>
 #include <QTemporaryDir>
@@ -262,6 +263,74 @@ private slots:
         if (!extra.isEmpty()) {
             QCOMPARE(field(policy, QStringLiteral("EXTRA")), QStringLiteral("ok"));
         }
+    }
+
+    void toolkitOptionsAreRemovedForTheAppParsers()
+    {
+        // Review F3: Qt gets argv[0] only; the app's parsers read the saved arguments without
+        // the options Qt would have taken (with their values), and keep their own options.
+        const QStringList args {
+            QStringLiteral("moonlight"),
+            QStringLiteral("-platformpluginpath"), QStringLiteral("/tmp/planted"),
+            QStringLiteral("stream"),
+            QStringLiteral("--platformtheme=planted"),
+            QStringLiteral("-plugin"), QStringLiteral("evdevtouch"),
+            QStringLiteral("--qwindowicon"), QStringLiteral("//203.0.113.9/share/icon.png"),
+            QStringLiteral("-display"), QStringLiteral("203.0.113.9:0"),
+            QStringLiteral("-reverse"),
+            QStringLiteral("-qmljsdebugger=port:1234,block"),
+            QStringLiteral("--display-mode"), QStringLiteral("windowed"),
+            QStringLiteral("--resolution"), QStringLiteral("1920x1080"),
+            QStringLiteral("--1080"),
+            QStringLiteral("Office PC"), QStringLiteral("Desktop"),
+            QStringLiteral("--"), QStringLiteral("-platform"), QStringLiteral("offscreen"),
+        };
+        QStringList dropped;
+        const QStringList kept = StartupHardening::withoutToolkitOptions(args, &dropped);
+        QCOMPARE(kept, (QStringList {
+            QStringLiteral("moonlight"), QStringLiteral("stream"),
+            QStringLiteral("--display-mode"), QStringLiteral("windowed"),
+            QStringLiteral("--resolution"), QStringLiteral("1920x1080"), QStringLiteral("--1080"),
+            QStringLiteral("Office PC"), QStringLiteral("Desktop"),
+            QStringLiteral("--"), QStringLiteral("-platform"), QStringLiteral("offscreen") }));
+        // Only names are reported, never the values (a folder, a share, a server)
+        QCOMPARE(dropped, (QStringList {
+            QStringLiteral("-platformpluginpath"), QStringLiteral("--platformtheme"), QStringLiteral("-plugin"),
+            QStringLiteral("--qwindowicon"), QStringLiteral("-display"), QStringLiteral("-reverse"),
+            QStringLiteral("-qmljsdebugger") }));
+
+        // A value option at the end has no value to drop; argv[0] is never touched
+        QCOMPARE(StartupHardening::withoutToolkitOptions({ QStringLiteral("-platform"), QStringLiteral("-platform") }),
+                 QStringList { QStringLiteral("-platform") });
+        QCOMPARE(StartupHardening::withoutToolkitOptions({}), QStringList());
+
+        const QStringList appKit { QStringLiteral("moonlight"), QStringLiteral("-NSDocumentRevisionsDebugMode"),
+                                   QStringLiteral("YES"), QStringLiteral("-psn_0_12345"), QStringLiteral("list"),
+                                   QStringLiteral("-ApplePersistenceIgnoreState"), QStringLiteral("YES"),
+                                   QStringLiteral("host") };
+#ifdef Q_OS_DARWIN
+        QCOMPARE(StartupHardening::withoutToolkitOptions(appKit),
+                 (QStringList { QStringLiteral("moonlight"), QStringLiteral("list"), QStringLiteral("host") }));
+#else
+        QCOMPARE(StartupHardening::withoutToolkitOptions(appKit), appKit);
+#endif
+    }
+
+    void processArgumentsReadTheRealCommandLine()
+    {
+#ifdef Q_OS_WIN
+        // Windows: GetCommandLineW(), like QCoreApplication::arguments() for an unmodified argv
+        const QStringList args = StartupHardening::processArguments(0, nullptr);
+        QVERIFY(!args.isEmpty());
+        QCOMPARE(QFileInfo(args.first()).completeBaseName(), QFileInfo(QCoreApplication::applicationFilePath()).completeBaseName());
+#else
+        QByteArray a0("moonlight"), a1("stream"), a2("B\xC3\xBC" "ro PC"), a3("Desktop");
+        char* argv[] = { a0.data(), a1.data(), a2.data(), a3.data(), nullptr };
+        QCOMPARE(StartupHardening::processArguments(4, argv),
+                 (QStringList { QStringLiteral("moonlight"), QStringLiteral("stream"),
+                                QString::fromUtf8("B\xC3\xBC" "ro PC"), QStringLiteral("Desktop") }));
+        QCOMPARE(StartupHardening::processArguments(0, nullptr), QStringList());
+#endif
     }
 };
 

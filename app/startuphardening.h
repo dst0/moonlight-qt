@@ -3,8 +3,8 @@
 // secure-desktop-stream: process-start hardening. The macOS bundle is signed ad hoc, which
 // needs the disable-library-validation entitlement, so dyld would load any dylib the process
 // opens. These steps close the ways another local program could make the app open one: the
-// environment (open --env), Qt's plugin search outside the bundle, and OpenSSL config files
-// that name provider modules.
+// environment (open --env), the command line (open --args), Qt's plugin search outside the
+// bundle, and OpenSSL config files that name provider modules.
 
 #include <QString>
 #include <QStringList>
@@ -36,6 +36,24 @@ bool isScrubbedVariable(const QString& name);
 // when Qt's TLS backend or FFmpeg initialize OpenSSL later. Returns the number of libcrypto
 // images locked down. Call in main() before anything uses OpenSSL.
 int lockDownOpenSsl();
+
+// Command line (every platform, review F3). QGuiApplication reads its own options from argv
+// (-platformpluginpath, -platformtheme, -plugin, -qwindowicon, xcb's -display, ...) anywhere,
+// also after "--", and loads plugins inside its constructor, before restrictLibraryPaths().
+// main() therefore gives Qt argv[0] only, and the app's own parsers (stream, pair, quit,
+// list) read the saved original arguments.
+
+// The process arguments as QCoreApplication::arguments() would return them for the real
+// argv: on Windows from GetCommandLineW() (so non-ANSI characters survive), elsewhere decoded
+// with fromLocal8Bit(). Call after the application object exists.
+QStringList processArguments(int argc, char** argv);
+
+// The arguments without the options Qt, its platform plugins and AppKit (macOS: -NS..., -Apple...
+// and -psn_...) would have taken, with their values; nothing after a "--" is removed (those
+// are positional for the app's parsers). Qt never sees them any more, and the app's parsers
+// would refuse them as unknown options. `droppedNames` receives the removed option names
+// only, never their values.
+QStringList withoutToolkitOptions(const QStringList& args, QStringList* droppedNames = nullptr);
 
 // After the application object exists: restricts Qt's plugin search to the bundle's PlugIns
 // folder (macOS .app only; elsewhere, or for an empty argument outside a bundle, nothing

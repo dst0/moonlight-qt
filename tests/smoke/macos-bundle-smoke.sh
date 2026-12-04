@@ -15,7 +15,9 @@
 # Every launch carries canary plants in its environment: SDL3_DYNAMIC_API (read before main()
 # by sdl2-compat's constructor unless the bundled SDL3 has the dynamic API compiled out),
 # SDL_DYNAMIC_API (sdl2-compat's own loader), QT_VULKAN_LIB with QSG_RHI_BACKEND=vulkan,
-# OPENSSL_CONF (naming a provider module) and QT_PLUGIN_PATH. Each points at a canary dylib
+# OPENSSL_CONF (naming a provider module) and QT_PLUGIN_PATH. Each launch also carries Qt's
+# own command-line options (-platformpluginpath, -platformtheme, -plugin; review F3), which Qt
+# must never see: the app hands Qt argv[0] only. Each points at a canary dylib
 # built here whose constructor writes a marker file when it loads.
 #   0. Controls: each canary leaves its marker when loaded outside the app, and OpenSSL loads
 #      the canary provider named by the planted config.
@@ -135,6 +137,13 @@ PLANTS=(
     "OPENSSL_CONF=$CANARY/openssl.cnf"
     "QT_PLUGIN_PATH=$CANARY/plugins"
 )
+# Qt options on the command line (direct launch and open --args): a planted platform plugin
+# folder and theme/generic plugin names
+ARGV_PLANTS=(
+    -platformpluginpath "$CANARY/plugins/platforms"
+    -platformtheme sdscanary
+    -plugin sdscanary
+)
 
 # ---- launches -----------------------------------------------------------------------------
 touch "$WORK/portable.dat"
@@ -212,6 +221,11 @@ check_run() { # <label> <exit status>
         echo "error: [$label] the app exited with status $status" >&2
         fail=1
     fi
+    # The command-line plants reached the app (and only the app's own parser saw them)
+    if ! grep -q "Ignoring toolkit command-line options: -platformpluginpath, -platformtheme, -plugin" "$LOG"; then
+        echo "error: [$label] the command-line plants did not reach the app" >&2
+        fail=1
+    fi
     local errors='failed to load component|plugin "[^"]*" not found|is not installed|unavailable|module "[^"]*" .*not found|Cannot load library|Could not load the Qt platform plugin|could not resolve all plugins|qrc:/gui/[^ ]*: (ReferenceError|TypeError)|QQmlApplicationEngine failed'
     if grep -E "$errors" "$LOG" >"$WORK/errors-$label.txt"; then
         echo "error: [$label] QML/plugin errors in the log:" >&2
@@ -250,7 +264,7 @@ check_run() { # <label> <exit status>
 echo "-- [direct] launching $EXE in portable mode from $WORK"
 set +e
 env "${PLANTS[@]}" SDS_STARTUP_SMOKE_TEST=1 QML_IMPORT_TRACE=1 QT_DEBUG_PLUGINS=1 \
-    /usr/bin/timeout 120 "$EXE" >"$WORK/stdout-direct.txt" 2>&1 &
+    /usr/bin/timeout 120 "$EXE" "${ARGV_PLANTS[@]}" >"$WORK/stdout-direct.txt" 2>&1 &
 runner=$!
 record_sdl_images "$runner" direct
 wait "$runner"
@@ -268,7 +282,7 @@ done
 echo "-- [launchservices] open -n $APP"
 set +e
 /usr/bin/timeout 150 open -n -W --stdout "$WORK/stdout-launchservices.txt" \
-    --stderr "$WORK/stdout-launchservices.txt" "${OPEN_ENV[@]}" "$APP"
+    --stderr "$WORK/stdout-launchservices.txt" "${OPEN_ENV[@]}" "$APP" --args "${ARGV_PLANTS[@]}"
 status=$?
 set -e
 check_run launchservices "$status"

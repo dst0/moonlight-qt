@@ -25,6 +25,13 @@ extern char** environ;
 #include <climits>
 #include <cstdlib>
 #endif
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace {
 
@@ -202,6 +209,105 @@ int StartupHardening::lockDownOpenSsl()
     }
 #endif
     return locked;
+}
+
+namespace {
+
+// Options of QGuiApplication (and the xcb platform plugin) that take a value
+const char* const kToolkitValueOptions[] = {
+    "platformpluginpath", "platform", "platformtheme", "plugin", "qwindowgeometry", "geometry",
+    "qwindowtitle", "title", "qwindowicon", "icon", "display", "name", "session", "style",
+    "stylesheet",
+};
+// ... and flags
+const char* const kToolkitFlagOptions[] = {
+    "reverse", "nograb", "dograb", "sync", "testability", "widgetcount", "qwindowalwaysontop",
+};
+
+bool isOneOf(const QString& name, const char* const* list, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (name == QLatin1String(list[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+QStringList StartupHardening::processArguments(int argc, char** argv)
+{
+    QStringList args;
+#ifdef Q_OS_WIN
+    Q_UNUSED(argc);
+    Q_UNUSED(argv);
+    int count = 0;
+    LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (wide != nullptr) {
+        for (int i = 0; i < count; ++i) {
+            args.append(QString::fromWCharArray(wide[i]));
+        }
+        LocalFree(wide);
+        return args;
+    }
+#endif
+    for (int i = 0; i < argc && argv != nullptr && argv[i] != nullptr; ++i) {
+        args.append(QString::fromLocal8Bit(argv[i]));
+    }
+    return args;
+}
+
+QStringList StartupHardening::withoutToolkitOptions(const QStringList& args, QStringList* droppedNames)
+{
+    QStringList out;
+    bool positionalOnly = false;
+    for (int i = 0; i < args.size(); ++i) {
+        const QString& arg = args.at(i);
+        if (i == 0 || positionalOnly || arg.size() < 2 || arg.at(0) != QLatin1Char('-')) {
+            out.append(arg);
+            continue;
+        }
+        if (arg == QLatin1String("--")) {
+            positionalOnly = true;
+            out.append(arg);
+            continue;
+        }
+        QString name = arg.mid(arg.startsWith(QLatin1String("--")) ? 2 : 1);
+        const int eq = name.indexOf(QLatin1Char('='));
+        const bool inlineValue = eq >= 0;
+        if (inlineValue) {
+            name = name.left(eq);
+        }
+        bool drop = false;
+        bool takesValue = false;
+        if (isOneOf(name, kToolkitValueOptions, sizeof(kToolkitValueOptions) / sizeof(kToolkitValueOptions[0]))) {
+            drop = takesValue = true;
+        }
+        else if (isOneOf(name, kToolkitFlagOptions, sizeof(kToolkitFlagOptions) / sizeof(kToolkitFlagOptions[0])) ||
+                 name.startsWith(QLatin1String("qmljsdebugger"))) {
+            drop = true;
+        }
+#ifdef Q_OS_DARWIN
+        else if (arg.startsWith(QLatin1String("-psn_"))) {
+            drop = true; // LaunchServices process serial number
+        }
+        else if (arg.startsWith(QLatin1String("-NS")) || arg.startsWith(QLatin1String("-Apple"))) {
+            drop = takesValue = true; // AppKit argument-domain user defaults
+        }
+#endif
+        if (!drop) {
+            out.append(arg);
+            continue;
+        }
+        if (droppedNames != nullptr) {
+            droppedNames->append(inlineValue ? arg.left(arg.indexOf(QLatin1Char('='))) : arg);
+        }
+        if (takesValue && !inlineValue && i + 1 < args.size()) {
+            ++i;
+        }
+    }
+    return out;
 }
 
 QString StartupHardening::restrictLibraryPaths(const QString& pluginsDir)

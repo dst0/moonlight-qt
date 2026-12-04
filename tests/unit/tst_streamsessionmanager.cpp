@@ -4,6 +4,7 @@
 #include "backend/processmetrics.h"
 #include "backend/streamsessionmanager.h"
 #include "backend/streamwindowlaunch.h"
+#include "startuphardening.h"
 #include "testcerts.h"
 #include "tests.h"
 
@@ -765,14 +766,18 @@ private slots:
         const QString hostileUuid = QStringLiteral("-platformpluginpath");
         const QString probe = QCoreApplication::applicationFilePath();
 
+        auto runControl = [&](const QString& mode) {
+            const QString out = dir.filePath(QStringLiteral("control-%1.txt").arg(mode));
+            QProcess control;
+            control.start(probe, { QStringLiteral("--sds-stream-window-probe"), out, mode,
+                                   QStringLiteral("stream"), QStringLiteral("--"), hostileUuid, planted });
+            const bool ok = control.waitForFinished(120000) && control.exitCode() == 0;
+            return ok ? out : QString();
+        };
         // Control: Qt takes a plugin folder from argv when the host's values are on it as they
-        // are (the command line main built before this fix)
-        const QString controlOut = dir.filePath(QStringLiteral("control.txt"));
-        QProcess control;
-        control.start(probe, { QStringLiteral("--sds-stream-window-probe"), controlOut, QStringLiteral("raw"),
-                               QStringLiteral("stream"), QStringLiteral("--"), hostileUuid, planted });
-        QVERIFY(control.waitForFinished(120000));
-        QCOMPARE(control.exitCode(), 0);
+        // are (the command line main built before this fix) and Qt parses argv
+        const QString controlOut = runControl(QStringLiteral("raw"));
+        QVERIFY(!controlOut.isEmpty());
         auto mentionsPlanted = [&](const QStringList& lines) {
             for (const QString& line : lines) {
                 if (line.contains(planted) || line.contains(plantedCanonical) ||
@@ -785,19 +790,27 @@ private slots:
         const QStringList controlScanned = probeValues(controlOut, QStringLiteral("SCANNED"));
         QVERIFY2(!controlScanned.isEmpty(), "the probe records no plugin folder scans");
         QVERIFY2(mentionsPlanted(controlScanned), qPrintable(controlScanned.join(QLatin1Char('|'))));
+        // Review F3 on its own: when Qt gets argv[0] only, even that old command line scans nothing
+        const QString hardenedControl = runControl(QStringLiteral("hardened"));
+        QVERIFY(!hardenedControl.isEmpty());
+        QVERIFY(!probeValues(hardenedControl, QStringLiteral("SCANNED")).isEmpty());
+        QVERIFY2(!mentionsPlanted(probeValues(hardenedControl, QStringLiteral("SCANNED"))),
+                 qPrintable(probeValues(hardenedControl, QStringLiteral("SCANNED")).join(QLatin1Char('|'))));
 
         // Through StreamSessionManager: once with the hostile UUID, once with a valid UUID; the
-        // app is named after the planted folder both times. The probe lets Qt parse the whole
-        // command line, as the app did before the startup hardening of review F3.
-        struct Case { QString uuid; bool decodes; };
-        const QList<Case> cases { { hostileUuid, false },
-                                  { QStringLiteral("12345678-9ABC-DEF0-1234-56789ABCDEF0"), true } };
+        // app is named after the planted folder both times. "raw" lets Qt parse the whole
+        // command line (as the app did before review F3), "hardened" is what main() does now.
+        struct Case { QString uuid; bool decodes; QString mode; };
+        const QString valid = QStringLiteral("12345678-9ABC-DEF0-1234-56789ABCDEF0");
+        const QList<Case> cases { { hostileUuid, false, QStringLiteral("raw") },
+                                  { valid, true, QStringLiteral("raw") },
+                                  { hostileUuid, false, QStringLiteral("hardened") },
+                                  { valid, true, QStringLiteral("hardened") } };
         for (const Case& c : cases) {
             StreamSessionManager manager;
             QSignalSpy failedSpy(&manager, &StreamSessionManager::streamLaunchFailed);
-            const QString out = dir.filePath(QStringLiteral("child-%1.txt").arg(c.decodes));
-            manager.setExecutableOverrideForTest(probe, { QStringLiteral("--sds-stream-window-probe"), out,
-                                                          QStringLiteral("raw") });
+            const QString out = dir.filePath(QStringLiteral("child-%1-%2.txt").arg(c.decodes).arg(c.mode));
+            manager.setExecutableOverrideForTest(probe, { QStringLiteral("--sds-stream-window-probe"), out, c.mode });
             QVERIFY(manager.launchStream(c.uuid, QStringLiteral("Host"), planted));
             QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 120000);
             QCOMPARE(failedSpy.count(), 0);
@@ -880,8 +893,10 @@ void probeMessageHandler(QtMsgType, const QMessageLogContext& context, const QSt
 
 int runStreamWindowProbe(int argc, char** argv)
 {
-    // argv: <exe> --sds-stream-window-probe <out file> <raw> <child arguments...>
+    // argv: <exe> --sds-stream-window-probe <out file> <raw|hardened> <child arguments...>
     // raw: Qt parses the whole command line, as the app did before review F3.
+    // hardened: what main() does now: Qt gets argv[0] only and the app's parsers read
+    // StartupHardening::withoutToolkitOptions(processArguments()).
     // Every plugin folder Qt scans is recorded (QT_DEBUG_PLUGINS).
     qputenv("QT_DEBUG_PLUGINS", "1");
     qInstallMessageHandler(probeMessageHandler);
@@ -890,14 +905,19 @@ int runStreamWindowProbe(int argc, char** argv)
         original.append(QString::fromLocal8Bit(argv[i]));
     }
     const QString outPath = original.value(2);
-    int qtArgc = argc;
+    const bool hardened = original.value(3) == QLatin1String("hardened");
+    static int qtArgc = 1;
+    qtArgc = hardened ? 1 : argc;
     QGuiApplication app(qtArgc, argv);
+    const QStringList appArgs = hardened
+            ? StartupHardening::withoutToolkitOptions(StartupHardening::processArguments(argc, argv))
+            : original;
 
     QString uuid;
     QString appName;
-    const int stream = original.indexOf(QStringLiteral("stream"), 4);
-    const bool decoded = stream > 0 && stream + 1 < original.size() &&
-            StreamWindowLaunch::decode(original.at(stream + 1), uuid, appName);
+    const int stream = appArgs.indexOf(QStringLiteral("stream"), 4);
+    const bool decoded = stream > 0 && stream + 1 < appArgs.size() &&
+            StreamWindowLaunch::decode(appArgs.at(stream + 1), uuid, appName);
 
     QFile out(outPath);
     if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
