@@ -63,10 +63,13 @@ public:
 
     QString getHost() const;
     QString getAppName() const;
+    // True for a multi-stream window child (StreamWindowLaunch): getHost() is an exact UUID
+    bool isStreamWindowLaunch() const;
 
 private:
     QString m_Host;
     QString m_AppName;
+    bool m_StreamWindowLaunch = false;
     QMap<QString, StreamingPreferences::WindowMode> m_WindowModeMap;
     QMap<QString, StreamingPreferences::AudioConfig> m_AudioConfigMap;
     QMap<QString, StreamingPreferences::VideoCodecConfig> m_VideoCodecMap;

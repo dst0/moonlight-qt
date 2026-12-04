@@ -92,16 +92,16 @@ QString NvComputer::sanitizeHostString(const QString& name, int maxLength)
 
 bool NvComputer::isValidUuid(const QString& uuid)
 {
+    // Sunshine reports a canonical 8-4-4-4-12 hex UUID, GameStream 16 hex digits: hex digits
+    // and dashes only, starting with a hex digit, so a UUID can never look like an option
+    // ("-platformpluginpath") or a path component.
     if (uuid.isEmpty() || uuid.size() > 64) {
         return false;
     }
-    for (const QChar c : uuid) {
-        const ushort u = c.unicode();
-        const bool ok = (u >= '0' && u <= '9') ||
-                        (u >= 'A' && u <= 'Z') ||
-                        (u >= 'a' && u <= 'z') ||
-                        u == '_' || u == '-';
-        if (!ok) {
+    for (int i = 0; i < uuid.size(); ++i) {
+        const ushort u = uuid.at(i).unicode();
+        const bool hex = (u >= '0' && u <= '9') || (u >= 'A' && u <= 'F') || (u >= 'a' && u <= 'f');
+        if (!hex && (i == 0 || u != '-')) {
             return false;
         }
     }

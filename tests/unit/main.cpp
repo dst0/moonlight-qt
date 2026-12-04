@@ -12,6 +12,9 @@ int main(int argc, char** argv)
     if (argc == 5 && qstrcmp(argv[1], "--sds-plugin-probe") == 0) {
         return runPluginPathProbe(argv[2], argv[3], argv[4]);
     }
+    if (argc >= 4 && qstrcmp(argv[1], "--sds-stream-window-probe") == 0) {
+        return runStreamWindowProbe(argc, argv);
+    }
     if ((argc == 4 || argc == 5) && qstrcmp(argv[1], "--sds-openssl-probe") == 0) {
         return runOpenSslProbe(argv[2], qstrcmp(argv[3], "policy") == 0, argc == 5 ? argv[4] : "");
     }

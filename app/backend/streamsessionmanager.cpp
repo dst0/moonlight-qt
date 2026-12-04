@@ -4,6 +4,7 @@
 #include "backend/identitymanager.h"
 #include "backend/lanpolicy.h"
 #include "backend/nvcomputer.h"
+#include "backend/streamwindowlaunch.h"
 #include "settings/streamingpreferences.h"
 
 #include <QCoreApplication>
@@ -371,8 +372,10 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
     const QString program = m_ExecutableOverride.isEmpty()
             ? QCoreApplication::applicationFilePath()
             : m_ExecutableOverride;
+    // The UUID and the app name come from the host: they reach the child only hex-encoded,
+    // never as arguments Qt or AppKit could read as options (StreamWindowLaunch)
     QStringList args = m_PrefixArgsOverride;
-    args << QStringLiteral("stream") << QStringLiteral("--") << trimmedUuid << trimmedApp;
+    args << StreamWindowLaunch::childArguments(trimmedUuid, trimmedApp);
 
     qInfo() << "Launching separate stream window for" << displayName << "(" << trimmedUuid << ") app:" << trimmedApp;
     process->start(program, args);

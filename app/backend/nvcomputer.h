@@ -63,6 +63,7 @@ public:
 
     explicit NvComputer(QSettings& settings);
 
+    // Hex digits and dashes, starting with a hex digit, at most 64 characters
     static bool
     isValidUuid(const QString& uuid);
 

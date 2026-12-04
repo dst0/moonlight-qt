@@ -56,6 +56,7 @@ SOURCES += \
     $$APP_DIR/gui/qmlnetworkpolicy.cpp \
     $$APP_DIR/backend/processmetrics.cpp \
     $$APP_DIR/backend/streamsessionmanager.cpp \
+    $$APP_DIR/backend/streamwindowlaunch.cpp \
     $$APP_DIR/settings/streamingpreferences.cpp \
     $$APP_DIR/path.cpp \
     $$APP_DIR/startuphardening.cpp \
@@ -76,6 +77,7 @@ HEADERS += \
     $$APP_DIR/gui/qmlnetworkpolicy.h \
     $$APP_DIR/backend/processmetrics.h \
     $$APP_DIR/backend/streamsessionmanager.h \
+    $$APP_DIR/backend/streamwindowlaunch.h \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
     $$APP_DIR/streaming/video/adaptiverefinement.h \

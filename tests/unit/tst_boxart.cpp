@@ -49,8 +49,15 @@ private slots:
     void uuidValidation()
     {
         QVERIFY(NvComputer::isValidUuid(QStringLiteral("12345678-9abc-def0-1234-56789abcdef0")));
-        QVERIFY(NvComputer::isValidUuid(QStringLiteral("Host_01-ABC")));
+        // Sunshine (8-4-4-4-12 hex) and GameStream (16 hex digits) forms
+        QVERIFY(NvComputer::isValidUuid(QStringLiteral("ABCDEF01-2345-6789-ABCD-EF0123456789")));
+        QVERIFY(NvComputer::isValidUuid(QStringLiteral("0123456789ABCDEF")));
         QVERIFY(NvComputer::isValidUuid(QString(64, QLatin1Char('a'))));
+
+        // Only hex digits and dashes, never a leading dash (review F1: "-platformpluginpath")
+        QVERIFY(!NvComputer::isValidUuid(QStringLiteral("Host_01-ABC")));
+        QVERIFY(!NvComputer::isValidUuid(QStringLiteral("-platformpluginpath")));
+        QVERIFY(!NvComputer::isValidUuid(QStringLiteral("-0123456789ABCDEF")));
 
         QVERIFY(!NvComputer::isValidUuid(QString()));
         QVERIFY(!NvComputer::isValidUuid(QString(65, QLatin1Char('a'))));

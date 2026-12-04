@@ -3,11 +3,16 @@
 #include "backend/nvhttp.h"
 #include "backend/processmetrics.h"
 #include "backend/streamsessionmanager.h"
+#include "backend/streamwindowlaunch.h"
 #include "testcerts.h"
 #include "tests.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QProcess>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QFile>
@@ -184,6 +189,24 @@ private:
     QTcpServer m_Server;
     QList<QTcpSocket*> m_Sockets;
 };
+
+// Lines "<key>=<value>" written by runStreamWindowProbe()
+QStringList probeValues(const QString& path, const QString& key)
+{
+    QFile f(path);
+    QStringList out;
+    if (!f.open(QIODevice::ReadOnly)) {
+        return out;
+    }
+    const QString prefix = key + QLatin1Char('=');
+    const QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+    for (const QString& line : lines) {
+        if (line.startsWith(prefix)) {
+            out.append(line.mid(prefix.size()));
+        }
+    }
+    return out;
+}
 
 QString serverInfoXml(const QString& hostName, const QString& uuid)
 {
@@ -698,7 +721,176 @@ private slots:
         QCOMPARE(NvComputer::bestSeekMatch({&impostor}, QStringLiteral("0123456789ABCDEF")), &impostor);
         QCOMPARE(NvComputer::bestSeekMatch({nullptr, &office}, QStringLiteral("Office")), &office);
     }
+
+    void streamWindowArgvCarriesNoHostText()
+    {
+        // Review F1: a paired host reports the UUID "-platformpluginpath" and names an app
+        // after a folder. Qt's QGuiApplication reads its own options anywhere in argv (also
+        // after "--"), so neither value may reach the stream window's command line as it is.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString planted = dir.filePath(QStringLiteral("planted-plugins"));
+        QVERIFY(QDir().mkpath(planted + QStringLiteral("/platforms")));
+        const QString plantedCanonical = QFileInfo(planted).canonicalFilePath();
+        QVERIFY(!plantedCanonical.isEmpty());
+        const QString hostileUuid = QStringLiteral("-platformpluginpath");
+        const QString probe = QCoreApplication::applicationFilePath();
+
+        // Control: Qt takes a plugin folder from argv when the host's values are on it as they
+        // are (the command line main built before this fix)
+        const QString controlOut = dir.filePath(QStringLiteral("control.txt"));
+        QProcess control;
+        control.start(probe, { QStringLiteral("--sds-stream-window-probe"), controlOut, QStringLiteral("raw"),
+                               QStringLiteral("stream"), QStringLiteral("--"), hostileUuid, planted });
+        QVERIFY(control.waitForFinished(120000));
+        QCOMPARE(control.exitCode(), 0);
+        auto mentionsPlanted = [&](const QStringList& lines) {
+            for (const QString& line : lines) {
+                if (line.contains(planted) || line.contains(plantedCanonical) ||
+                        line.contains(QStringLiteral("planted-plugins"))) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const QStringList controlScanned = probeValues(controlOut, QStringLiteral("SCANNED"));
+        QVERIFY2(!controlScanned.isEmpty(), "the probe records no plugin folder scans");
+        QVERIFY2(mentionsPlanted(controlScanned), qPrintable(controlScanned.join(QLatin1Char('|'))));
+
+        // Through StreamSessionManager: once with the hostile UUID, once with a valid UUID; the
+        // app is named after the planted folder both times. The probe lets Qt parse the whole
+        // command line, as the app did before the startup hardening of review F3.
+        struct Case { QString uuid; bool decodes; };
+        const QList<Case> cases { { hostileUuid, false },
+                                  { QStringLiteral("12345678-9ABC-DEF0-1234-56789ABCDEF0"), true } };
+        for (const Case& c : cases) {
+            StreamSessionManager manager;
+            QSignalSpy failedSpy(&manager, &StreamSessionManager::streamLaunchFailed);
+            const QString out = dir.filePath(QStringLiteral("child-%1.txt").arg(c.decodes));
+            manager.setExecutableOverrideForTest(probe, { QStringLiteral("--sds-stream-window-probe"), out,
+                                                          QStringLiteral("raw") });
+            QVERIFY(manager.launchStream(c.uuid, QStringLiteral("Host"), planted));
+            QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 120000);
+            QCOMPARE(failedSpy.count(), 0);
+
+            const QStringList args = probeValues(out, QStringLiteral("ARG"));
+            QCOMPARE(args.size(), 6); // executable, the probe's three, "stream", one encoded argument
+            QCOMPARE(args.at(4), QStringLiteral("stream"));
+            QVERIFY(StreamWindowLaunch::isEncoded(args.at(5)));
+            for (int i = 4; i < args.size(); ++i) {
+                QVERIFY2(!args.at(i).startsWith(QLatin1Char('-')), qPrintable(args.at(i)));
+                QVERIFY(!args.at(i).contains(QStringLiteral("platformpluginpath")));
+                QVERIFY(!args.at(i).contains(QLatin1Char('/')) && !args.at(i).contains(QLatin1Char('\\')));
+            }
+            // Qt neither scans nor adds the planted folder
+            const QStringList scanned = probeValues(out, QStringLiteral("SCANNED"));
+            QVERIFY(!scanned.isEmpty());
+            QVERIFY2(!mentionsPlanted(scanned), qPrintable(scanned.join(QLatin1Char('|'))));
+            const QStringList libraryPaths = probeValues(out, QStringLiteral("LIBPATH"));
+            QVERIFY(!libraryPaths.isEmpty());
+            QVERIFY2(!mentionsPlanted(libraryPaths), qPrintable(libraryPaths.join(QLatin1Char('|'))));
+
+            // The child decodes the values exactly, and refuses a UUID that could be an option
+            QCOMPARE(probeValues(out, QStringLiteral("DECODED")), QStringList { c.decodes ? QStringLiteral("1") : QStringLiteral("0") });
+            if (c.decodes) {
+                QCOMPARE(probeValues(out, QStringLiteral("UUID")), QStringList { c.uuid });
+                QCOMPARE(probeValues(out, QStringLiteral("APP")), QStringList { planted });
+            }
+        }
+    }
+
+    void streamWindowArgumentCodec()
+    {
+        QString uuid, app;
+        const QString valid = QStringLiteral("0123456789ABCDEF");
+        const QString name = QString::fromUtf8("B\xC3\xBC" "ro <Desktop> & \"Games\" -NSDocumentRevisionsDebugMode");
+        const QStringList args = StreamWindowLaunch::childArguments(valid, name);
+        QCOMPARE(args.size(), 2);
+        QCOMPARE(args.at(0), QStringLiteral("stream"));
+        QVERIFY(StreamWindowLaunch::decode(args.at(1), uuid, app));
+        QCOMPARE(uuid, valid);
+        QCOMPARE(app, name);
+
+        // Malformed or refused forms
+        for (const QString& bad : { QStringLiteral("sdswindow."), QStringLiteral("sdswindow.3031"),
+                                    QStringLiteral("sdswindow.3031.") , QStringLiteral("sdswindow..41"),
+                                    QStringLiteral("sdswindow.3031.41.42"), QStringLiteral("sdswindow.3G31.41"),
+                                    QStringLiteral("sdswindow.303.41"), QStringLiteral("sdswindow.3031.4A"),
+                                    QStringLiteral("other.3031.41") }) {
+            QVERIFY2(!StreamWindowLaunch::decode(bad, uuid, app), qPrintable(bad));
+            QVERIFY(uuid.isEmpty() && app.isEmpty());
+        }
+        // A UUID that could be read as an option, and an overlong app name
+        QVERIFY(!StreamWindowLaunch::decode(StreamWindowLaunch::childArguments(QStringLiteral("-platform"), name).at(1), uuid, app));
+        QVERIFY(!StreamWindowLaunch::decode(StreamWindowLaunch::childArguments(valid, QString(StreamWindowLaunch::kMaxAppNameLength + 1, QLatin1Char('a'))).at(1), uuid, app));
+        QVERIFY(StreamWindowLaunch::decode(StreamWindowLaunch::childArguments(valid, QString(StreamWindowLaunch::kMaxAppNameLength, QLatin1Char('a'))).at(1), uuid, app));
+
+        // UUIDs: Sunshine and GameStream forms only, never a leading '-'
+        for (const QString& ok : { QStringLiteral("0123456789ABCDEF"), QStringLiteral("12345678-9abc-def0-1234-56789abcdef0"),
+                                   QStringLiteral("ABCDEF01-2345-6789-ABCD-EF0123456789") }) {
+            QVERIFY2(NvComputer::isValidUuid(ok), qPrintable(ok));
+        }
+        for (const QString& bad : { QString(), QStringLiteral("-platformpluginpath"), QStringLiteral("-0123"),
+                                    QStringLiteral("abc_def"), QStringLiteral("../evil"), QStringLiteral("uuid-pc-1"),
+                                    QStringLiteral("0123 4567"), QString(65, QLatin1Char('a')) }) {
+            QVERIFY2(!NvComputer::isValidUuid(bad), qPrintable(bad));
+        }
+    }
 };
+
+namespace {
+QStringList g_ProbeScannedDirs;
+void probeMessageHandler(QtMsgType, const QMessageLogContext& context, const QString& message)
+{
+    if (context.category != nullptr && qstrcmp(context.category, "qt.core.plugin.factoryloader") == 0 &&
+            message.contains(QStringLiteral("checking directory path"))) {
+        g_ProbeScannedDirs.append(message);
+    }
+}
+} // namespace
+
+int runStreamWindowProbe(int argc, char** argv)
+{
+    // argv: <exe> --sds-stream-window-probe <out file> <raw> <child arguments...>
+    // raw: Qt parses the whole command line, as the app did before review F3.
+    // Every plugin folder Qt scans is recorded (QT_DEBUG_PLUGINS).
+    qputenv("QT_DEBUG_PLUGINS", "1");
+    qInstallMessageHandler(probeMessageHandler);
+    QStringList original;
+    for (int i = 0; i < argc; ++i) {
+        original.append(QString::fromLocal8Bit(argv[i]));
+    }
+    const QString outPath = original.value(2);
+    int qtArgc = argc;
+    QGuiApplication app(qtArgc, argv);
+
+    QString uuid;
+    QString appName;
+    const int stream = original.indexOf(QStringLiteral("stream"), 4);
+    const bool decoded = stream > 0 && stream + 1 < original.size() &&
+            StreamWindowLaunch::decode(original.at(stream + 1), uuid, appName);
+
+    QFile out(outPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return 2;
+    }
+    QString text;
+    for (const QString& arg : original) {
+        text += QStringLiteral("ARG=") + arg + QLatin1Char('\n');
+    }
+    for (const QString& path : QCoreApplication::libraryPaths()) {
+        text += QStringLiteral("LIBPATH=") + path + QLatin1Char('\n');
+    }
+    for (const QString& scanned : g_ProbeScannedDirs) {
+        text += QStringLiteral("SCANNED=") + scanned + QLatin1Char('\n');
+    }
+    text += QStringLiteral("DECODED=") + (decoded ? QStringLiteral("1") : QStringLiteral("0")) + QLatin1Char('\n');
+    if (decoded) {
+        text += QStringLiteral("UUID=") + uuid + QLatin1Char('\n') + QStringLiteral("APP=") + appName + QLatin1Char('\n');
+    }
+    out.write(text.toUtf8());
+    return 0;
+}
 
 int runStreamSessionManagerTests(int argc, char** argv)
 {

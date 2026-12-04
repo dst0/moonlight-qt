@@ -982,8 +982,8 @@ private slots:
         const QString body = manager.mid(finished, finishedEnd - finished);
         QVERIFY(body.contains(QStringLiteral("sanitizeChildErrorText(tail)")));
         QVERIFY(!body.contains(QStringLiteral("QString::fromUtf8(")));
-        // The child is started with the UUID after "--", never with a host name or address
-        QVERIFY(manager.contains(QStringLiteral("args << QStringLiteral(\"stream\") << QStringLiteral(\"--\") << trimmedUuid << trimmedApp;")));
+        // (What the child's command line carries is tested by behaviour:
+        // tst_streamsessionmanager::streamWindowArgvCarriesNoHostText.)
         // Host metrics requests go only to LAN-policy addresses, pinned
         const qsizetype poll = manager.indexOf(QStringLiteral("void StreamSessionManager::pollHostMetricsForStream("));
         QVERIFY(poll >= 0);
