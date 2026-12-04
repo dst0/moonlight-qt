@@ -290,7 +290,7 @@ CenteredGridView {
                         color: window.theme.textPrimary
                         font.pointSize: 8.5
                         fontSizeMode: Text.HorizontalFit
-                        minimumPointSize: 6.5
+                        minimumPointSize: 6
                         Layout.fillWidth: true
                         elide: Text.ElideNone
                         horizontalAlignment: Text.AlignRight
@@ -322,7 +322,7 @@ CenteredGridView {
                         color: window.theme.textPrimary
                         font.pointSize: 8.5
                         fontSizeMode: Text.HorizontalFit
-                        minimumPointSize: 6.5
+                        minimumPointSize: 6
                         Layout.fillWidth: true
                         elide: Text.ElideNone
                         horizontalAlignment: Text.AlignRight
