@@ -244,8 +244,8 @@ QString StreamSessionManager::sanitizeChildErrorText(const QByteArray& stderrTai
     QString text = NvComputer::sanitizeHostString(raw, static_cast<int>(kMaxStderrTailBytes));
     if (text.size() > kMaxShownErrorChars) {
         text = text.right(kMaxShownErrorChars);
-        // Never start with the second half of a surrogate pair
-        if (!text.isEmpty() && text.front().isLowSurrogate()) {
+        // Never start with the second half of a surrogate pair (at() returns a QChar on every Qt; front() is a QCharRef before Qt 6)
+        if (!text.isEmpty() && text.at(0).isLowSurrogate()) {
             text.remove(0, 1);
         }
         text = text.trimmed();
