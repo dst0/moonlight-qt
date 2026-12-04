@@ -68,6 +68,7 @@
 #define SER_SDSHOSTENCODEROVERRIDES "sdshostencoderoverrides"
 #define SER_SDSHOSTADAPTERS "sdshostadapters"
 #define SER_SDSHOSTCAPTUREADAPTERS "sdshostcaptureadapters"
+#define SER_SDSHOSTDISPLAYBACKEND "sdshostdisplaybackend"
 #define SER_SDSHOSTADAPTIVEREFINEMENT "sdshostadaptiverefinement"
 #define SER_SDSHOSTADAPTIVEREFINEMENTTOLERANCE "sdshostadaptiverefinementtolerance"
 #define SER_SDSHOSTMATCHRES "sdshostmatchres"
@@ -227,6 +228,7 @@ void StreamingPreferences::reload()
     hostEncoderOverrides = settings.value(SER_SDSHOSTENCODEROVERRIDES, QVariantMap()).toMap();
     hostAdapterOverrides = settings.value(SER_SDSHOSTADAPTERS, QVariantMap()).toMap();
     hostCaptureAdapterOverrides = settings.value(SER_SDSHOSTCAPTUREADAPTERS, QVariantMap()).toMap();
+    hostDisplayBackendOverrides = settings.value(SER_SDSHOSTDISPLAYBACKEND, QVariantMap()).toMap();
     hostAdaptiveRefinement = settings.value(SER_SDSHOSTADAPTIVEREFINEMENT, QVariantMap()).toMap();
     hostAdaptiveRefinementTolerance = settings.value(SER_SDSHOSTADAPTIVEREFINEMENTTOLERANCE, QVariantMap()).toMap();
     hostMatchResolutionOverrides = settings.value(SER_SDSHOSTMATCHRES, QVariantMap()).toMap();
@@ -468,6 +470,7 @@ void StreamingPreferences::save()
     settings.setValue(SER_SDSHOSTENCODEROVERRIDES, hostEncoderOverrides);
     settings.setValue(SER_SDSHOSTADAPTERS, hostAdapterOverrides);
     settings.setValue(SER_SDSHOSTCAPTUREADAPTERS, hostCaptureAdapterOverrides);
+    settings.setValue(SER_SDSHOSTDISPLAYBACKEND, hostDisplayBackendOverrides);
     settings.setValue(SER_SDSHOSTADAPTIVEREFINEMENT, hostAdaptiveRefinement);
     settings.setValue(SER_SDSHOSTADAPTIVEREFINEMENTTOLERANCE, hostAdaptiveRefinementTolerance);
     settings.setValue(SER_SDSHOSTMATCHRES, hostMatchResolutionOverrides);
@@ -684,6 +687,26 @@ void StreamingPreferences::setHostCaptureAdapterOverride(const QString& fingerpr
 {
     if (updatePerHostOverride(hostCaptureAdapterOverrides, fingerprint, adapterId)) {
         emit hostCaptureAdapterOverridesChanged();
+    }
+}
+
+QString StreamingPreferences::hostDisplayBackendOverride(const QString& fingerprint) const
+{
+    const QString value = lookupPerHostOverride(hostDisplayBackendOverrides, fingerprint).trimmed().toLower();
+    if (value == QLatin1String("wayland") || value == QLatin1String("x11")) {
+        return value;
+    }
+    return QString();
+}
+
+void StreamingPreferences::setHostDisplayBackendOverride(const QString& fingerprint, const QString& backend)
+{
+    const QString trimmed = backend.trimmed().toLower();
+    const QString normalized = (trimmed == QLatin1String("wayland") || trimmed == QLatin1String("x11"))
+            ? trimmed
+            : QString();
+    if (updatePerHostOverride(hostDisplayBackendOverrides, fingerprint, normalized)) {
+        emit hostDisplayBackendOverridesChanged();
     }
 }
 

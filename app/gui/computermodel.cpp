@@ -242,6 +242,9 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
     bool supportsHostEncoder = false;
     bool supportsLosslessVideo = false;
     bool hasHostCaptureAdapter = false;
+    bool hasHostDisplayBackend = false;
+    QStringList sdsDisplayBackends;
+    QString sdsDefaultDisplayBackend;
     QStringList sdsLosslessBackends;
     {
         QReadLocker lock(&computer->lock);
@@ -259,6 +262,11 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
         sdsLosslessBackends = computer->sdsLosslessBackends;
         hasHostCaptureAdapter = paired && !computer->isNvidiaServerSoftware &&
                                 computer->hasSdsFeature(QStringLiteral("host_capture_adapter"));
+        hasHostDisplayBackend = paired && !computer->isNvidiaServerSoftware &&
+                                computer->hasSdsFeature(QStringLiteral("host_display_backend")) &&
+                                computer->sdsDisplayBackends.size() > 1;
+        sdsDisplayBackends = computer->sdsDisplayBackends;
+        sdsDefaultDisplayBackend = computer->sdsDefaultDisplayBackend;
         for (const NvHostAdapter& adapter : computer->sdsAdapters) {
             QVariantMap entry;
             entry.insert(QStringLiteral("id"), adapter.id);
@@ -297,6 +305,10 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
     result.insert(QStringLiteral("adapters"), adapterList);
     result.insert(QStringLiteral("selectedAdapterId"), prefs->hostAdapterOverride(fp));
     result.insert(QStringLiteral("selectedCaptureAdapterId"), prefs->hostCaptureAdapterOverride(fp));
+    result.insert(QStringLiteral("hasHostDisplayBackend"), hasHostDisplayBackend);
+    result.insert(QStringLiteral("displayBackends"), sdsDisplayBackends);
+    result.insert(QStringLiteral("defaultDisplayBackend"), sdsDefaultDisplayBackend);
+    result.insert(QStringLiteral("selectedDisplayBackend"), prefs->hostDisplayBackendOverride(fp));
     result.insert(QStringLiteral("matchHostResolutionOverride"), prefs->matchHostResolutionOverrideState(fp));
     result.insert(QStringLiteral("revertHostResolutionOverride"), prefs->revertHostResolutionOverrideState(fp));
     result.insert(QStringLiteral("hostResolutionModeOverride"), prefs->hostResolutionModeOverrideState(fp));
@@ -352,6 +364,9 @@ bool ComputerModel::setPcSettings(int computerIndex, const QString& expectedFing
     }
     if (settings.contains(QStringLiteral("selectedCaptureAdapterId"))) {
         prefs->setHostCaptureAdapterOverride(fingerprint, settings.value(QStringLiteral("selectedCaptureAdapterId")).toString());
+    }
+    if (settings.contains(QStringLiteral("selectedDisplayBackend"))) {
+        prefs->setHostDisplayBackendOverride(fingerprint, settings.value(QStringLiteral("selectedDisplayBackend")).toString());
     }
     if (settings.contains(QStringLiteral("matchHostResolutionOverride"))) {
         prefs->setMatchHostResolutionOverride(fingerprint, settings.value(QStringLiteral("matchHostResolutionOverride")).toInt());

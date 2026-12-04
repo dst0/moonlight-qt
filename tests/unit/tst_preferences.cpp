@@ -86,6 +86,17 @@ private slots:
         QCOMPARE(prefs->hostCaptureAdapterOverride(QStringLiteral("fp_host_a")), QStringLiteral("/dev/dri/by-path/pci-0000:02:00.0-render"));
         QCOMPARE(prefs->hostAdapterOverride(QStringLiteral("fp_host_a")), QStringLiteral("/dev/dri/by-path/pci-0000:01:00.0-render"));
 
+        QSignalSpy displayBackendSpy(prefs, &StreamingPreferences::hostDisplayBackendOverridesChanged);
+        prefs->setHostDisplayBackendOverride(QStringLiteral("fp_host_a"), QStringLiteral("  WAYLAND  "));
+        QCOMPARE(displayBackendSpy.count(), 1);
+        QCOMPARE(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_a")), QStringLiteral("wayland"));
+        prefs->setHostDisplayBackendOverride(QStringLiteral("fp_host_a"), QStringLiteral("x11"));
+        QCOMPARE(displayBackendSpy.count(), 2);
+        QCOMPARE(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_a")), QStringLiteral("x11"));
+        prefs->setHostDisplayBackendOverride(QStringLiteral("fp_host_a"), QStringLiteral("invalid-backend"));
+        QCOMPARE(displayBackendSpy.count(), 3);
+        QCOMPARE(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_a")), QString());
+
         prefs->hostEncoderConfig = StreamingPreferences::HEC_SOFTWARE;
         prefs->matchHostResolution = true;
         prefs->revertHostResolution = false;

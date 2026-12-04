@@ -247,8 +247,10 @@ private slots:
             "<ServerCodecModeSupport>65793</ServerCodecModeSupport>"
             "<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>"
             "<sdsVersion>1</sdsVersion>"
-            "<sdsFeatures>clipboard,files,file_clipboard,lazy_clipboard,xdnd_drop,host_encoder,host_capture_adapter,host_resolution,adaptive_tile_refinement</sdsFeatures>"
+            "<sdsFeatures>clipboard,files,file_clipboard,lazy_clipboard,xdnd_drop,host_encoder,host_capture_adapter,host_resolution,host_display_backend,adaptive_tile_refinement</sdsFeatures>"
             "<sdsEncoders>vaapi,vulkan,software</sdsEncoders>"
+            "<sdsDisplayBackends>wayland,x11</sdsDisplayBackends>"
+            "<sdsDefaultDisplayBackend>wayland</sdsDefaultDisplayBackend>"
             "<sdsSoftwareCodecModeSupport>786689</sdsSoftwareCodecModeSupport>"
             "<sdsAdapters>"
             "  <Adapter><ID>/dev/dri/by-path/pci-0000:01:00.0-render</ID><Name>Example Discrete GPU A (01:00.0)</Name><PciSlot>0000:01:00.0</PciSlot><Default>1</Default><CaptureDefault>0</CaptureDefault></Adapter>"
@@ -262,9 +264,12 @@ private slots:
         QVERIFY(pc.hasSdsFeature(QStringLiteral("host_encoder")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("host_capture_adapter")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("host_resolution")));
+        QVERIFY(pc.hasSdsFeature(QStringLiteral("host_display_backend")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("adaptive_tile_refinement")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("lazy_clipboard")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("xdnd_drop")));
+        QCOMPARE(pc.sdsDisplayBackends, (QStringList{QStringLiteral("wayland"), QStringLiteral("x11")}));
+        QCOMPARE(pc.sdsDefaultDisplayBackend, QStringLiteral("wayland"));
         QCOMPARE(pc.sdsEncoders, (QStringList{QStringLiteral("vaapi"), QStringLiteral("vulkan"), QStringLiteral("software")}));
         QCOMPARE(pc.sdsSoftwareCodecModeSupport, 786689);
         QCOMPARE(pc.sdsAdapters.size(), 2);
@@ -343,8 +348,38 @@ private slots:
         QCOMPARE(SdsLaunch::buildLaunchExtraQueryParams(
                      true, true, true, StreamingPreferences::HEC_SOFTWARE,
                      pc.sdsAdapters, pc.sdsAdapters[0].id, true, true, true,
-                     true, pc.sdsAdapters[1].id),
+                     true, pc.sdsAdapters[1].id,
+                     true, pc.sdsDisplayBackends, QStringLiteral("wayland")),
                  QString());
+
+        // Linux dual-backend display selector: valid override included, unknown/empty omitted, non-advertising host omitted
+        const QString wlLaunch = SdsLaunch::buildLaunchExtraQueryParams(
+                    false, true, true, StreamingPreferences::HEC_AUTO,
+                    pc.sdsAdapters, QString(), true, false, false,
+                    false, QString(),
+                    true, pc.sdsDisplayBackends, QStringLiteral("wayland"));
+        QVERIFY(wlLaunch.contains(QStringLiteral("&sdsDisplayBackend=wayland")));
+
+        const QString x11Launch = SdsLaunch::buildLaunchExtraQueryParams(
+                    false, true, true, StreamingPreferences::HEC_AUTO,
+                    pc.sdsAdapters, QString(), true, false, false,
+                    false, QString(),
+                    true, pc.sdsDisplayBackends, QStringLiteral("x11"));
+        QVERIFY(x11Launch.contains(QStringLiteral("&sdsDisplayBackend=x11")));
+
+        const QString badBackendDropped = SdsLaunch::buildLaunchExtraQueryParams(
+                    false, true, true, StreamingPreferences::HEC_AUTO,
+                    pc.sdsAdapters, QString(), true, false, false,
+                    false, QString(),
+                    true, pc.sdsDisplayBackends, QStringLiteral("cocoa"));
+        QVERIFY(!badBackendDropped.contains(QStringLiteral("sdsDisplayBackend")));
+
+        const QString nonLinuxHostOmitted = SdsLaunch::buildLaunchExtraQueryParams(
+                    false, true, true, StreamingPreferences::HEC_AUTO,
+                    pc.sdsAdapters, QString(), true, false, false,
+                    false, QString(),
+                    false, QStringList(), QStringLiteral("wayland"));
+        QVERIFY(!nonLinuxHostOmitted.contains(QStringLiteral("sdsDisplayBackend")));
     }
 
     void startAppSdsChromaModeSignalsPacked444WithoutHdrMode()

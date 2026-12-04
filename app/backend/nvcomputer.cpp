@@ -251,6 +251,8 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     this->sdsFeatures.clear();
     this->sdsEncoders.clear();
     this->sdsLosslessBackends.clear();
+    this->sdsDisplayBackends.clear();
+    this->sdsDefaultDisplayBackend.clear();
     this->sdsSoftwareCodecModeSupport = 0;
     this->sdsAdapters.clear();
     if (this->sdsVersion > 0) {
@@ -259,6 +261,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
             QString f = feature.trimmed().toLower();
             if ((f == "clipboard" || f == "files" || f == "mic" || f == "file_clipboard" ||
                  f == "host_encoder" || f == "host_capture_adapter" || f == "host_resolution" ||
+                 f == "host_display_backend" ||
                  f == "lazy_clipboard" || f == "xdnd_drop" || f == "hw_ycocgr_444" ||
                  f == "adaptive_tile_refinement" || f == "lossless_video") &&
                 !this->sdsFeatures.contains(f)) {
@@ -280,6 +283,18 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
             if (!bn.isEmpty() && !this->sdsLosslessBackends.contains(bn)) {
                 this->sdsLosslessBackends.append(bn);
             }
+        }
+
+        const QStringList displayBackends = NvHTTP::getXmlString(serverInfo, "sdsDisplayBackends").split(',', Qt::SkipEmptyParts);
+        for (const QString& db : displayBackends) {
+            QString d = db.trimmed().toLower();
+            if ((d == "wayland" || d == "x11") && !this->sdsDisplayBackends.contains(d)) {
+                this->sdsDisplayBackends.append(d);
+            }
+        }
+        const QString defaultDb = NvHTTP::getXmlString(serverInfo, "sdsDefaultDisplayBackend").trimmed().toLower();
+        if (defaultDb == "wayland" || defaultDb == "x11") {
+            this->sdsDefaultDisplayBackend = defaultDb;
         }
 
         this->sdsSoftwareCodecModeSupport = NvHTTP::getXmlString(serverInfo, "sdsSoftwareCodecModeSupport").toInt();
@@ -711,6 +726,8 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(sdsFeatures);
     ASSIGN_IF_CHANGED(sdsEncoders);
     ASSIGN_IF_CHANGED(sdsLosslessBackends);
+    ASSIGN_IF_CHANGED(sdsDisplayBackends);
+    ASSIGN_IF_CHANGED(sdsDefaultDisplayBackend);
     ASSIGN_IF_CHANGED(sdsSoftwareCodecModeSupport);
     ASSIGN_IF_CHANGED(sdsAdapters);
     ASSIGN_IF_CHANGED(maxPackedWidth);
