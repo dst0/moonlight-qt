@@ -749,7 +749,8 @@ private slots:
                  "main() must start with the macOS-bundle-only scrub and OpenSSL lock-down");
         QCOMPARE(body.count(QStringLiteral("StartupHardening::scrubEnvironment()")), 1);
 
-        const qsizetype app = body.indexOf(QStringLiteral("QGuiApplication app(argc, argv);"));
+        // (Qt gets argv[0] only: review F3, qtNeverSeesTheCommandLine)
+        const qsizetype app = body.indexOf(QStringLiteral("QGuiApplication app(qtArgc, qtArgv);"));
         const qsizetype restrict = body.indexOf(QStringLiteral("StartupHardening::restrictLibraryPaths();"));
         const qsizetype engine = body.indexOf(QStringLiteral("QQmlApplicationEngine engine"));
         QVERIFY(app > 0);
