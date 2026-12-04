@@ -108,8 +108,8 @@ public:
     QVector<NvAddress>
     uniqueAddresses() const;
 
-    // How a host name, address or UUID given on the command line (also by the stream window
-    // processes of multi-stream, which pass the UUID) identifies this computer
+    // How a host name, address or UUID given on the command line identifies this computer
+    // (SM_UUID: the exact UUID, case-sensitive; names and addresses ignore case)
     enum SeekMatch
     {
         SM_NONE,
@@ -120,11 +120,12 @@ public:
     SeekMatch
     seekMatch(const QString& value) const;
 
-    // The computer `value` identifies: an exact UUID match wins over a name or address match,
-    // so a host cannot take over another host's stream window by naming itself after that
-    // host's UUID. Otherwise the first name or address match, or nullptr.
+    // The computer `value` identifies: an exact (case-sensitive) UUID match wins over a name or
+    // address match, so a host cannot take over another host's stream window by naming itself
+    // after that host's UUID. Otherwise the first name or address match, or nullptr. With
+    // uuidOnly (stream windows) only an exact UUID match counts.
     static NvComputer*
-    bestSeekMatch(const QVector<NvComputer*>& computers, const QString& value);
+    bestSeekMatch(const QVector<NvComputer*>& computers, const QString& value, bool uuidOnly = false);
 
     void
     serialize(QSettings& settings, bool serializeApps) const;

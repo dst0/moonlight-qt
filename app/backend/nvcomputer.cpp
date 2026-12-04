@@ -694,7 +694,9 @@ NvComputer::SeekMatch NvComputer::seekMatch(const QString& value) const
     bool nameMatch = false;
     {
         QReadLocker readLocker(&lock);
-        if (!uuid.isEmpty() && uuid.toLower() == wanted) {
+        // Exact, case-sensitive: the host registry is keyed by the exact UUID, so a host
+        // reporting another host's UUID in a different case is a different host
+        if (!uuid.isEmpty() && uuid == value) {
             return SM_UUID;
         }
         nameMatch = name.toLower() == wanted;
@@ -711,7 +713,7 @@ NvComputer::SeekMatch NvComputer::seekMatch(const QString& value) const
     return SM_NONE;
 }
 
-NvComputer* NvComputer::bestSeekMatch(const QVector<NvComputer*>& computers, const QString& value)
+NvComputer* NvComputer::bestSeekMatch(const QVector<NvComputer*>& computers, const QString& value, bool uuidOnly)
 {
     NvComputer* fallback = nullptr;
     for (NvComputer* computer : computers) {
@@ -722,7 +724,7 @@ NvComputer* NvComputer::bestSeekMatch(const QVector<NvComputer*>& computers, con
         if (match == SM_UUID) {
             return computer;
         }
-        if (match == SM_NAME_OR_ADDRESS && fallback == nullptr) {
+        if (match == SM_NAME_OR_ADDRESS && fallback == nullptr && !uuidOnly) {
             fallback = computer;
         }
     }

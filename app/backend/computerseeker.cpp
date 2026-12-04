@@ -2,9 +2,10 @@
 #include "computermanager.h"
 #include <QTimer>
 
-ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, QObject *parent)
+ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, QObject *parent,
+                               bool exactUuidOnly)
     : QObject(parent), m_ComputerManager(manager), m_ComputerName(computerName),
-      m_TimeoutTimer(new QTimer(this))
+      m_ExactUuidOnly(exactUuidOnly), m_TimeoutTimer(new QTimer(this))
 {
     // If we know this computer, send a WOL packet to wake it up in case it is asleep.
     NvComputer* matchingComputer = findMatchingComputer();
@@ -21,6 +22,15 @@ ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, Q
 
 void ComputerSeeker::start(int timeout)
 {
+    if (m_ExactUuidOnly && !findMatchingComputer()) {
+        // A stream window names a saved host by UUID: an unknown UUID fails at once, without
+        // a manual add, a name lookup or polling
+        QTimer::singleShot(0, this, [this]() {
+            emit errorTimeout();
+        });
+        return;
+    }
+
     m_TimeoutTimer->start(timeout);
 
     // If we don't know this computer by name, address, or UUID, try adding it
@@ -56,7 +66,7 @@ bool ComputerSeeker::matchComputer(NvComputer *computer) const
 
 NvComputer* ComputerSeeker::findMatchingComputer() const
 {
-    return NvComputer::bestSeekMatch(m_ComputerManager->getComputers(), m_ComputerName);
+    return NvComputer::bestSeekMatch(m_ComputerManager->getComputers(), m_ComputerName, m_ExactUuidOnly);
 }
 
 bool ComputerSeeker::isOnline(NvComputer *computer) const

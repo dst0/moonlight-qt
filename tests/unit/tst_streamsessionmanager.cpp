@@ -694,7 +694,7 @@ private slots:
 
     void streamWindowResolvesItsHostByUuidFirst()
     {
-        // Stream window processes are started with the host's UUID ("stream -- <uuid> <app>").
+        // Stream window processes are started with the host's UUID (StreamWindowLaunch).
         // A host that names itself after another host's UUID must not capture that window.
         NvHTTP httpA(NvAddress(QStringLiteral("192.168.20.10"), 47989), 0, QSslCertificate(), false);
         NvHTTP httpB(NvAddress(QStringLiteral("192.168.20.11"), 47989), 0, QSslCertificate(), false);
@@ -704,7 +704,9 @@ private slots:
         QCOMPARE(office.uuid, QStringLiteral("0123456789ABCDEF"));
 
         QCOMPARE(int(impostor.seekMatch(QStringLiteral("0123456789abcdef"))), int(NvComputer::SM_NAME_OR_ADDRESS));
-        QCOMPARE(int(office.seekMatch(QStringLiteral("0123456789abcdef"))), int(NvComputer::SM_UUID));
+        // UUIDs match exactly (review F2): another case is not this host's UUID
+        QCOMPARE(int(office.seekMatch(QStringLiteral("0123456789ABCDEF"))), int(NvComputer::SM_UUID));
+        QCOMPARE(int(office.seekMatch(QStringLiteral("0123456789abcdef"))), int(NvComputer::SM_NONE));
         QCOMPARE(int(office.seekMatch(QStringLiteral("192.168.20.11"))), int(NvComputer::SM_NAME_OR_ADDRESS));
         QCOMPARE(int(office.seekMatch(QStringLiteral("nothing"))), int(NvComputer::SM_NONE));
         QCOMPARE(int(office.seekMatch(QString())), int(NvComputer::SM_NONE));
@@ -717,9 +719,36 @@ private slots:
             QCOMPARE(NvComputer::bestSeekMatch(order, QStringLiteral("192.168.20.10")), &impostor);
             QCOMPARE(NvComputer::bestSeekMatch(order, QStringLiteral("unknown-host")), static_cast<NvComputer*>(nullptr));
         }
-        // Without a UUID match, a name match still works (command-line use by name)
+        // Without a UUID match, a name match still works (command-line use by name)...
         QCOMPARE(NvComputer::bestSeekMatch({&impostor}, QStringLiteral("0123456789ABCDEF")), &impostor);
         QCOMPARE(NvComputer::bestSeekMatch({nullptr, &office}, QStringLiteral("Office")), &office);
+        // ...but never for a stream window, which resolves by exact UUID only
+        QCOMPARE(NvComputer::bestSeekMatch({&impostor}, QStringLiteral("0123456789ABCDEF"), true), static_cast<NvComputer*>(nullptr));
+        QCOMPARE(NvComputer::bestSeekMatch({&office}, QStringLiteral("Office"), true), static_cast<NvComputer*>(nullptr));
+        QCOMPARE(NvComputer::bestSeekMatch({&office}, QStringLiteral("192.168.20.11"), true), static_cast<NvComputer*>(nullptr));
+        QCOMPARE(NvComputer::bestSeekMatch({&impostor, &office}, QStringLiteral("0123456789ABCDEF"), true), &office);
+    }
+
+    void caseVariantUuidCannotTakeOverAStreamWindow()
+    {
+        // Review F2: a paired host reports the victim's UUID in another case and a name that
+        // sorts first (getComputers() is sorted by name). The registry keeps both, because
+        // its keys are case-sensitive; the stream window must still find the victim.
+        NvHTTP httpV(NvAddress(QStringLiteral("192.168.20.11"), 47989), 0, QSslCertificate(), false);
+        NvHTTP httpM(NvAddress(QStringLiteral("192.168.20.12"), 47989), 0, QSslCertificate(), false);
+        NvComputer victim(httpV, serverInfoXml(QStringLiteral("Workstation"), QStringLiteral("ABCDEF01-2345-6789-ABCD-EF0123456789")));
+        NvComputer impostor(httpM, serverInfoXml(QStringLiteral("AAA First"), QStringLiteral("abcdef01-2345-6789-abcd-ef0123456789")));
+        QVERIFY(impostor.name < victim.name);
+        QCOMPARE(int(impostor.seekMatch(victim.uuid)), int(NvComputer::SM_NONE));
+
+        const QVector<NvComputer*> byName { &impostor, &victim };
+        QCOMPARE(NvComputer::bestSeekMatch(byName, victim.uuid, true), &victim);
+        QCOMPARE(NvComputer::bestSeekMatch(byName, victim.uuid), &victim);
+        QCOMPARE(NvComputer::bestSeekMatch(byName, impostor.uuid, true), &impostor);
+        // Through the stream-window command line as the child decodes it
+        QString uuid, app;
+        QVERIFY(StreamWindowLaunch::decode(StreamWindowLaunch::childArguments(victim.uuid, QStringLiteral("Desktop")).at(1), uuid, app));
+        QCOMPARE(NvComputer::bestSeekMatch(byName, uuid, true), &victim);
     }
 
     void streamWindowArgvCarriesNoHostText()

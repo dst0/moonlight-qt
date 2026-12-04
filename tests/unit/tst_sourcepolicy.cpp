@@ -970,7 +970,16 @@ private slots:
         // a failed window reaches the UI only through sanitizeChildErrorText.
         const QString seeker = stripComments(readFile(sourceRoot() + QStringLiteral("/app/backend/computerseeker.cpp")));
         QVERIFY(!seeker.isEmpty());
-        QVERIFY(seeker.contains(QStringLiteral("NvComputer::bestSeekMatch(m_ComputerManager->getComputers(), m_ComputerName)")));
+        QVERIFY(seeker.contains(QStringLiteral("NvComputer::bestSeekMatch(m_ComputerManager->getComputers(), m_ComputerName, m_ExactUuidOnly)")));
+        // A stream window (exact UUID) fails before any manual add or name lookup
+        const qsizetype exactStart = seeker.indexOf(QStringLiteral("if (m_ExactUuidOnly && !findMatchingComputer())"));
+        const qsizetype manualAdd = seeker.indexOf(QStringLiteral("addNewHostManually("));
+        QVERIFY(exactStart > 0 && manualAdd > exactStart);
+        QVERIFY(seeker.mid(exactStart, manualAdd - exactStart).contains(QStringLiteral("return;")));
+        const QString launcher = stripComments(readFile(sourceRoot() + QStringLiteral("/app/cli/startstream.cpp")));
+        QVERIFY(launcher.contains(QStringLiteral("new ComputerSeeker(m_ComputerManager, m_ComputerName, q, m_ExactUuid)")));
+        const QString mainSrc = stripComments(readFile(sourceRoot() + QStringLiteral("/app/main.cpp")));
+        QVERIFY(mainSrc.contains(QStringLiteral("launcher->setStreamWindowLaunch(streamParser.isStreamWindowLaunch());")));
         QVERIFY(!seeker.contains(QStringLiteral("->uuid")));
         QVERIFY(!seeker.contains(QStringLiteral("->name")));
 
