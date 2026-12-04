@@ -30,14 +30,18 @@
 #include <QUrlQuery>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <vector>
 
+#ifdef Q_OS_WIN
+#include <io.h>
+#endif
+
 #ifdef Q_OS_UNIX
-#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -172,15 +176,29 @@ bool parseCapabilities(const QJsonObject& o, Capabilities& caps)
     return caps.version == 1;
 }
 
-#ifdef Q_OS_UNIX
+// Writes every byte or fails. Used for every received file on every platform: the file
+// hash is computed over the same bytes, so a skipped write would let an empty file pass.
 bool writeAll(int fd, const char* data, qint64 len)
 {
     while (len > 0) {
-        ssize_t n = ::write(fd, data, static_cast<size_t>(len));
+#if defined(Q_OS_WIN)
+        const int n = ::_write(fd, data, static_cast<unsigned int>(std::min<qint64>(len, 1 << 30)));
+#elif defined(Q_OS_UNIX)
+        const ssize_t n = ::write(fd, data, static_cast<size_t>(len));
+#else
+        (void)fd;
+        (void)data;
+        const int n = -1;
+        errno = ENOSYS;
+#endif
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            return false;
+        }
+        if (n == 0) {
+            errno = EIO;
             return false;
         }
         data += n;
@@ -188,7 +206,6 @@ bool writeAll(int fd, const char* data, qint64 len)
     }
     return true;
 }
-#endif
 
 struct HttpResult
 {
@@ -555,7 +572,8 @@ public:
             completeFail(QStringLiteral("Lazy clipboard is not available"));
             return;
         }
-        if (!isSafeSdsToken(offer.offerId) || offer.entries.isEmpty()) {
+        if (!isSafeSdsToken(offer.offerId) || offer.entries.isEmpty() ||
+                (offer.kind != QLatin1String("files") && offer.kind != QLatin1String("image"))) {
             completeFail(QStringLiteral("Invalid clipboard offer"));
             return;
         }
@@ -565,14 +583,22 @@ public:
         auto fetch = std::make_unique<LazyFetch>();
         fetch->offer = offer;
         fetch->stageDir = stageDir;
-        fetch->result = std::move(result);
+        // Copied, not moved: completeFail() below must still be able to finish the result,
+        // or a pasteboard provider waiting on it would block until its timeout.
+        fetch->result = result;
         for (const ClipboardEntryMeta& entry : offer.entries) {
             fetch->totalBytes += entry.size;
         }
 
-        const qint64 maxMemImage = std::min(m_Caps.limits.clipboardImageMax, kClientImageMax);
-        const bool needsStageFiles = (offer.kind == QLatin1String("files")) ||
-                                     (offer.kind == QLatin1String("image") && fetch->totalBytes > maxMemImage);
+        // Images are never staged to disk: they are fetched into a buffer bounded by the
+        // clipboard image cap and PNG-validated before anything publishes them.
+        if (offer.kind == QLatin1String("image") &&
+                (offer.entries.size() != 1 || fetch->totalBytes < kMinClipboardPngBytes ||
+                 fetch->totalBytes > lazyImageMax())) {
+            completeFail(QStringLiteral("Host clipboard image exceeds the clipboard image limit"));
+            return;
+        }
+        const bool needsStageFiles = offer.kind == QLatin1String("files");
         if (needsStageFiles) {
             if (stageDir.isEmpty()) {
                 completeFail(QStringLiteral("Missing clipboard staging directory"));
@@ -582,6 +608,12 @@ public:
             QString err;
             if (!fetch->dir->open(&err)) {
                 completeFail(err.isEmpty() ? QStringLiteral("Cannot open clipboard stage") : err);
+                return;
+            }
+            // Same floor as outbox downloads: never stage files that would leave less than
+            // 1 GiB free on the client's disk, counting what an in-flight download still writes.
+            if (!hasDiskRoomFor(fetch->dir->path(), fetch->totalBytes)) {
+                completeFail(QStringLiteral("Not enough disk space to paste the host clipboard files"));
                 return;
             }
         }
@@ -660,6 +692,33 @@ private:
     using Callback = std::function<void(const HttpResult&)>;
 
     bool canRun() const { return !m_Shutdown && !m_Stopped && m_Nam != nullptr; }
+
+    // Bytes the in-flight transfers to the client's disk (the outbox download and staged lazy
+    // clipboard files) have yet to write. Every free-space check subtracts them, so two
+    // transfers that each fit on their own cannot together push the disk below the floor.
+    qint64 pendingDiskBytes() const
+    {
+        qint64 pending = 0;
+        if (m_Download) {
+            pending += std::max<qint64>(0, m_Download->entry.size - m_Download->offset);
+        }
+        if (m_LazyFetch && m_LazyFetch->dir) {
+            pending += std::max<qint64>(0, m_LazyFetch->totalBytes - m_LazyFetch->downloadedBytes);
+        }
+        return pending;
+    }
+
+    // True if `bytes` more (on top of every pending write) still leave kClientMinFreeSpace free.
+    // Checked when a transfer starts (with its size) and before each chunk is written (with 0,
+    // as its remaining bytes are already pending), so other writers to the disk are noticed too.
+    bool hasDiskRoomFor(const QString& path, qint64 bytes) const
+    {
+        QStorageInfo storage(path);
+        if (!storage.isValid() || storage.bytesAvailable() < 0) {
+            return false;
+        }
+        return storage.bytesAvailable() - pendingDiskBytes() - bytes >= kClientMinFreeSpace;
+    }
 
     // ---- events to the listener ---------------------------------------------------------
 
@@ -1178,6 +1237,12 @@ private:
         // Unknown event types are ignored (forward compatibility)
     }
 
+    // Largest lazy host image the client accepts: min(host clipboard_image_max, 64 MiB).
+    qint64 lazyImageMax() const
+    {
+        return std::min(m_Caps.limits.clipboardImageMax, kClientImageMax);
+    }
+
     bool lazyClipboardUsable() const
     {
         return canRun() && m_HaveCaps && m_Caps.streamActive &&
@@ -1238,6 +1303,13 @@ private:
             seenNames.insert(key);
             if (size > m_Caps.limits.fileMax - total) {
                 notice(QStringLiteral("Host clipboard item exceeds maximum transfer size"));
+                return;
+            }
+            // A lazy image is always fetched into memory and PNG-validated before it reaches
+            // the pasteboard, so it is bounded by the clipboard image cap, never by file_max.
+            if (kind == QLatin1String("image") &&
+                    (size < kMinClipboardPngBytes || size > lazyImageMax())) {
+                notice(QStringLiteral("Host clipboard image exceeds the clipboard image limit"));
                 return;
             }
             total += size;
@@ -1988,9 +2060,7 @@ private:
                 continue;
             }
 
-            QStorageInfo storage(m_Dir->path());
-            if (!storage.isValid() || storage.bytesAvailable() < 0 ||
-                    storage.bytesAvailable() - e.size < kClientMinFreeSpace) {
+            if (!hasDiskRoomFor(m_Dir->path(), e.size)) {
                 m_FailedIds.insert(e.id);
                 notice(QStringLiteral("Not enough disk space to download %1").arg(display));
                 continue;
@@ -2109,12 +2179,14 @@ private:
     bool commitRange()
     {
         Download* d = m_Download.get();
-#ifdef Q_OS_UNIX
+        if (!m_Dir || !hasDiskRoomFor(m_Dir->path(), 0)) {
+            d->failure = QStringLiteral("Not enough disk space to download %1").arg(elide(d->sanitized));
+            return false;
+        }
         if (!writeAll(d->fd, d->rangeData.constData(), d->rangeData.size())) {
             d->failure = QStringLiteral("Cannot write %1: %2").arg(elide(d->sanitized), QString::fromLocal8Bit(strerror(errno)));
             return false;
         }
-#endif
         d->hash.addData(d->rangeData);
         d->offset += d->rangeData.size();
         d->rangeData.clear();
@@ -2425,7 +2497,8 @@ private:
             }
         }
         else {
-            f->imageBuf.reserve(static_cast<qsizetype>(std::min<qint64>(entry.size, kClientImageMax)));
+            // doFetchLazyClipboardOffer() bounded entry.size by lazyImageMax() (<= 64 MiB)
+            f->imageBuf.reserve(static_cast<qsizetype>(std::min<qint64>(entry.size, lazyImageMax())));
         }
         fetchLazyNextChunk();
     }
@@ -2480,12 +2553,14 @@ private:
                 }
 
                 if (f->dir) {
-#ifdef Q_OS_UNIX
+                    if (!hasDiskRoomFor(f->dir->path(), 0)) {
+                        abortLazyFetchLocked(QStringLiteral("Not enough disk space to paste the host clipboard files"));
+                        return;
+                    }
                     if (!writeAll(f->fd, r.body.constData(), r.body.size())) {
                         abortLazyFetchLocked(QStringLiteral("Cannot write staged clipboard file"));
                         return;
                     }
-#endif
                 }
                 else {
                     f->imageBuf.append(r.body);
@@ -2502,13 +2577,13 @@ private:
                 }
 
                 if (f->offset >= entry.size) {
+                    // The whole-file SHA-256 is mandatory on the final chunk (DESIGN 6.6):
+                    // an unverifiable item is never published.
                     const QByteArray expectedFileSha = r.header("x-sds-file-sha256").trimmed().toLower();
-                    if (!expectedFileSha.isEmpty()) {
-                        if (!isLowerHex(QString::fromLatin1(expectedFileSha), 64) ||
-                                f->fileSha.result().toHex() != expectedFileSha) {
-                            abortLazyFetchLocked(QStringLiteral("Clipboard item failed SHA-256 verification"));
-                            return;
-                        }
+                    if (!isLowerHex(QString::fromLatin1(expectedFileSha), 64) ||
+                            f->fileSha.result().toHex() != expectedFileSha) {
+                        abortLazyFetchLocked(QStringLiteral("Clipboard item failed SHA-256 verification"));
+                        return;
                     }
                     if (f->dir) {
                         QString finalName;
@@ -2547,9 +2622,10 @@ private:
         }
         QByteArray validatedPng;
         QStringList staged = f->stagedPaths;
-        if (f->offer.kind == QLatin1String("image") && !f->imageBuf.isEmpty()) {
-            const qint64 limit = std::min(m_Caps.limits.clipboardImageMax, kClientImageMax);
-            if (validateClipboardPng(f->imageBuf, limit) != ClipboardCheck::Ok) {
+        if (f->offer.kind == QLatin1String("image")) {
+            // Every host image passes the PNG signature/IHDR/dimension check here, whatever its
+            // size; a staged image path is never handed to the pasteboard.
+            if (!staged.isEmpty() || validateClipboardPng(f->imageBuf, lazyImageMax()) != ClipboardCheck::Ok) {
                 if (f->result) {
                     {
                         std::lock_guard<std::mutex> lock(f->result->mutex);
@@ -2608,7 +2684,8 @@ private:
             for (int i = 0; i < req.paths.size(); ++i) {
                 QString name;
                 qint64 size = 0;
-#ifdef Q_OS_UNIX
+                // Same descriptor-based verification as uploads on every platform (no
+                // symlinks/reparse points, regular files only, sanitized name).
                 QString err;
                 int fd = openVerifiedSourceFile(req.paths[i], &name, &size, false, &err);
                 if (fd < 0) {
@@ -2616,22 +2693,7 @@ private:
                     invalid = true;
                     break;
                 }
-                ::close(fd);
-#else
-                const QFileInfo fi(req.paths[i]);
-                if (!fi.exists() || !fi.isFile()) {
-                    notice(QStringLiteral("Cannot drop non-regular file"));
-                    invalid = true;
-                    break;
-                }
-                name = sanitizeFileName(fi.fileName().normalized(QString::NormalizationForm_C));
-                if (name.isEmpty()) {
-                    notice(QStringLiteral("%1 has an unsupported file name").arg(fi.fileName()));
-                    invalid = true;
-                    break;
-                }
-                size = fi.size();
-#endif
+                closeSourceFileDescriptor(fd);
                 QString finalName = name;
                 for (int n = 1; n <= kMaxCollisionIndex &&
                         seenNames.contains(finalName.normalized(QString::NormalizationForm_C).toCaseFolded()); ++n) {
@@ -2678,7 +2740,6 @@ private:
             const ClipboardEntryMeta& meta = metas.at(i);
             qint64 size = 0;
             auto entry = std::make_unique<BatchEntry>();
-#ifdef Q_OS_UNIX
             QString name;
             QString err;
             int fd = openVerifiedSourceFile(meta.sourcePath, &name, &size, isClipboardOffer, &err);
@@ -2690,32 +2751,13 @@ private:
                 return;
             }
             if (!entry->file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
-                ::close(fd);
+                closeSourceFileDescriptor(fd);
                 notice(QStringLiteral("Cannot read %1").arg(elide(meta.name)));
                 if (isClipboardOffer && !existingRemoteId.isEmpty()) {
                     doCancelLazyClipboardOffer(existingRemoteId);
                 }
                 return;
             }
-#else
-            const QFileInfo fi(meta.sourcePath);
-            if (!fi.isFile()) {
-                notice(QStringLiteral("Cannot read %1").arg(elide(meta.name)));
-                if (isClipboardOffer && !existingRemoteId.isEmpty()) {
-                    doCancelLazyClipboardOffer(existingRemoteId);
-                }
-                return;
-            }
-            entry->file.setFileName(meta.sourcePath);
-            if (!entry->file.open(QIODevice::ReadOnly)) {
-                notice(QStringLiteral("Cannot read %1").arg(elide(meta.name)));
-                if (isClipboardOffer && !existingRemoteId.isEmpty()) {
-                    doCancelLazyClipboardOffer(existingRemoteId);
-                }
-                return;
-            }
-            size = entry->file.size();
-#endif
             if (isClipboardOffer && size != meta.size) {
                 notice(QStringLiteral("%1 changed before transfer").arg(elide(meta.name)));
                 doCancelLazyClipboardOffer(existingRemoteId);

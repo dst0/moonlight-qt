@@ -151,6 +151,9 @@ bool LosslessD3D11Renderer::initialize(SDL_Window* window,
 {
     m_Window = window;
     m_OverlayManager = overlayManager;
+    m_StreamWidth = width;
+    m_StreamHeight = height;
+    m_CpuDecoder.set_expected_size(width, height);
 
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
@@ -310,8 +313,6 @@ bool LosslessD3D11Renderer::initialize(SDL_Window* window,
     tsrvd.Buffer.NumElements = 256;
     m_Impl->device->CreateShaderResourceView(m_Impl->crcTableBuf.Get(), &tsrvd, &m_Impl->crcTableSrv);
 
-    (void)width;
-    (void)height;
     m_GpuReady = true;
     m_UsingGpuCompute = preferGpuCompute;
     return true;
@@ -326,7 +327,10 @@ bool LosslessD3D11Renderer::presentPacket(const std::uint8_t* packet,
                                           std::uint64_t& outDecodeUs,
                                           std::uint64_t& outHashUs)
 {
-    if (!m_Impl) return false;
+    if (!m_Impl || !matchesStreamSize(hdr, m_StreamWidth, m_StreamHeight)) {
+        outHashOk = false;
+        return false;
+    }
     QElapsedTimer timer;
     timer.start();
     QMutexLocker lk(&m_FrameMutex);

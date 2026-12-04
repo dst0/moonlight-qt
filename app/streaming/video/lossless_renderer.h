@@ -42,4 +42,12 @@ public:
     virtual std::uint32_t takeAsyncFaults() { return 0; }
     virtual bool rendersOnOwnThread() const { return false; }
     virtual std::uint64_t ownThreadRenderedFrames() const { return 0; }
+
+    // Every renderer only accepts frames of the negotiated stream size, so a host cannot
+    // make it allocate buffers or textures for any other (up to 16384x16384) size.
+    static bool matchesStreamSize(const sds::lossless::frame_header_t& hdr, int streamWidth, int streamHeight)
+    {
+        return streamWidth > 0 && streamHeight > 0 &&
+               static_cast<int>(hdr.width) == streamWidth && static_cast<int>(hdr.height) == streamHeight;
+    }
 };

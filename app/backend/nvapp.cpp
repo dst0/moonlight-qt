@@ -1,4 +1,5 @@
 #include "nvapp.h"
+#include "nvcomputer.h"
 
 #define SER_APPNAME "name"
 #define SER_APPID "id"
@@ -9,7 +10,15 @@
 
 NvApp::NvApp(QSettings& settings)
 {
+    // Names persisted by older versions came straight from the host. A missing name stays
+    // null so isInitialized() keeps rejecting it.
     name = settings.value(SER_APPNAME).toString();
+    if (!name.isNull()) {
+        name = NvComputer::sanitizeHostString(name, NvComputer::kMaxHostLabelLength);
+        if (name.isNull()) {
+            name = "";
+        }
+    }
     id = settings.value(SER_APPID).toInt();
     hdrSupported = settings.value(SER_APPHDR).toBool();
     isAppCollectorGame = settings.value(SER_APPCOLLECTOR).toBool();

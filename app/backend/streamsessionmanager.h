@@ -58,6 +58,17 @@ public:
     void pollMetricsNowForTest();
     bool isHostMetricsRequestInFlightForTest(const QString& computerUuid) const;
 
+    // At most this many stream windows (child processes) run at once, so the client memory
+    // bound of one stream (DESIGN.md section 8) also bounds the total.
+    static constexpr int kMaxConcurrentStreams = 8;
+    // At most this many characters of a failed child's stderr are shown to the user
+    static constexpr int kMaxShownErrorChars = 300;
+
+    // The stderr tail of a child process as shown in the failure dialog. It can carry
+    // host-provided text (log lines), so it is reduced to printable text (no control, format,
+    // bidi or markup characters, whitespace collapsed) and its last kMaxShownErrorChars.
+    static QString sanitizeChildErrorText(const QByteArray& stderrTail);
+
     static bool parseClientGpuMetricsLine(const QByteArray& line, double& gpuPercent, qint64& vramBytes);
     static bool parseHostMetricsJson(const QByteArray& jsonBytes,
                                      double& cpuPercent,

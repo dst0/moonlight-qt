@@ -38,7 +38,8 @@ void pushUserEvent(int code)
 std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
                                                StreamingPreferences* prefs,
                                                Overlay::OverlayManager& overlay,
-                                               std::function<bool()> otherOverlayActive)
+                                               std::function<bool()> otherOverlayActive,
+                                               std::function<bool()> windowFocused)
 {
     if (!prefs->clipboardSync && !prefs->fileTransfer) {
         return nullptr;
@@ -90,6 +91,8 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
     hooks.wake = []() { pushUserEvent(SDL_CODE_SDS_WAKE); };
     hooks.showStatus = [self](const QString& text) { self->showStatus(text); };
     hooks.hideStatus = [self]() { self->hideStatus(); };
+    // Clipboard sync only while this stream window has keyboard focus (review F4)
+    hooks.windowFocused = windowFocused ? std::move(windowFocused) : []() { return false; };
 
     session->m_Controller = std::make_unique<SdsController>(
                 options,

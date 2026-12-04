@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
   #include <arm_neon.h>
@@ -3016,6 +3017,9 @@ namespace sds::lossless {
     const bool is_keyframe = (parsed.header.flags & FLAG_KEYFRAME) != 0;
     const bool dims_changed = (w != width_ || h != height_);
 
+    if (expected_width_ > 0 && (w != expected_width_ || h != expected_height_)) {
+      return false;
+    }
     if (!is_keyframe && (!has_prev_ || dims_changed)) {
       return false;
     }
@@ -3029,7 +3033,12 @@ namespace sds::lossless {
     }
 
     dirty_refs_.clear();
-    dirty_refs_.reserve(parsed.header.dirty_tile_count);
+    try {
+      dirty_refs_.reserve(parsed.header.dirty_tile_count);
+    } catch (const std::bad_alloc &) {
+      has_prev_ = false;
+      return false;
+    }
     std::size_t offset = 0;
 
     for (std::size_t idx = 0; idx < total_tiles; ++idx) {
@@ -3068,11 +3077,22 @@ namespace sds::lossless {
 
     const std::size_t frame_bytes = static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
     if (dims_changed) {
+      // Never leave width_/height_ describing buffers that failed to grow: a later delta
+      // frame would otherwise be decoded past their end.
+      try {
+        prev_bgra_.resize(frame_bytes);
+        curr_bgra_.resize(frame_bytes);
+        row_crcs_.resize(static_cast<std::size_t>(h));
+      } catch (const std::bad_alloc &) {
+        reset();
+        prev_bgra_.shrink_to_fit();
+        curr_bgra_.shrink_to_fit();
+        row_crcs_.clear();
+        row_crcs_.shrink_to_fit();
+        return false;
+      }
       width_ = w;
       height_ = h;
-      prev_bgra_.resize(frame_bytes);
-      curr_bgra_.resize(frame_bytes);
-      row_crcs_.resize(static_cast<std::size_t>(h));
     }
 
     if (!is_keyframe && !parsed.copy_rects.empty()) {

@@ -77,6 +77,9 @@ ComboBox {
         }
     }
 
+    // Items can be host-supplied (GPU adapter names). A Label renders AutoText, so markup in a
+    // name would be parsed (and "<img src=x>" crashes Qt Quick); the item label is plain text.
+    // The closed combo box shows displayText in a TextField, which never interprets markup.
     delegate: ItemDelegate {
         id: comboItemDelegate
         width: combo.popup.width
@@ -88,6 +91,7 @@ ComboBox {
 
         contentItem: Label {
             text: comboItemDelegate.text
+            textFormat: Text.PlainText
             font: comboItemDelegate.font
             color: !comboItemDelegate.enabled
                    ? ((typeof window !== "undefined" && window.theme) ? window.theme.textSecondary : "#888888")

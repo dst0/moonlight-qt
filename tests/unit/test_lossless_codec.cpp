@@ -2,11 +2,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <new>
+#include <string>
 #include <vector>
 
 #include "streaming/video/lossless_client.h"
 #include "streaming/video/lossless_codec.h"
+#include "streaming/video/lossless_cursor.h"
 #include "streaming/video/lossless_hash.h"
 #include "testcerts.h"
 #include "tests.h"
@@ -56,6 +64,137 @@ void assertRgb24Equal(const uint8_t* a, int aStride, const uint8_t* b, int bStri
             QCOMPARE(ra[x * 4 + 2], rb[x * 4 + 2]);
         }
     }
+}
+
+
+// Makes every operator new of at least `bytes` throw std::bad_alloc while alive.
+std::atomic<std::size_t> g_FailAllocationsAtOrAbove {0};
+
+struct FailLargeAllocations
+{
+    explicit FailLargeAllocations(std::size_t bytes) { g_FailAllocationsAtOrAbove.store(bytes); }
+    ~FailLargeAllocations() { g_FailAllocationsAtOrAbove.store(0); }
+};
+
+// Minimal pinned-TLS SDLL host: answers the upgrade and then calls onUpgrade.
+struct LoopbackLosslessHost
+{
+    LoopbackLosslessHost(const char* hostName, const char* clientName)
+        : hostCert(TestCerts::makeSelfSigned(hostName))
+        , clientCert(TestCerts::makeSelfSigned(clientName))
+    {
+    }
+
+    bool listen()
+    {
+        QSslConfiguration srvCfg = QSslConfiguration::defaultConfiguration();
+        srvCfg.setLocalCertificate(hostCert.cert());
+        srvCfg.setPrivateKey(hostCert.key());
+        srvCfg.setCaCertificates({clientCert.cert()});
+        srvCfg.setPeerVerifyMode(QSslSocket::VerifyPeer);
+        server.setSslConfiguration(srvCfg);
+        QObject::connect(&server, &QSslServer::pendingConnectionAvailable, &server, [this]() {
+            while (QTcpSocket* sock = server.nextPendingConnection()) {
+                auto rx = std::make_shared<QByteArray>();
+                auto upgraded = std::make_shared<bool>(false);
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [this, sock, rx, upgraded]() {
+                    rx->append(sock->readAll());
+                    if (*upgraded) {
+                        // Record the client's control messages (first connection only)
+                        while (rx->size() >= static_cast<int>(sds::lossless::CONTROL_MSG_SIZE)) {
+                            sds::lossless::control_msg_t msg {};
+                            if (upgrades == 1 &&
+                                sds::lossless::parse_control_msg(reinterpret_cast<const uint8_t*>(rx->constData()),
+                                                                 sds::lossless::CONTROL_MSG_SIZE, msg)) {
+                                controls.push_back(msg.type);
+                            }
+                            rx->remove(0, static_cast<int>(sds::lossless::CONTROL_MSG_SIZE));
+                        }
+                        return;
+                    }
+                    const int end = rx->indexOf("\r\n\r\n");
+                    if (end < 0) {
+                        return;
+                    }
+                    *upgraded = true;
+                    rx->clear();
+                    ++upgrades;
+                    sock->write("HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: sds-lossless-v1\r\n"
+                                "Connection: Upgrade\r\n\r\n");
+                    // Only the first connection gets frames; reconnects stay idle.
+                    if (upgrades == 1 && onUpgrade) {
+                        onUpgrade(sock);
+                    }
+                    sock->flush();
+                });
+            }
+        });
+        return server.listen(QHostAddress::LocalHost, 0);
+    }
+
+    SdsLosslessClient::Config clientConfig(int expectedWidth, int expectedHeight) const
+    {
+        SdsLosslessClient::Config cfg;
+        cfg.host = QStringLiteral("127.0.0.1");
+        cfg.httpsPort = server.serverPort();
+        cfg.serverCert = hostCert.cert();
+        cfg.clientCert = clientCert.cert();
+        cfg.clientKey = clientCert.key();
+        cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
+        cfg.expectedWidth = expectedWidth;
+        cfg.expectedHeight = expectedHeight;
+        return cfg;
+    }
+
+    int controlCount(sds::lossless::control_msg_e type) const
+    {
+        return static_cast<int>(std::count(controls.begin(), controls.end(), type));
+    }
+
+    TestCert hostCert;
+    TestCert clientCert;
+    QSslServer server;
+    int upgrades = 0;
+    std::vector<sds::lossless::control_msg_e> controls;
+    std::function<void(QTcpSocket*)> onUpgrade;
+};
+
+// Makes every lossless receive-buffer allocation of at least `bytes` fail while alive.
+struct FailRxAllocations
+{
+    explicit FailRxAllocations(std::size_t bytes) { SdsLosslessClient::s_FailRxAllocationsAtOrAbove.store(bytes); }
+    ~FailRxAllocations() { SdsLosslessClient::s_FailRxAllocationsAtOrAbove.store(0); }
+};
+
+std::vector<uint8_t> makeNoiseBgra(int w, int h, uint32_t seed)
+{
+    std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    uint32_t v = seed * 2654435761u + 1u;
+    for (auto& b : buf) {
+        v = v * 1664525u + 1013904223u;
+        b = static_cast<uint8_t>(v >> 24);
+    }
+    return buf;
+}
+
+QByteArray toBytes(const std::vector<uint8_t>& v)
+{
+    return QByteArray(reinterpret_cast<const char*>(v.data()), static_cast<qsizetype>(v.size()));
+}
+
+// Pumps events until pred() is true (evaluated once per round, so it may consume state).
+template <typename Pred>
+bool pumpUntil(Pred pred, int timeoutMs)
+{
+    QElapsedTimer timer;
+    timer.start();
+    bool done = pred();
+    while (!done && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        done = pred();
+    }
+    return done;
 }
 
 std::array<std::uint8_t, 32> refBlake3Incremental(const std::uint8_t* data, std::size_t len, std::size_t sliceLen)
@@ -229,6 +368,29 @@ std::array<std::uint8_t, 32> refBlake3Incremental(const std::uint8_t* data, std:
 }
 
 } // namespace
+
+// Replaceable global allocation functions, so a test can make large allocations fail.
+void* operator new(std::size_t size)
+{
+    const std::size_t limit = g_FailAllocationsAtOrAbove.load(std::memory_order_relaxed);
+    if (limit != 0 && size >= limit) {
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size != 0 ? size : 1)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* p) noexcept
+{
+    std::free(p);
+}
+
+void operator delete(void* p, std::size_t) noexcept
+{
+    std::free(p);
+}
 
 class LosslessCodecTest : public QObject
 {
@@ -558,6 +720,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = w;
+        cfg.expectedHeight = h;
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
 
         SdsLosslessClient client(cfg);
@@ -617,6 +781,8 @@ private slots:
         cfg.serverCert = wrongPin.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = 128;
+        cfg.expectedHeight = 96;
 
         SdsLosslessClient client(cfg);
         client.start();
@@ -764,6 +930,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = 128;
+        cfg.expectedHeight = 96;
 
         SdsLosslessClient client(cfg);
         client.start();
@@ -878,6 +1046,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = w;
+        cfg.expectedHeight = h;
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
 
         SdsLosslessClient client(cfg);
@@ -929,8 +1099,10 @@ private slots:
         QVERIFY(gotRecovery);
     }
 
-    void midStreamResolutionChangeRoundtrip()
+    void midStreamResolutionChangeIsRejected()
     {
+        // Security review finding 2: frames must keep the negotiated stream size. A host that
+        // switches to another size mid-stream gets its frames rejected before they are queued.
         const TestCert hostCert = TestCerts::makeSelfSigned("host-reschange");
         const TestCert clientCert = TestCerts::makeSelfSigned("cli-reschange");
 
@@ -1008,6 +1180,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = w1;
+        cfg.expectedHeight = h1;
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
 
         SdsLosslessClient client(cfg);
@@ -1016,26 +1190,41 @@ private slots:
         std::vector<SdsLosslessClient::FramePacket> received;
         QElapsedTimer timer;
         timer.start();
-        while (timer.elapsed() < 5000 && received.size() < 4) {
+        while (timer.elapsed() < 5000 && (received.size() < 2 || client.sizeMismatchCount() == 0)) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
             SdsLosslessClient::FramePacket pkt;
             if (client.popFrame(pkt, 10)) {
                 received.push_back(std::move(pkt));
             }
         }
+        // Give a (wrongly) accepted frame time to show up
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 300) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            SdsLosslessClient::FramePacket pkt;
+            if (client.popFrame(pkt, 10)) {
+                received.push_back(std::move(pkt));
+            }
+        }
+        int mmW = 0, mmH = 0;
+        QVERIFY(client.persistentSizeMismatch(100, &mmW, &mmH));
+        QCOMPARE(mmW, w2);
+        QCOMPARE(mmH, h2);
+        QVERIFY(client.lastError().contains(QStringLiteral("negotiated stream size")));
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(0));
         client.stop();
 
         QVERIFY(sawUpgrade);
         QCOMPARE(negotiatedProto, QSsl::TlsV1_3);
-        QCOMPARE(received.size(), static_cast<size_t>(4));
+        QVERIFY(client.sizeMismatchCount() >= 1);
+        QCOMPARE(received.size(), static_cast<size_t>(2));
 
-        const std::vector<const std::vector<uint8_t>*> expectedFrames = { &f1, &f2, &f3, &f4 };
-        const std::vector<std::pair<int, int>> expectedDims = {
-            {w1, h1}, {w1, h1}, {w2, h2}, {w2, h2}
-        };
+        const std::vector<const std::vector<uint8_t>*> expectedFrames = { &f1, &f2 };
+        const std::vector<std::pair<int, int>> expectedDims = { {w1, h1}, {w1, h1} };
 
         sds::lossless::cpu_decoder_t dec(2);
-        for (size_t i = 0; i < 4; ++i) {
+        for (size_t i = 0; i < 2; ++i) {
             sds::lossless::frame_header_t hdr {};
             sds::lossless::decode_stats_t dstats {};
             QVERIFY(dec.decode_frame(
@@ -1050,6 +1239,170 @@ private slots:
                              expectedFrames[i]->data(), expectedDims[i].first * 4,
                              expectedDims[i].first, expectedDims[i].second);
         }
+    }
+
+
+    void cpuDecoderRejectsUnexpectedSizeAndAllocationFailure()
+    {
+        // Security review finding 2: the CPU decoder refuses any frame size other than the
+        // negotiated one before allocating, and a failed allocation drops the frame cleanly.
+        const int w = 64, h = 64;
+        std::vector<uint8_t> f = makeSolidBgra(w, h, 10, 20, 30);
+        sds::lossless::cpu_encoder_t enc(1);
+        std::vector<uint8_t> key;
+        QVERIFY(enc.encode_frame(f.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, key));
+
+        sds::lossless::cpu_decoder_t dec(1);
+        dec.set_expected_size(32, 32);
+        QVERIFY(!dec.decode_frame(key.data(), key.size(), true));
+        QCOMPARE(dec.width(), 0);
+        QCOMPARE(dec.height(), 0);
+        dec.set_expected_size(w, h);
+        sds::lossless::decode_stats_t stats {};
+        QVERIFY(dec.decode_frame(key.data(), key.size(), true, nullptr, &stats));
+        QVERIFY(stats.hash_matched);
+        QCOMPARE(dec.width(), w);
+
+        // Allocation failure while sizing the frame buffers: no crash, no half-sized state.
+        sds::lossless::cpu_decoder_t starved(1);
+        {
+            FailLargeAllocations guard(static_cast<std::size_t>(w) * h * 4);
+            QVERIFY(!starved.decode_frame(key.data(), key.size(), true));
+        }
+        QCOMPARE(starved.width(), 0);
+        QCOMPARE(starved.height(), 0);
+        std::vector<uint8_t> delta;
+        f[0] ^= 1;
+        QVERIFY(enc.encode_frame(f.data(), w * 4, w, h, 2, 0, sds::lossless::hash_algo_e::crc32c, false, delta));
+        QVERIFY(!starved.decode_frame(delta.data(), delta.size(), true));
+        QVERIFY(starved.decode_frame(key.data(), key.size(), true, nullptr, &stats));
+        QVERIFY(stats.hash_matched);
+        QVERIFY(starved.decode_frame(delta.data(), delta.size(), true, nullptr, &stats));
+        QVERIFY(stats.hash_matched);
+    }
+
+    void clientRejectsOversizedFrameBeforeBuffering()
+    {
+        // Security review finding 2: one ~1.6 MB keyframe header claiming 16384x16384 must be
+        // rejected on its header alone, without waiting for, buffering or queueing the payload.
+        LoopbackLosslessHost host("host-oversize", "cli-oversize");
+        QVERIFY(host.listen());
+
+        sds::lossless::frame_header_t hdr {};
+        hdr.flags = sds::lossless::FLAG_KEYFRAME;
+        hdr.frame_id = 1;
+        hdr.width = 16384;
+        hdr.height = 16384;
+        hdr.dirty_tile_count = 512u * 512u;
+        hdr.payload_len = 1600000u;
+        std::array<uint8_t, sds::lossless::HEADER_SIZE> raw {};
+        sds::lossless::write_frame_header(raw.data(), hdr);
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(reinterpret_cast<const char*>(raw.data()), static_cast<qint64>(raw.size()));
+            sock->write(QByteArray(64 * 1024, '\0')); // only the start of the claimed payload
+            sock->flush();
+        };
+
+        SdsLosslessClient client(host.clientConfig(128, 96));
+        client.start();
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && client.sizeMismatchCount() == 0) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QVERIFY(host.upgrades >= 1);
+        QCOMPARE(client.sizeMismatchCount(), static_cast<std::uint64_t>(1));
+        QVERIFY(client.lastError().contains(QStringLiteral("16384x16384")));
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(0));
+        QCOMPARE(client.queuedBytes(), static_cast<std::size_t>(0));
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(!client.popFrame(out, 10));
+        client.stop();
+
+        // The per-packet bound follows the negotiated size, not MAX_FRAME_DIM.
+        QVERIFY(SdsLosslessClient::maxPacketBytes(128, 96) < 64u * 1024u);
+        QVERIFY(SdsLosslessClient::maxPacketBytes(3840, 2160) < 32u * 1024u * 1024u);
+        QCOMPARE(SdsLosslessClient::maxPacketBytes(0, 96), static_cast<std::uint64_t>(sds::lossless::HEADER_SIZE));
+    }
+
+    void clientRequiresNegotiatedSize()
+    {
+        LoopbackLosslessHost host("host-nosize", "cli-nosize");
+        QVERIFY(host.listen());
+        SdsLosslessClient client(host.clientConfig(0, 0));
+        client.start();
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 3000 && !client.hadPinFailure()) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QVERIFY(client.hadPinFailure());
+        QVERIFY(client.lastError().contains(QStringLiteral("not negotiated")));
+        QCOMPARE(host.upgrades, 0);
+        client.stop();
+    }
+
+    void clientQueueIsBoundedByBytes()
+    {
+        // Security review finding 2: queued frames are bounded by a byte budget, not only by
+        // their count (4 frames of the largest plausible size would otherwise be queued).
+        const int w = 3840, h = 2160;
+        const std::uint32_t payload = 23u * 1024u * 1024u;
+        QVERIFY(sds::lossless::HEADER_SIZE + payload <= SdsLosslessClient::maxPacketBytes(w, h));
+        QVERIFY(3u * (sds::lossless::HEADER_SIZE + payload) > SdsLosslessClient::kMaxQueuedBytes);
+
+        LoopbackLosslessHost host("host-qbytes", "cli-qbytes");
+        QVERIFY(host.listen());
+        QByteArray frames;
+        for (std::uint64_t id = 1; id <= 3; ++id) {
+            sds::lossless::frame_header_t hdr {};
+            hdr.flags = sds::lossless::FLAG_KEYFRAME;
+            hdr.frame_id = id;
+            hdr.width = w;
+            hdr.height = h;
+            hdr.dirty_tile_count = 120u * 68u;
+            hdr.payload_len = payload;
+            std::array<uint8_t, sds::lossless::HEADER_SIZE> raw {};
+            sds::lossless::write_frame_header(raw.data(), hdr);
+            frames.append(reinterpret_cast<const char*>(raw.data()), static_cast<qsizetype>(raw.size()));
+            frames.append(QByteArray(static_cast<qsizetype>(payload), static_cast<char>(id)));
+        }
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(frames);
+            sock->flush();
+        };
+
+        SdsLosslessClient client(host.clientConfig(w, h));
+        client.start();
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 15000 && client.queuedFrameCount() < 2) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(2));
+        // The third frame is fully available to the client but must stay out of the queue.
+        QElapsedTimer settle;
+        settle.start();
+        while (settle.elapsed() < 1000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(2));
+        QVERIFY(client.queuedBytes() <= SdsLosslessClient::kMaxQueuedBytes);
+        QCOMPARE(client.sizeMismatchCount(), static_cast<std::uint64_t>(0));
+
+        // Draining one frame resumes reading and admits the third one.
+        std::vector<std::uint64_t> ids;
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(client.popFrame(out, 10));
+        ids.push_back(out.header.frame_id);
+        while (timer.elapsed() < 20000 && ids.size() < 3) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            if (client.popFrame(out, 10)) {
+                ids.push_back(out.header.frame_id);
+            }
+        }
+        client.stop();
+        QCOMPARE(ids, (std::vector<std::uint64_t>{1, 2, 3}));
     }
 
     void clientSendsAckFrameControlMessages()
@@ -1106,6 +1459,8 @@ private slots:
         cfg.serverCert = hostCert.cert();
         cfg.clientCert = clientCert.cert();
         cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = 128;
+        cfg.expectedHeight = 96;
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
 
         SdsLosslessClient client(cfg);
@@ -1235,6 +1590,8 @@ private slots:
         cfg.clientKey = clientCert.key();
         cfg.hashAlgo = sds::lossless::hash_algo_e::crc32c;
         cfg.clientCursor = true;
+        cfg.expectedWidth = 32;
+        cfg.expectedHeight = 32;
 
         std::atomic_int cursorCallbacks {0};
         SdsLosslessClient client(cfg, {}, [&]() { cursorCallbacks.fetch_add(1); });
@@ -1267,6 +1624,551 @@ private slots:
         QCOMPARE(gotCursor.bgra, pkt.bgra);
         QVERIFY(hasFrame);
         QCOMPARE(gotFrame.header.frame_id, static_cast<std::uint64_t>(1u));
+    }
+
+    void zeroCopyReceiveChecksSizeBeforeAllocating()
+    {
+        // Merge of the zero-copy receive path with security finding 2: a frame of the wrong
+        // size is rejected on its header, before its payload buffer is even requested.
+        LoopbackLosslessHost host("host-zc-size", "cli-zc-size");
+        QVERIFY(host.listen());
+        sds::lossless::frame_header_t hdr {};
+        hdr.flags = sds::lossless::FLAG_KEYFRAME;
+        hdr.frame_id = 1;
+        hdr.width = 4096;
+        hdr.height = 4096;
+        hdr.dirty_tile_count = 256u * 256u;
+        hdr.payload_len = 200000u;
+        std::array<uint8_t, sds::lossless::HEADER_SIZE> raw {};
+        sds::lossless::write_frame_header(raw.data(), hdr);
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(reinterpret_cast<const char*>(raw.data()), static_cast<qint64>(raw.size()));
+            sock->write(QByteArray(32 * 1024, '\x5a'));
+        };
+
+        FailRxAllocations failAll(1);
+        SdsLosslessClient::s_RxAllocationAttempts.store(0);
+        SdsLosslessClient client(host.clientConfig(320, 240));
+        client.start();
+        QVERIFY(pumpUntil([&] { return client.sizeMismatchCount() > 0; }, 5000));
+        client.stop();
+
+        QCOMPARE(client.sizeMismatchCount(), static_cast<std::uint64_t>(1));
+        QVERIFY(client.lastError().contains(QStringLiteral("4096x4096")));
+        QCOMPARE(SdsLosslessClient::s_RxAllocationAttempts.load(), static_cast<std::uint64_t>(0));
+        QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(0));
+        QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(0));
+    }
+
+    void zeroCopyReceiveDropsFrameOnAllocationFailure()
+    {
+        // bad_alloc on the zero-copy receive path drops only that frame: its payload is
+        // skipped so the stream stays in sync, a keyframe is requested and nothing crashes.
+        const int w = 64, h = 64;
+        sds::lossless::cpu_encoder_t enc(1);
+        const std::vector<uint8_t> noisy = makeNoiseBgra(w, h, 7);
+        const std::vector<uint8_t> solid = makeSolidBgra(w, h, 30, 60, 90);
+        std::vector<uint8_t> big, small;
+        QVERIFY(enc.encode_frame(noisy.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, big));
+        QVERIFY(enc.encode_frame(solid.data(), w * 4, w, h, 2, 0, sds::lossless::hash_algo_e::crc32c, true, small));
+        QVERIFY(big.size() > small.size() + 1);
+
+        LoopbackLosslessHost host("host-zc-oom", "cli-zc-oom");
+        QVERIFY(host.listen());
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(toBytes(big));
+            sock->write(toBytes(small));
+        };
+
+        FailRxAllocations failLarge(small.size() + 1);
+        SdsLosslessClient client(host.clientConfig(w, h));
+        client.start();
+        SdsLosslessClient::FramePacket out;
+        bool got = false;
+        QVERIFY(pumpUntil([&] {
+            if (!got) {
+                got = client.popFrame(out, 5);
+            }
+            return got && host.controlCount(sds::lossless::control_msg_e::request_keyframe) >= 2;
+        }, 8000));
+        const QString err = client.lastError();
+        const bool connected = client.isConnected();
+        client.stop();
+
+        QCOMPARE(out.header.frame_id, static_cast<std::uint64_t>(2));
+        QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(1));
+        QCOMPARE(host.upgrades, 1);
+        QVERIFY2(connected, qPrintable(err));
+        // One keyframe request after the upgrade, one for the dropped frame
+        QVERIFY(host.controlCount(sds::lossless::control_msg_e::request_keyframe) >= 2);
+
+        sds::lossless::cpu_decoder_t dec(1);
+        dec.set_expected_size(w, h);
+        sds::lossless::decode_stats_t stats {};
+        QVERIFY(dec.decode_frame(reinterpret_cast<const uint8_t*>(out.bytes.constData()),
+                                 static_cast<std::size_t>(out.bytes.size()), true, nullptr, &stats));
+        QVERIFY(stats.hash_matched);
+    }
+
+    void zeroCopyReceiveHoldsOnePendingPacketWhilePaused()
+    {
+        // The new receive path keeps at most one completed packet outside the queue while
+        // reading is paused; later frames stay in the socket (TCP backpressure) and are not
+        // allocated until the queue drains.
+        const int w = 128, h = 96;
+        sds::lossless::cpu_encoder_t enc(1);
+        const int total = static_cast<int>(SdsLosslessClient::kMaxQueuedFrames) + 3;
+        QByteArray stream;
+        for (int i = 1; i <= total; ++i) {
+            const std::vector<uint8_t> f = makeSolidBgra(w, h, static_cast<uint8_t>(i * 20), 40, 80);
+            std::vector<uint8_t> pkt;
+            QVERIFY(enc.encode_frame(f.data(), w * 4, w, h, static_cast<uint64_t>(i), 0,
+                                     sds::lossless::hash_algo_e::crc32c, true, pkt));
+            stream.append(toBytes(pkt));
+        }
+        LoopbackLosslessHost host("host-zc-pause", "cli-zc-pause");
+        QVERIFY(host.listen());
+        host.onUpgrade = [&](QTcpSocket* sock) { sock->write(stream); };
+
+        SdsLosslessClient::s_RxAllocationAttempts.store(0);
+        SdsLosslessClient client(host.clientConfig(w, h));
+        client.start();
+        QVERIFY(pumpUntil([&] { return client.queuedFrameCount() == SdsLosslessClient::kMaxQueuedFrames; }, 8000));
+        pumpUntil([] { return false; }, 500);
+        QCOMPARE(client.queuedFrameCount(), SdsLosslessClient::kMaxQueuedFrames);
+        QCOMPARE(SdsLosslessClient::s_RxAllocationAttempts.load(),
+                 static_cast<std::uint64_t>(SdsLosslessClient::kMaxQueuedFrames + 1));
+
+        std::vector<std::uint64_t> ids;
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(pumpUntil([&] {
+            while (client.popFrame(out, 1)) {
+                ids.push_back(out.header.frame_id);
+            }
+            return static_cast<int>(ids.size()) == total;
+        }, 8000));
+        client.stop();
+        std::vector<std::uint64_t> expected;
+        for (int i = 1; i <= total; ++i) {
+            expected.push_back(static_cast<std::uint64_t>(i));
+        }
+        QCOMPARE(ids, expected);
+        QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(0));
+    }
+
+    void cursorDataIsIgnoredUnlessRequested()
+    {
+        // Cursor mode off (relative mouse): SDCU packets are skipped unread, the video keeps
+        // flowing and no host cursor reaches the client.
+        sds::lossless::cursor_packet_t cur;
+        cur.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+        cur.serial = 9;
+        cur.width = 32;
+        cur.height = 32;
+        cur.bgra.assign(32u * 32u * 4u, 0x7Fu);
+        std::vector<uint8_t> sdcu;
+        QVERIFY(sds::lossless::serialize_cursor_packet(cur, sdcu));
+        const int w = 32, h = 32;
+        std::vector<uint8_t> frame;
+        const std::vector<uint8_t> px = makeSolidBgra(w, h, 1, 2, 3);
+        sds::lossless::cpu_encoder_t enc(1);
+        QVERIFY(enc.encode_frame(px.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, frame));
+
+        LoopbackLosslessHost host("host-cur-off", "cli-cur-off");
+        QVERIFY(host.listen());
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(toBytes(sdcu));
+            sock->write(toBytes(frame));
+        };
+        SdsLosslessClient::s_RxAllocationAttempts.store(0);
+        std::atomic_int cursorCallbacks {0};
+        SdsLosslessClient client(host.clientConfig(w, h), {}, [&] { cursorCallbacks.fetch_add(1); });
+        client.start();
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(pumpUntil([&] { return client.popFrame(out, 5); }, 5000));
+        sds::lossless::cursor_packet_t popped;
+        bool conn = false;
+        const bool hadCursor = client.popLatestCursor(popped, conn);
+        client.stop();
+
+        QCOMPARE(out.header.frame_id, static_cast<std::uint64_t>(1));
+        QVERIFY(!hadCursor);
+        QCOMPARE(cursorCallbacks.load(), 0);
+        QCOMPARE(host.upgrades, 1);
+        QCOMPARE(host.controlCount(sds::lossless::control_msg_e::set_cursor_mode), 0);
+        // Only the frame got a buffer: the cursor image was never allocated
+        QCOMPARE(SdsLosslessClient::s_RxAllocationAttempts.load(), static_cast<std::uint64_t>(1));
+    }
+
+    void cursorPacketsOutsideBoundsAreRejected()
+    {
+        // Cursor mode on: a cursor whose header breaks the bounds ends the connection before
+        // anything is allocated or delivered; an allocation failure for a valid cursor image
+        // only drops that image.
+        sds::lossless::cursor_packet_t cur;
+        cur.flags = sds::lossless::CURSOR_FLAG_VISIBLE | sds::lossless::CURSOR_FLAG_SHAPE;
+        cur.serial = 3;
+        cur.hot_x = 1;
+        cur.hot_y = 1;
+        cur.width = 16;
+        cur.height = 16;
+        cur.bgra.assign(16u * 16u * 4u, 0x11u);
+        std::vector<uint8_t> valid;
+        QVERIFY(sds::lossless::serialize_cursor_packet(cur, valid));
+        const int w = 32, h = 32;
+        std::vector<uint8_t> frame;
+        const std::vector<uint8_t> px = makeSolidBgra(w, h, 4, 5, 6);
+        sds::lossless::cpu_encoder_t enc(1);
+        QVERIFY(enc.encode_frame(px.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, frame));
+
+        auto patched = [&](int offset, uint16_t value) {
+            std::vector<uint8_t> v = valid;
+            v[static_cast<std::size_t>(offset)] = static_cast<uint8_t>(value & 0xFFu);
+            v[static_cast<std::size_t>(offset) + 1] = static_cast<uint8_t>(value >> 8);
+            return v;
+        };
+        const std::vector<std::pair<const char*, std::vector<uint8_t>>> bad = {
+            {"width 257", patched(20, 257)},
+            {"hotspot outside", patched(16, 16)},
+            {"unknown flag", patched(6, 0x0007)},
+        };
+        for (const auto& [label, wire] : bad) {
+            LoopbackLosslessHost host("host-cur-bad", "cli-cur-bad");
+            QVERIFY(host.listen());
+            host.onUpgrade = [&, wire = wire](QTcpSocket* sock) {
+                sock->write(toBytes(wire));
+                sock->write(toBytes(frame));
+            };
+            SdsLosslessClient::Config cfg = host.clientConfig(w, h);
+            cfg.clientCursor = true;
+            SdsLosslessClient::s_RxAllocationAttempts.store(0);
+            SdsLosslessClient client(cfg);
+            client.start();
+            QVERIFY2(pumpUntil([&] { return client.lastError().contains(QStringLiteral("SDCU")); }, 5000), label);
+            pumpUntil([] { return false; }, 200);
+            sds::lossless::cursor_packet_t popped;
+            bool conn = false;
+            QVERIFY2(!client.popLatestCursor(popped, conn) || !conn, label);
+            SdsLosslessClient::FramePacket out;
+            QVERIFY2(!client.popFrame(out, 1), label);
+            QCOMPARE(SdsLosslessClient::s_RxAllocationAttempts.load(), static_cast<std::uint64_t>(0));
+            client.stop();
+        }
+
+        // Valid header, but the image buffer cannot be allocated: the image is skipped and the
+        // following frame still arrives on the same connection.
+        LoopbackLosslessHost host("host-cur-oom", "cli-cur-oom");
+        QVERIFY(host.listen());
+        host.onUpgrade = [&](QTcpSocket* sock) {
+            sock->write(toBytes(valid));
+            sock->write(toBytes(frame));
+        };
+        SdsLosslessClient::Config cfg = host.clientConfig(w, h);
+        cfg.clientCursor = true;
+        FailRxAllocations failCursor(cur.bgra.size());
+        QVERIFY(frame.size() < cur.bgra.size());
+        SdsLosslessClient client(cfg);
+        client.start();
+        SdsLosslessClient::FramePacket out;
+        QVERIFY(pumpUntil([&] { return client.popFrame(out, 5); }, 5000));
+        sds::lossless::cursor_packet_t popped;
+        bool conn = false;
+        const bool hadShape = client.popLatestCursor(popped, conn) && !popped.bgra.empty();
+        client.stop();
+        QVERIFY(!hadShape);
+        QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(1));
+        QCOMPARE(host.upgrades, 1);
+    }
+
+    void cursorHeaderAndRenderPolicyAreBounded()
+    {
+        using namespace sds::lossless;
+        cursor_packet_t c;
+        c.flags = CURSOR_FLAG_VISIBLE | CURSOR_FLAG_SHAPE;
+        c.width = MAX_CURSOR_DIM;
+        c.height = MAX_CURSOR_DIM;
+        c.hot_x = MAX_CURSOR_DIM - 1;
+        c.hot_y = 0;
+        c.bgra.assign(static_cast<std::size_t>(MAX_CURSOR_DIM) * MAX_CURSOR_DIM * 4u, 0x22u);
+        std::vector<uint8_t> wire;
+        QVERIFY(serialize_cursor_packet(c, wire));
+        cursor_packet_t meta;
+        std::uint32_t shapeLen = 0;
+        QVERIFY(parse_cursor_header(wire.data(), wire.size(), meta, shapeLen));
+        QCOMPARE(shapeLen, static_cast<std::uint32_t>(MAX_CURSOR_DIM * MAX_CURSOR_DIM * 4));
+
+        auto withU16 = [&](int off, uint16_t v) {
+            std::vector<uint8_t> x(wire.begin(), wire.begin() + CURSOR_HEADER_SIZE);
+            x[static_cast<std::size_t>(off)] = static_cast<uint8_t>(v & 0xFFu);
+            x[static_cast<std::size_t>(off) + 1] = static_cast<uint8_t>(v >> 8);
+            return x;
+        };
+        auto withU32 = [&](int off, uint32_t v) {
+            std::vector<uint8_t> x(wire.begin(), wire.begin() + CURSOR_HEADER_SIZE);
+            for (int i = 0; i < 4; ++i) {
+                x[static_cast<std::size_t>(off + i)] = static_cast<uint8_t>(v >> (8 * i));
+            }
+            return x;
+        };
+        const std::vector<std::vector<uint8_t>> rejected = {
+            withU16(4, 2),                                  // protocol version
+            withU16(6, 0x0004),                             // unknown flag bit
+            withU16(20, 0),                                 // zero width with a shape
+            withU16(22, MAX_CURSOR_DIM + 1),                // height above the cap
+            withU16(16, MAX_CURSOR_DIM),                    // hotspot x == width
+            withU16(18, MAX_CURSOR_DIM),                    // hotspot y == height
+            withU32(24, MAX_CURSOR_DIM * MAX_CURSOR_DIM * 4 - 4), // short image
+            withU32(24, MAX_CURSOR_DIM * MAX_CURSOR_DIM * 4 + 4), // long image
+            withU32(24, 0xFFFFFFFFu),                       // huge image
+        };
+        for (const auto& x : rejected) {
+            QVERIFY(!parse_cursor_header(x.data(), x.size(), meta, shapeLen));
+            QCOMPARE(shapeLen, 0u);
+        }
+        {
+            // No shape: no image bytes allowed
+            std::vector<uint8_t> x = withU16(6, CURSOR_FLAG_VISIBLE);
+            QVERIFY(!parse_cursor_header(x.data(), x.size(), meta, shapeLen));
+            x = withU32(24, 0);
+            x[6] = static_cast<uint8_t>(CURSOR_FLAG_VISIBLE);
+            QVERIFY(parse_cursor_header(x.data(), x.size(), meta, shapeLen));
+            QVERIFY(!parse_cursor_header(x.data(), CURSOR_HEADER_SIZE - 1, meta, shapeLen));
+        }
+
+        // The render-time check never trusts the fields on their own
+        QVERIFY(cursor_image_renderable(c));
+        cursor_packet_t r = c;
+        r.flags = CURSOR_FLAG_SHAPE;
+        QVERIFY(!cursor_image_renderable(r));
+        r = c;
+        r.bgra.pop_back();
+        QVERIFY(!cursor_image_renderable(r));
+        r = c;
+        r.width = MAX_CURSOR_DIM + 1;
+        r.bgra.resize(static_cast<std::size_t>(r.width) * r.height * 4u);
+        QVERIFY(!cursor_image_renderable(r));
+        r = c;
+        r.hot_x = c.width;
+        QVERIFY(!cursor_image_renderable(r));
+        r = c;
+        r.width = 0;
+        r.bgra.clear();
+        QVERIFY(!cursor_image_renderable(r));
+
+        // The drawn cursor stays within kMaxDrawnCursorDim (128) whatever the image and
+        // window size, keeping its aspect ratio
+        QCOMPARE(kMaxDrawnCursorDim, 128);
+        cursor_geometry_t g;
+        QVERIFY(compute_cursor_geometry(c, 1920, 1080, 1920, 1080, g));
+        QCOMPARE(g.width, kMaxDrawnCursorDim);
+        QCOMPARE(g.height, kMaxDrawnCursorDim);
+        QCOMPARE(g.hot_x, kMaxDrawnCursorDim - 1);
+        QCOMPARE(g.hot_y, 0);
+        QVERIFY(compute_cursor_geometry(c, 640, 360, 7680, 4320, g));
+        QCOMPARE(g.width, kMaxDrawnCursorDim);
+        QCOMPARE(g.height, kMaxDrawnCursorDim);
+        QVERIFY(g.hot_x >= 0 && g.hot_x < g.width);
+        QCOMPARE(g.hot_y, 0);
+        QVERIFY(compute_cursor_geometry(c, 1, 1, 16384, 16384, g));
+        QCOMPARE(g.width, kMaxDrawnCursorDim);
+        QVERIFY(compute_cursor_geometry(c, 16384, 16384, 1, 1, g));
+        QCOMPARE(g.width, 1);
+        QCOMPARE(g.height, 1);
+        QCOMPARE(g.hot_x, 0);
+        QVERIFY(compute_cursor_geometry(c, 0, -5, 0, 0, g));
+        QVERIFY(g.width >= 1 && g.width <= kMaxDrawnCursorDim);
+        cursor_packet_t wide = c;
+        wide.height = 64;
+        wide.hot_x = 200;
+        wide.hot_y = 63;
+        wide.bgra.assign(static_cast<std::size_t>(wide.width) * wide.height * 4u, 0u);
+        QVERIFY(compute_cursor_geometry(wide, 1920, 1080, 1920, 1080, g));
+        QCOMPARE(g.width, 128);
+        QCOMPARE(g.height, 32);
+        QCOMPARE(g.hot_x, 100);
+        QCOMPARE(g.hot_y, 31);
+        cursor_packet_t small = c;
+        small.width = 32;
+        small.height = 32;
+        small.hot_x = 31;
+        small.hot_y = 31;
+        small.bgra.assign(32u * 32u * 4u, 0u);
+        QVERIFY(compute_cursor_geometry(small, 1920, 1080, 1920, 1080, g));
+        QCOMPARE(g.width, 32);
+        QCOMPARE(g.height, 32);
+        QCOMPARE(g.hot_x, 31);
+        QCOMPARE(g.hot_y, 31);
+        QVERIFY(!compute_cursor_geometry(r, 1920, 1080, 1920, 1080, g));
+
+        // OS cursors are created at most once per kMinCursorApplyIntervalMs
+        cursor_rate_gate_t gate;
+        QCOMPARE(gate.admit(1000), 0);
+        QCOMPARE(gate.admit(1005), kMinCursorApplyIntervalMs - 5);
+        QCOMPARE(gate.admit(1000 + kMinCursorApplyIntervalMs), 0);
+        QCOMPARE(gate.admit(500), 0); // clock went backwards: restart, never block
+        gate.reset();
+        int applied = 0;
+        for (int t = 0; t < 1000; ++t) {
+            if (gate.admit(10000 + t) == 0) {
+                ++applied;
+            }
+        }
+        QVERIFY(applied <= kMaxCursorAppliesPerSecond + 1);
+        QVERIFY(applied >= kMaxCursorAppliesPerSecond - 1);
+    }
+
+
+    void cursorControllerShowsOnlyBoundedImagesInsideTheWindow()
+    {
+        // LosslessVideoDecoder::applyCursorOnMainThread() and notifyPointerMoved() are thin SDL
+        // shims over cursor_controller_t; this drives the controller with a recording sink.
+        using namespace sds::lossless;
+        struct RecordingSink : cursor_sink_t
+        {
+            bool build_host_cursor(const cursor_packet_t& image, const cursor_geometry_t& geo) override
+            {
+                built.push_back(geo);
+                builtBytes.push_back(image.bgra.size());
+                return !failBuild;
+            }
+            void show_host_cursor() override { shown.push_back('H'); }
+            void show_hidden_cursor() override { shown.push_back('-'); }
+            void show_default_cursor() override { shown.push_back('D'); }
+            void release_cursors() override { shown.push_back('R'); }
+            void set_client_cursor_active(bool a) override { active = a; }
+            void schedule_apply(int delayMs) override { scheduled.push_back(delayMs); }
+
+            std::vector<cursor_geometry_t> built;
+            std::vector<std::size_t> builtBytes;
+            std::string shown;
+            std::vector<int> scheduled;
+            bool active = false;
+            bool failBuild = false;
+        };
+        auto shape = [](std::uint32_t serial, int w, int h, int hx, int hy) {
+            cursor_packet_t p;
+            p.flags = CURSOR_FLAG_VISIBLE | CURSOR_FLAG_SHAPE;
+            p.serial = serial;
+            p.width = static_cast<std::uint16_t>(w);
+            p.height = static_cast<std::uint16_t>(h);
+            p.hot_x = static_cast<std::uint16_t>(hx);
+            p.hot_y = static_cast<std::uint16_t>(hy);
+            p.bgra.assign(static_cast<std::size_t>(w) * h * 4u, 0x40u);
+            return p;
+        };
+        cursor_view_t view;
+        view.stream_w = view.video_w = view.window_w = 1280;
+        view.stream_h = view.video_h = view.window_h = 720;
+
+        RecordingSink sink;
+        cursor_controller_t ctl;
+        ctl.apply(0, view, true, 640, 360, sink);
+        QVERIFY(sink.shown.empty());                 // nothing from the host yet
+
+        // A 256x256 image is drawn at 128x128 and shown while it fits in the window
+        ctl.on_update(shape(1, 256, 256, 0, 0), true);
+        ctl.apply(1000, view, true, 640, 360, sink);
+        QCOMPARE(sink.built.size(), static_cast<std::size_t>(1));
+        QCOMPARE(sink.built[0].width, kMaxDrawnCursorDim);
+        QCOMPARE(sink.built[0].height, kMaxDrawnCursorDim);
+        QCOMPARE(sink.shown, std::string("H"));
+        QVERIFY(sink.active);
+        QCOMPARE(ctl.mode(), cursor_mode_e::host);
+
+        // Near the right or bottom edge (or past the top/left via the hotspot) the image
+        // would leave the window: the system arrow is shown, and the host image comes back
+        // without being rebuilt once it fits again
+        ctl.on_pointer_moved(1280 - 127, 100, 1280, 720, sink);
+        QCOMPARE(sink.shown, std::string("HD"));
+        ctl.on_pointer_moved(1280 - 128, 100, 1280, 720, sink);
+        QCOMPARE(sink.shown, std::string("HDH"));
+        ctl.on_pointer_moved(100, 720 - 100, 1280, 720, sink);
+        QCOMPARE(sink.shown, std::string("HDHD"));
+        ctl.on_pointer_moved(100, 100, 1280, 720, sink);
+        QCOMPARE(sink.shown, std::string("HDHDH"));
+        QCOMPARE(sink.built.size(), static_cast<std::size_t>(1));
+
+        // A shape applied while the pointer is already at the edge starts with the arrow;
+        // the hotspot counts (the image starts 32 points left of and 24 above the pointer)
+        ctl.on_update(shape(2, 64, 64, 32, 24), true);
+        ctl.apply(2000, view, true, 20, 300, sink);
+        QCOMPARE(sink.built.back().width, 64);
+        QCOMPARE(sink.shown.back(), 'D');
+        QCOMPARE(ctl.mode(), cursor_mode_e::fallback);
+        ctl.on_pointer_moved(32, 24, 1280, 720, sink);
+        QCOMPARE(sink.shown.back(), 'H');
+        ctl.on_pointer_moved(31, 24, 1280, 720, sink);
+        QCOMPARE(sink.shown.back(), 'D');
+        // Pointer outside the window: the image is shown (the OS only uses it inside)
+        ctl.on_update(shape(3, 16, 16, 0, 0), true);
+        ctl.apply(3000, view, false, -50, -50, sink);
+        QCOMPARE(sink.shown.back(), 'H');
+
+        // A position-only update with the same serial keeps the image. Updates are rate-gated:
+        // one 5 ms after the last apply is deferred (scheduled, not dropped), and the newest
+        // update is applied once the interval has passed
+        cursor_packet_t moveOnly;
+        moveOnly.flags = CURSOR_FLAG_VISIBLE;
+        moveOnly.serial = 3;
+        ctl.on_update(std::move(moveOnly), true);
+        ctl.apply(3005, view, true, 100, 100, sink);
+        QCOMPARE(sink.scheduled.size(), static_cast<std::size_t>(1));
+        QCOMPARE(sink.scheduled[0], kMinCursorApplyIntervalMs - 5 + 1);
+        const std::size_t builtBefore = sink.built.size();
+        ctl.on_update(shape(4, 32, 32, 1, 1), true);
+        ctl.apply(3008, view, true, 100, 100, sink);   // still inside the interval: one timer only
+        QCOMPARE(sink.scheduled.size(), static_cast<std::size_t>(1));
+        QCOMPARE(sink.built.size(), builtBefore);
+        ctl.apply(3016, view, true, 100, 100, sink);   // the timer's event
+        QCOMPARE(sink.built.size(), builtBefore + 1);
+        QCOMPARE(sink.built.back().width, 32);          // the newest update won
+        QCOMPARE(sink.builtBytes.back(), static_cast<std::size_t>(32 * 32 * 4));
+        ctl.apply(3100, view, true, 100, 100, sink);   // nothing new: nothing rebuilt
+        QCOMPARE(sink.built.size(), builtBefore + 1);
+
+        // An unusable image (hotspot outside, here forged past the parser) or a hidden pointer
+        // shows the invisible cursor and builds nothing
+        cursor_packet_t bad = shape(5, 16, 16, 0, 0);
+        bad.hot_x = 16;
+        ctl.on_update(std::move(bad), true);
+        ctl.apply(4000, view, true, 100, 100, sink);
+        QCOMPARE(sink.shown.back(), '-');
+        QCOMPARE(sink.built.size(), builtBefore + 1);
+        QCOMPARE(ctl.mode(), cursor_mode_e::hidden);
+        ctl.on_pointer_moved(1279, 719, 1280, 720, sink);  // no image: nothing to switch
+        QCOMPARE(sink.shown.back(), '-');
+
+        // A failed OS cursor build falls back to the system arrow
+        sink.failBuild = true;
+        ctl.on_update(shape(6, 8, 8, 0, 0), true);
+        ctl.apply(5000, view, true, 100, 100, sink);
+        QCOMPARE(sink.shown.back(), 'D');
+        QCOMPARE(ctl.mode(), cursor_mode_e::fallback);
+        ctl.on_pointer_moved(10, 10, 1280, 720, sink);
+        QCOMPARE(sink.shown.back(), 'D');
+        sink.failBuild = false;
+
+        // Disconnect: client cursor off, every OS cursor released
+        ctl.on_update(cursor_packet_t {}, false);
+        ctl.apply(6000, view, true, 100, 100, sink);
+        QCOMPARE(sink.shown.back(), 'R');
+        QVERIFY(!sink.active);
+        QCOMPARE(ctl.mode(), cursor_mode_e::none);
+        QVERIFY(!ctl.connected());
+
+        // Fit check itself
+        cursor_geometry_t g;
+        g.width = 10;
+        g.height = 10;
+        g.hot_x = 5;
+        g.hot_y = 5;
+        QVERIFY(cursor_fits_in_window(g, 5, 5, 10, 10));
+        QVERIFY(!cursor_fits_in_window(g, 4, 5, 10, 10));
+        QVERIFY(!cursor_fits_in_window(g, 6, 5, 10, 10));
+        QVERIFY(!cursor_fits_in_window(g, 5, 6, 10, 10));
+        QVERIFY(!cursor_fits_in_window(g, 5, 5, 0, 0));
+        QVERIFY(!cursor_fits_in_window(cursor_geometry_t {}, 5, 5, 100, 100));
+        QVERIFY(!cursor_fits_in_window(g, std::numeric_limits<int>::max(), 5, std::numeric_limits<int>::max(), 10));
     }
 
     void cpuEncoderBench()

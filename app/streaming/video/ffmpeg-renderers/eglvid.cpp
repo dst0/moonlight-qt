@@ -275,7 +275,7 @@ GLuint EGLRenderer::loadAndBuildShader(int shaderType, const char *file) {
         return 0;
     }
 
-    auto sourceData = Path::readDataFile(file);
+    auto sourceData = Path::readBuiltinDataFile(QString::fromLatin1(file));
     GLint len = sourceData.size();
     const char *buf = sourceData.data();
 

@@ -1268,7 +1268,7 @@ public:
         }
 
         // Compile our shaders
-        QString shaderSource = QString::fromUtf8(Path::readDataFile("vt_renderer.metal"));
+        QString shaderSource = QString::fromUtf8(Path::readBuiltinDataFile(QStringLiteral("vt_renderer.metal")));
         NSError *shaderError = nil;
         m_ShaderLibrary = [device newLibraryWithSource:shaderSource.toNSString() options:nullptr error:&shaderError];
         if (!m_ShaderLibrary) {

@@ -211,6 +211,7 @@ CenteredGridView {
 
             sourceComponent: Label {
                 id: appNameText
+                textFormat: Text.PlainText
                 text: model.name
                 font.pointSize: 22
                 leftPadding: 20

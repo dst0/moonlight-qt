@@ -1,11 +1,29 @@
-#include <QCoreApplication>
+#include <QGuiApplication>
 #include <QtGlobal>
 
 #include "tests.h"
 
 int main(int argc, char** argv)
 {
-    QCoreApplication app(argc, argv);
+    // Child mode for tst_qmlsafety: the QML disk cache setting is per process
+    if (argc == 5 && qstrcmp(argv[1], "--sds-qml-cache-probe") == 0) {
+        return runQmlCacheProbe(argv[2], argv[3], qstrcmp(argv[4], "policy") == 0);
+    }
+    if (argc == 5 && qstrcmp(argv[1], "--sds-plugin-probe") == 0) {
+        return runPluginPathProbe(argv[2], argv[3], argv[4]);
+    }
+    if (argc >= 4 && qstrcmp(argv[1], "--sds-stream-window-probe") == 0) {
+        return runStreamWindowProbe(argc, argv);
+    }
+    if ((argc == 4 || argc == 5) && qstrcmp(argv[1], "--sds-openssl-probe") == 0) {
+        return runOpenSslProbe(argv[2], qstrcmp(argv[3], "policy") == 0, argc == 5 ? argv[4] : "");
+    }
+
+    // Qt Quick tests (tst_qmlsafety) need a QGuiApplication; never open a window.
+    if (!qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
+    QGuiApplication app(argc, argv);
 
     int failures = 0;
     failures += runLanPolicyTests(argc, argv) != 0;
@@ -27,6 +45,8 @@ int main(int argc, char** argv)
     failures += runNvHttpTests(argc, argv) != 0;
     failures += runBoxArtTests(argc, argv) != 0;
     failures += runPreferencesTests(argc, argv) != 0;
+    failures += runQmlSafetyTests(argc, argv) != 0;
+    failures += runStartupHardeningTests(argc, argv) != 0;
     failures += runStreamSessionManagerTests(argc, argv) != 0;
     failures += runPacked444Tests(argc, argv) != 0;
     failures += runAdaptiveRefinementTests(argc, argv) != 0;

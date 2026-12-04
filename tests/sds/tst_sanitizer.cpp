@@ -57,6 +57,10 @@ void TestSanitizer::table_data()
     QTest::newRow("reserved com1") << QStringLiteral("com1") << QStringLiteral("_com1");
     QTest::newRow("reserved superscript") << (QStringLiteral("COM") + QChar(0x00B9)) << (QStringLiteral("_COM") + QChar(0x00B9));
     QTest::newRow("reserved with space") << QStringLiteral("Aux .h") << QStringLiteral("_Aux .h");
+    QTest::newRow("reserved CONIN$") << QStringLiteral("CONIN$") << QStringLiteral("_CONIN$");
+    QTest::newRow("reserved conout$.txt") << QStringLiteral("conout$.txt") << QStringLiteral("_conout$.txt");
+    QTest::newRow("reserved CLOCK$ with space") << QStringLiteral("CLOCK$ .log") << QStringLiteral("_CLOCK$ .log");
+    QTest::newRow("not reserved CONIN") << QStringLiteral("CONIN.txt") << QStringLiteral("CONIN.txt");
     QTest::newRow("not reserved COM10") << QStringLiteral("COM10") << QStringLiteral("COM10");
     QTest::newRow("not reserved CONSOLE") << QStringLiteral("CONSOLE.txt") << QStringLiteral("CONSOLE.txt");
     QTest::newRow("not reserved COM0") << QStringLiteral("COM0") << QStringLiteral("COM0");

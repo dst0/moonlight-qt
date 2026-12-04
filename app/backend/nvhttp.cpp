@@ -341,7 +341,12 @@ NvHTTP::getAppList()
                                             REQUEST_TIMEOUT_MS,
                                             NvLogLevel::NVLL_ERROR);
     verifyResponseStatus(appxml);
+    return parseAppList(appxml);
+}
 
+QVector<NvApp>
+NvHTTP::parseAppList(const QString& appxml)
+{
     QXmlStreamReader xmlReader(appxml);
     QVector<NvApp> apps;
     while (!xmlReader.atEnd()) {
@@ -362,7 +367,9 @@ NvHTTP::getAppList()
                     // We want to treat this as an empty QString instead, so we
                     // will explicitly convert it. An empty string will satisfy
                     // NvApp's isInitialized() check.
-                    QString name = xmlReader.readElementText();
+                    // App names are shown in the UI: strip markup and control characters
+                    QString name = NvComputer::sanitizeHostString(xmlReader.readElementText(),
+                                                                  NvComputer::kMaxHostLabelLength);
                     if (name.isNull()) {
                         name = "";
                     }

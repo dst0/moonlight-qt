@@ -325,6 +325,13 @@ void trackExistingStagedPaths(FileStage& stage, const QStringList& stagedPaths)
     }
 }
 
+// A host image may reach the pasteboard only as validated in-memory PNG bytes: signature,
+// IHDR CRC/depth and width*height*4 <= 256 MiB, at most the 64 MiB client image cap.
+bool isPublishableLazyPng(const QByteArray& pngBytes)
+{
+    return validateClipboardPng(pngBytes, kClientImageMax) == ClipboardCheck::Ok;
+}
+
 void publishConcreteImages(NSPasteboard* pb, const QByteArray& pngBytes)
 {
     NSData* png = [NSData dataWithBytes:pngBytes.constData() length:static_cast<NSUInteger>(pngBytes.size())];
@@ -521,13 +528,9 @@ struct LazyBindingHolder
             }
         }
         else if ([type isEqualToString:NSPasteboardTypePNG]) {
-            if (png.isEmpty() && !stagedPaths.isEmpty()) {
-                QFile f(stagedPaths.first());
-                if (f.open(QIODevice::ReadOnly)) {
-                    png = f.readAll();
-                }
-            }
-            if (!png.isEmpty()) {
+            // Only an in-memory image that passes the PNG header check (bounded by the
+            // clipboard image cap) is published; staged files are never read here.
+            if (Sds::isPublishableLazyPng(png)) {
                 {
                     std::lock_guard<std::mutex> lock(b->stateMutex);
                     b->providerFulfilled = true;
@@ -782,6 +785,11 @@ public:
             if (error) *error = QStringLiteral("Empty clipboard offer");
             return -1;
         }
+        if (offer.kind == QLatin1String("image") &&
+                (offer.entries.size() != 1 || offer.entries.first().size > kClientImageMax)) {
+            if (error) *error = QStringLiteral("Clipboard image is too large");
+            return -1;
+        }
         reapStages();
         retireOwnedPasteboard(false);
 
@@ -918,14 +926,9 @@ public:
                     }
                 }
                 else if (m_ActiveLazyBinding->kind == QLatin1String("image")) {
-                    QByteArray img = png;
-                    if (img.isEmpty() && !stagedPaths.isEmpty()) {
-                        QFile f(stagedPaths.first());
-                        if (f.open(QIODevice::ReadOnly)) img = f.readAll();
-                    }
-                    if (!img.isEmpty()) {
+                    if (isPublishableLazyPng(png)) {
                         [pb clearContents];
-                        publishConcreteImages(pb, img);
+                        publishConcreteImages(pb, png);
                         const qint64 cc = static_cast<qint64>([pb changeCount]);
                         m_OwnedLazyChangeCount = -1;
                         m_ActiveLazyBinding.reset();

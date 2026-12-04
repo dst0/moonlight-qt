@@ -199,7 +199,8 @@ bool isReservedDeviceName(const QVector<char32_t>& cps)
     }
 
     QString upper = fromCodePoints(stem).toUpper();
-    static const char* const kNames[] = { "CON", "PRN", "AUX", "NUL" };
+    // Same set as the Windows path validators (validWindowsComponent / fileclipboard.cpp)
+    static const char* const kNames[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$" };
     for (const char* n : kNames) {
         if (upper == QLatin1String(n)) {
             return true;

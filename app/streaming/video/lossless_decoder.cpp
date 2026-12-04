@@ -1,5 +1,6 @@
 #include "lossless_decoder.h"
 
+#include "lossless_cursor.h"
 #include "lossless_d3d11.h"
 #include "lossless_metal.h"
 #include "lossless_sdl.h"
@@ -14,8 +15,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <exception>
+#include <new>
 
 namespace {
+
+// Wrong-size frames are tolerated this long (e.g. while the host switches its display mode)
+// before the session ends with an explanation instead of a frozen picture.
+constexpr int kSizeMismatchGraceMs = 3000;
 
 sds::lossless::hash_algo_e toCodecHashAlgo(StreamingPreferences::LosslessHashMode mode)
 {
@@ -45,6 +52,148 @@ const char* hashAlgoLabel(sds::lossless::hash_algo_e algo)
 
 } // namespace
 
+// SDL side of the client cursor. Every image it receives has passed
+// cursor_image_renderable() and its geometry compute_cursor_geometry().
+class LosslessSdlCursorSink final : public sds::lossless::cursor_sink_t
+{
+public:
+    ~LosslessSdlCursorSink() override
+    {
+        release_cursors();
+    }
+
+    bool build_host_cursor(const sds::lossless::cursor_packet_t& image,
+                           const sds::lossless::cursor_geometry_t& geo) override
+    {
+        if (!sds::lossless::cursor_image_renderable(image) ||
+            geo.width < 1 || geo.width > sds::lossless::kMaxDrawnCursorDim ||
+            geo.height < 1 || geo.height > sds::lossless::kMaxDrawnCursorDim) {
+            return false;
+        }
+        // cursor_image_renderable(): bgra holds exactly srcW * srcH * 4 bytes
+        const int srcW = static_cast<int>(image.width);
+        const int srcH = static_cast<int>(image.height);
+        SDL_Surface* srcSurf = SDL_CreateRGBSurfaceWithFormatFrom(
+            const_cast<std::uint8_t*>(image.bgra.data()), srcW, srcH, 32, srcW * 4, SDL_PIXELFORMAT_BGRA32);
+        if (!srcSurf) {
+            return false;
+        }
+        SDL_Cursor* cursor = nullptr;
+        if (geo.width == srcW && geo.height == srcH) {
+            cursor = SDL_CreateColorCursor(srcSurf, geo.hot_x, geo.hot_y);
+        } else if (SDL_Surface* scaled = SDL_CreateRGBSurfaceWithFormat(0, geo.width, geo.height, 32, SDL_PIXELFORMAT_BGRA32)) {
+            SDL_SetSurfaceBlendMode(srcSurf, SDL_BLENDMODE_NONE);
+            if (SDL_BlitScaled(srcSurf, nullptr, scaled, nullptr) == 0) {
+                cursor = SDL_CreateColorCursor(scaled, geo.hot_x, geo.hot_y);
+            }
+            SDL_FreeSurface(scaled);
+        }
+        SDL_FreeSurface(srcSurf);
+        if (!cursor) {
+            return false;
+        }
+        if (m_Pending) {
+            SDL_FreeCursor(m_Pending);
+        }
+        m_Pending = cursor;
+        return true;
+    }
+
+    void show_host_cursor() override
+    {
+        SDL_Cursor* target = m_Pending ? m_Pending : m_Host;
+        if (!target) {
+            show_default_cursor();
+            return;
+        }
+        SDL_SetCursor(target);
+        promotePending();
+    }
+
+    void show_hidden_cursor() override
+    {
+        if (!m_Hidden) {
+            std::uint32_t emptyPx = 0u;
+            if (SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormatFrom(&emptyPx, 1, 1, 32, 4, SDL_PIXELFORMAT_BGRA32)) {
+                m_Hidden = SDL_CreateColorCursor(surf, 0, 0);
+                SDL_FreeSurface(surf);
+            }
+        }
+        if (m_Hidden) {
+            SDL_SetCursor(m_Hidden);
+        }
+    }
+
+    void show_default_cursor() override
+    {
+        if (SDL_WasInit(SDL_INIT_VIDEO)) {
+            SDL_SetCursor(SDL_GetDefaultCursor());
+        }
+        promotePending();
+    }
+
+    void release_cursors() override
+    {
+        if (m_Timer != 0) {
+            SDL_RemoveTimer(m_Timer);
+            m_Timer = 0;
+        }
+        if (SDL_WasInit(SDL_INIT_VIDEO)) {
+            SDL_SetCursor(SDL_GetDefaultCursor());
+        }
+        for (SDL_Cursor** c : {&m_Pending, &m_Host, &m_Hidden}) {
+            if (*c) {
+                SDL_FreeCursor(*c);
+                *c = nullptr;
+            }
+        }
+    }
+
+    void set_client_cursor_active(bool active) override
+    {
+        if (m_Input) {
+            m_Input->setClientSideCursorActive(active);
+        }
+    }
+
+    void schedule_apply(int delayMs) override
+    {
+        // The callback touches no decoder state, so it is safe even if it fires after the
+        // decoder is gone; the event is then a no-op.
+        m_Timer = SDL_AddTimer(static_cast<Uint32>(std::max(1, delayMs)), [](Uint32, void*) -> Uint32 {
+            SDL_Event event {};
+            event.type = SDL_USEREVENT;
+            event.user.code = SDL_CODE_LOSSLESS_CURSOR;
+            SDL_PushEvent(&event);
+            return 0;
+        }, nullptr);
+    }
+
+    void setInput(SdlInputHandler* input)
+    {
+        m_Input = input;
+    }
+
+private:
+    // The cursor just built replaces the previous host cursor once it is no longer current.
+    void promotePending()
+    {
+        if (m_Pending) {
+            if (m_Host) {
+                SDL_FreeCursor(m_Host);
+            }
+            m_Host = m_Pending;
+            m_Pending = nullptr;
+        }
+    }
+
+    SDL_Cursor* m_Pending = nullptr;
+    SDL_Cursor* m_Host = nullptr;
+    SDL_Cursor* m_Hidden = nullptr;
+    SDL_TimerID m_Timer = 0;
+    SdlInputHandler* m_Input = nullptr;
+};
+
 LosslessVideoDecoder::LosslessVideoDecoder() = default;
 
 LosslessVideoDecoder::~LosslessVideoDecoder()
@@ -69,12 +218,9 @@ LosslessVideoDecoder::~LosslessVideoDecoder()
         }
         m_OverlayRegistered = false;
     }
-    if (m_ActiveCursor) {
-        if (SDL_WasInit(SDL_INIT_VIDEO)) {
-            SDL_SetCursor(SDL_GetDefaultCursor());
-        }
-        SDL_FreeCursor(m_ActiveCursor);
-        m_ActiveCursor = nullptr;
+    if (m_CursorSink) {
+        m_CursorSink->release_cursors();
+        m_CursorSink.reset();
     }
     m_Client.reset();
     m_Renderer.reset();
@@ -151,6 +297,8 @@ bool LosslessVideoDecoder::initialize(PDECODER_PARAMETERS params)
     cfg.clientKey = params->losslessClientKey;
     cfg.hashAlgo = toCodecHashAlgo(params->losslessHashMode);
     cfg.clientCursor = params->losslessClientCursor;
+    cfg.expectedWidth = params->width;
+    cfg.expectedHeight = params->height;
 
     auto onCursorReady = [this]() {
         if (!m_Stopping.load(std::memory_order_acquire) &&
@@ -245,7 +393,7 @@ void LosslessVideoDecoder::setHdrMode(bool)
 bool LosslessVideoDecoder::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info)
 {
     if (info && (info->stateChangeFlags & WINDOW_STATE_CHANGE_SIZE) &&
-        m_Params.losslessClientCursor && m_HasCursorPkt && m_LastCursorConnected) {
+        m_Params.losslessClientCursor && m_CursorController.connected()) {
         m_ReapplyCursor.store(true, std::memory_order_release);
         if (!m_CursorPending.exchange(true, std::memory_order_acq_rel)) {
             SDL_Event event {};
@@ -266,116 +414,53 @@ void LosslessVideoDecoder::applyCursorOnMainThread(SdlInputHandler* input)
     if (!m_Params.losslessClientCursor || !m_Client) {
         return;
     }
+    if (!m_CursorSink) {
+        m_CursorSink = std::make_unique<LosslessSdlCursorSink>();
+    }
+    m_CursorSink->setInput(input);
 
+    // All policy (latest update wins, render-time validation, 128-point cap, window fit,
+    // 16 ms gate) lives in sds::lossless::cursor_controller_t.
     sds::lossless::cursor_packet_t latest {};
     bool connected = false;
-    bool updated = false;
     while (m_Client->popLatestCursor(latest, connected)) {
-        if (connected &&
-            (latest.flags & sds::lossless::CURSOR_FLAG_SHAPE) == 0 &&
-            (latest.flags & sds::lossless::CURSOR_FLAG_VISIBLE) != 0 &&
-            latest.serial == m_LastCursorPkt.serial &&
-            !m_LastCursorPkt.bgra.empty()) {
-            latest.width = m_LastCursorPkt.width;
-            latest.height = m_LastCursorPkt.height;
-            latest.hot_x = m_LastCursorPkt.hot_x;
-            latest.hot_y = m_LastCursorPkt.hot_y;
-            latest.bgra = std::move(m_LastCursorPkt.bgra);
-        }
-        m_LastCursorPkt = std::move(latest);
-        m_LastCursorConnected = connected;
-        m_HasCursorPkt = true;
-        updated = true;
+        m_CursorController.on_update(std::move(latest), connected);
+        latest = {};
+    }
+    if (m_ReapplyCursor.exchange(false, std::memory_order_acq_rel)) {
+        m_CursorController.request_reapply();
     }
 
-    if (!updated && !m_ReapplyCursor.exchange(false, std::memory_order_acq_rel)) {
+    sds::lossless::cursor_view_t view;
+    view.window_w = m_Params.width;
+    view.window_h = m_Params.height;
+    if (m_Params.window) {
+        SDL_GetWindowSize(m_Params.window, &view.window_w, &view.window_h);
+    }
+    view.stream_w = std::max(1, m_StreamWidth.load(std::memory_order_acquire));
+    view.stream_h = std::max(1, m_StreamHeight.load(std::memory_order_acquire));
+    SDL_Rect src {0, 0, view.stream_w, view.stream_h};
+    SDL_Rect dst {0, 0, std::max(1, view.window_w), std::max(1, view.window_h)};
+    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+    view.video_w = dst.w;
+    view.video_h = dst.h;
+
+    int px = 0;
+    int py = 0;
+    SDL_GetMouseState(&px, &py);
+    const bool pointerKnown = m_Params.window != nullptr && SDL_GetMouseFocus() == m_Params.window;
+    m_CursorController.apply(static_cast<std::int64_t>(SDL_GetTicks()), view, pointerKnown, px, py, *m_CursorSink);
+}
+
+void LosslessVideoDecoder::notifyPointerMoved(int x, int y)
+{
+    if (!m_CursorSink || !m_Params.window) {
         return;
     }
-    if (!m_HasCursorPkt) {
-        return;
-    }
-
-    if (!m_LastCursorConnected) {
-        if (input) {
-            input->setClientSideCursorActive(false);
-        }
-        if (m_ActiveCursor) {
-            if (SDL_WasInit(SDL_INIT_VIDEO)) {
-                SDL_SetCursor(SDL_GetDefaultCursor());
-            }
-            SDL_FreeCursor(m_ActiveCursor);
-            m_ActiveCursor = nullptr;
-        }
-        return;
-    }
-
-    const bool visible = (m_LastCursorPkt.flags & sds::lossless::CURSOR_FLAG_VISIBLE) != 0 &&
-                         m_LastCursorPkt.width > 0 && m_LastCursorPkt.height > 0 &&
-                         m_LastCursorPkt.bgra.size() ==
-                             static_cast<std::size_t>(m_LastCursorPkt.width) *
-                             static_cast<std::size_t>(m_LastCursorPkt.height) * 4u;
-
-    SDL_Cursor* nextCursor = nullptr;
-    if (!visible) {
-        std::uint32_t emptyPx = 0u;
-        SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormatFrom(
-            &emptyPx, 1, 1, 32, 4, SDL_PIXELFORMAT_BGRA32);
-        if (surf) {
-            nextCursor = SDL_CreateColorCursor(surf, 0, 0);
-            SDL_FreeSurface(surf);
-        }
-    } else {
-        int winW = m_Params.width;
-        int winH = m_Params.height;
-        if (m_Params.window) {
-            SDL_GetWindowSize(m_Params.window, &winW, &winH);
-        }
-        const int streamW = std::max(1, m_StreamWidth.load(std::memory_order_acquire));
-        const int streamH = std::max(1, m_StreamHeight.load(std::memory_order_acquire));
-        SDL_Rect src {0, 0, streamW, streamH};
-        SDL_Rect dst {0, 0, std::max(1, winW), std::max(1, winH)};
-        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
-        const double scaleX = static_cast<double>(std::max(1, dst.w)) / static_cast<double>(streamW);
-        const double scaleY = static_cast<double>(std::max(1, dst.h)) / static_cast<double>(streamH);
-
-        const int srcW = static_cast<int>(m_LastCursorPkt.width);
-        const int srcH = static_cast<int>(m_LastCursorPkt.height);
-        const int dstW = std::clamp(static_cast<int>(std::lround(srcW * scaleX)), 1, sds::lossless::MAX_CURSOR_DIM);
-        const int dstH = std::clamp(static_cast<int>(std::lround(srcH * scaleY)), 1, sds::lossless::MAX_CURSOR_DIM);
-        const int hotX = std::clamp(static_cast<int>(std::lround(m_LastCursorPkt.hot_x * scaleX)), 0, dstW - 1);
-        const int hotY = std::clamp(static_cast<int>(std::lround(m_LastCursorPkt.hot_y * scaleY)), 0, dstH - 1);
-
-        SDL_Surface* srcSurf = SDL_CreateRGBSurfaceWithFormatFrom(
-            const_cast<std::uint8_t*>(m_LastCursorPkt.bgra.data()),
-            srcW, srcH, 32, srcW * 4, SDL_PIXELFORMAT_BGRA32);
-        if (srcSurf) {
-            if (dstW == srcW && dstH == srcH) {
-                nextCursor = SDL_CreateColorCursor(srcSurf, hotX, hotY);
-            } else {
-                SDL_Surface* scaledSurf = SDL_CreateRGBSurfaceWithFormat(
-                    0, dstW, dstH, 32, SDL_PIXELFORMAT_BGRA32);
-                if (scaledSurf) {
-                    SDL_SetSurfaceBlendMode(srcSurf, SDL_BLENDMODE_NONE);
-                    if (SDL_BlitScaled(srcSurf, nullptr, scaledSurf, nullptr) == 0) {
-                        nextCursor = SDL_CreateColorCursor(scaledSurf, hotX, hotY);
-                    }
-                    SDL_FreeSurface(scaledSurf);
-                }
-            }
-            SDL_FreeSurface(srcSurf);
-        }
-    }
-
-    if (nextCursor) {
-        SDL_SetCursor(nextCursor);
-        if (m_ActiveCursor) {
-            SDL_FreeCursor(m_ActiveCursor);
-        }
-        m_ActiveCursor = nextCursor;
-        if (input) {
-            input->setClientSideCursorActive(true);
-        }
-    }
+    int winW = 0;
+    int winH = 0;
+    SDL_GetWindowSize(m_Params.window, &winW, &winH);
+    m_CursorController.on_pointer_moved(x, y, winW, winH, *m_CursorSink);
 }
 
 void LosslessVideoDecoder::notifyOverlayUpdated(Overlay::OverlayType type)
@@ -402,6 +487,51 @@ void LosslessVideoDecoder::runDecodeLoop()
             event.user.code = SDL_CODE_FRAME_READY;
             SDL_PushEvent(&event);
         }
+    };
+
+    auto presentGuarded = [this](const SdsLosslessClient::FramePacket& pkt, bool tryGpu, bool verifyHash,
+                                 bool& hashOk, std::uint64_t& decodeUs, std::uint64_t& hashUs) -> bool {
+        // The renderers reject frames whose size differs from the negotiated stream size;
+        // an allocation failure (or any other exception) drops the frame instead of
+        // terminating the process.
+        try {
+            return m_Renderer->presentPacket(
+                reinterpret_cast<const std::uint8_t*>(pkt.bytes.constData()),
+                static_cast<std::size_t>(pkt.bytes.size()),
+                pkt.header,
+                tryGpu,
+                verifyHash,
+                hashOk,
+                decodeUs,
+                hashUs);
+        } catch (const std::bad_alloc&) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "LosslessVideoDecoder: out of memory decoding frame #%llu; dropping it",
+                         static_cast<unsigned long long>(pkt.header.frame_id));
+        } catch (const std::exception& e) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "LosslessVideoDecoder: exception decoding frame #%llu: %s",
+                         static_cast<unsigned long long>(pkt.header.frame_id), e.what());
+        }
+        hashOk = false;
+        return false;
+    };
+
+    auto terminateOnPersistentSizeMismatch = [this]() -> bool {
+        int w = 0;
+        int h = 0;
+        if (!m_Client || !m_Client->persistentSizeMismatch(kSizeMismatchGraceMs, &w, &h)) {
+            return false;
+        }
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                     "LosslessVideoDecoder: host keeps sending %dx%d frames, negotiated %dx%d",
+                     w, h, m_Params.width, m_Params.height);
+        if (Session* s = Session::get()) {
+            s->terminateWithError(QObject::tr("The host sent %1x%2 lossless video, but this stream was set up for %3x%4. "
+                                              "Enable \"Match host resolution while streaming\" for this PC or choose the host's resolution.")
+                                      .arg(w).arg(h).arg(m_Params.width).arg(m_Params.height));
+        }
+        return true;
     };
 
     while (!m_Stopping.load(std::memory_order_acquire)) {
@@ -431,6 +561,9 @@ void LosslessVideoDecoder::runDecodeLoop()
             }
         };
 
+        if (terminateOnPersistentSizeMismatch()) {
+            break;
+        }
         if (m_Client && m_Client->hadPinFailure()) {
             const QString err = m_Client->lastError();
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
@@ -461,6 +594,11 @@ void LosslessVideoDecoder::runDecodeLoop()
         if (m_Stopping.load(std::memory_order_acquire)) {
             break;
         }
+        if (static_cast<int>(pkt.header.width) != m_Params.width ||
+            static_cast<int>(pkt.header.height) != m_Params.height) {
+            // SdsLosslessClient never queues such a frame; refuse it here as well.
+            continue;
+        }
 
         m_ReceivedFrames.fetch_add(1, std::memory_order_relaxed);
         m_TotalBytes.fetch_add(static_cast<std::uint64_t>(pkt.bytes.size()), std::memory_order_relaxed);
@@ -472,15 +610,7 @@ void LosslessVideoDecoder::runDecodeLoop()
         std::uint64_t decodeUs = 0;
         std::uint64_t hashUs = 0;
         const bool tryGpu = m_RuntimeUseGpu.load(std::memory_order_acquire);
-        const bool ok = m_Renderer->presentPacket(
-            reinterpret_cast<const std::uint8_t*>(pkt.bytes.constData()),
-            static_cast<std::size_t>(pkt.bytes.size()),
-            pkt.header,
-            tryGpu,
-            verifyHash,
-            hashOk,
-            decodeUs,
-            hashUs);
+        const bool ok = presentGuarded(pkt, tryGpu, verifyHash, hashOk, decodeUs, hashUs);
 
         if (m_Stopping.load(std::memory_order_acquire)) {
             break;
