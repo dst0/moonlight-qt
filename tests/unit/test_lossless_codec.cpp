@@ -197,6 +197,176 @@ bool pumpUntil(Pred pred, int timeoutMs)
     return done;
 }
 
+std::array<std::uint8_t, 32> refBlake3Incremental(const std::uint8_t* data, std::size_t len, std::size_t sliceLen)
+{
+    constexpr std::array<std::uint32_t, 8> iv {
+        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+    };
+    constexpr std::array<std::uint8_t, 16> perm {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
+    constexpr std::uint32_t kChunkStart = 1u << 0;
+    constexpr std::uint32_t kChunkEnd = 1u << 1;
+    constexpr std::uint32_t kParent = 1u << 2;
+    constexpr std::uint32_t kRoot = 1u << 3;
+
+    auto rotr = [](std::uint32_t x, int n) -> std::uint32_t {
+        return (x >> n) | (x << (32 - n));
+    };
+    auto compress = [&](
+        const std::array<std::uint32_t, 8>& cv,
+        const std::uint8_t blk[64],
+        std::uint8_t blkLen,
+        std::uint64_t counter,
+        std::uint32_t flags) {
+        std::array<std::uint32_t, 16> m {};
+        for (std::size_t i = 0; i < 16; ++i) {
+            m[i] = static_cast<std::uint32_t>(blk[i * 4 + 0]) |
+                   (static_cast<std::uint32_t>(blk[i * 4 + 1]) << 8) |
+                   (static_cast<std::uint32_t>(blk[i * 4 + 2]) << 16) |
+                   (static_cast<std::uint32_t>(blk[i * 4 + 3]) << 24);
+        }
+        std::array<std::uint32_t, 16> s {
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+            iv[0], iv[1], iv[2], iv[3],
+            static_cast<std::uint32_t>(counter),
+            static_cast<std::uint32_t>(counter >> 32),
+            static_cast<std::uint32_t>(blkLen),
+            flags,
+        };
+        auto gFn = [&](std::size_t a, std::size_t b, std::size_t c, std::size_t d, std::uint32_t mx, std::uint32_t my) {
+            s[a] = s[a] + s[b] + mx;
+            s[d] = rotr(s[d] ^ s[a], 16);
+            s[c] = s[c] + s[d];
+            s[b] = rotr(s[b] ^ s[c], 12);
+            s[a] = s[a] + s[b] + my;
+            s[d] = rotr(s[d] ^ s[a], 8);
+            s[c] = s[c] + s[d];
+            s[b] = rotr(s[b] ^ s[c], 7);
+        };
+        for (int r = 0; r < 7; ++r) {
+            gFn(0, 4, 8, 12, m[0], m[1]);
+            gFn(1, 5, 9, 13, m[2], m[3]);
+            gFn(2, 6, 10, 14, m[4], m[5]);
+            gFn(3, 7, 11, 15, m[6], m[7]);
+            gFn(0, 5, 10, 15, m[8], m[9]);
+            gFn(1, 6, 11, 12, m[10], m[11]);
+            gFn(2, 7, 8, 13, m[12], m[13]);
+            gFn(3, 4, 9, 14, m[14], m[15]);
+            if (r < 6) {
+                std::array<std::uint32_t, 16> p {};
+                for (std::size_t i = 0; i < 16; ++i) {
+                    p[i] = m[perm[i]];
+                }
+                m = p;
+            }
+        }
+        for (std::size_t i = 0; i < 8; ++i) {
+            s[i] ^= s[i + 8];
+        }
+        return s;
+    };
+
+    struct OutNode {
+        std::array<std::uint32_t, 8> cv {};
+        std::array<std::uint8_t, 64> blk {};
+        std::uint8_t blkLen = 0;
+        std::uint64_t counter = 0;
+        std::uint32_t flags = 0;
+    };
+
+    auto nodeCv = [&](const OutNode& n) {
+        const auto s = compress(n.cv, n.blk.data(), n.blkLen, n.counter, n.flags);
+        std::array<std::uint32_t, 8> res {};
+        std::copy_n(s.begin(), 8, res.begin());
+        return res;
+    };
+
+    auto makeParent = [&](const std::array<std::uint32_t, 8>& l, const std::array<std::uint32_t, 8>& r) {
+        OutNode n;
+        n.cv = iv;
+        for (std::size_t i = 0; i < 8; ++i) {
+            for (int b = 0; b < 4; ++b) {
+                n.blk[i * 4 + b] = static_cast<std::uint8_t>((l[i] >> (b * 8)) & 0xFFu);
+                n.blk[32 + i * 4 + b] = static_cast<std::uint8_t>((r[i] >> (b * 8)) & 0xFFu);
+            }
+        }
+        n.blkLen = 64;
+        n.counter = 0;
+        n.flags = kParent;
+        return n;
+    };
+
+    std::array<std::uint32_t, 8> chunkCv = iv;
+    std::uint64_t chunkCounter = 0;
+    std::array<std::uint8_t, 64> blk {};
+    std::uint8_t blkLen = 0;
+    std::uint8_t blocksCompressed = 0;
+    std::array<std::array<std::uint32_t, 8>, 54> cvStack {};
+    std::size_t stackLen = 0;
+
+    auto pushCv = [&](std::array<std::uint32_t, 8> cv, std::uint64_t totalChunks) {
+        while ((totalChunks & 1u) == 0) {
+            --stackLen;
+            cv = nodeCv(makeParent(cvStack[stackLen], cv));
+            totalChunks >>= 1;
+        }
+        cvStack[stackLen++] = cv;
+    };
+
+    std::size_t pos = 0;
+    const std::size_t step = std::max<std::size_t>(1, sliceLen);
+    while (pos < len) {
+        const std::size_t takeSlice = std::min(step, len - pos);
+        std::size_t rem = takeSlice;
+        const std::uint8_t* p = data + pos;
+        while (rem > 0) {
+            if (static_cast<std::size_t>(blocksCompressed) * 64u + blkLen == 1024u) {
+                OutNode leaf {chunkCv, blk, blkLen, chunkCounter, (blocksCompressed == 0 ? kChunkStart : 0u) | kChunkEnd};
+                const std::uint64_t totalChunks = chunkCounter + 1;
+                pushCv(nodeCv(leaf), totalChunks);
+                chunkCv = iv;
+                chunkCounter = totalChunks;
+                blk.fill(0);
+                blkLen = 0;
+                blocksCompressed = 0;
+            }
+            const std::size_t chunkRem = 1024u - (static_cast<std::size_t>(blocksCompressed) * 64u + blkLen);
+            std::size_t takeChunk = std::min(chunkRem, rem);
+            while (takeChunk > 0) {
+                if (blkLen == 64u) {
+                    const auto s = compress(chunkCv, blk.data(), 64u, chunkCounter, blocksCompressed == 0 ? kChunkStart : 0u);
+                    std::copy_n(s.begin(), 8, chunkCv.begin());
+                    ++blocksCompressed;
+                    blk.fill(0);
+                    blkLen = 0;
+                }
+                const std::size_t takeBlk = std::min<std::size_t>(64u - blkLen, takeChunk);
+                std::memcpy(blk.data() + blkLen, p, takeBlk);
+                blkLen = static_cast<std::uint8_t>(blkLen + takeBlk);
+                p += takeBlk;
+                rem -= takeBlk;
+                takeChunk -= takeBlk;
+            }
+        }
+        pos += takeSlice;
+    }
+
+    OutNode out {chunkCv, blk, blkLen, chunkCounter, (blocksCompressed == 0 ? kChunkStart : 0u) | kChunkEnd};
+    while (stackLen > 0) {
+        --stackLen;
+        out = makeParent(cvStack[stackLen], nodeCv(out));
+    }
+    const auto finalS = compress(out.cv, out.blk.data(), out.blkLen, out.counter, out.flags | kRoot);
+    std::array<std::uint8_t, 32> digest {};
+    for (std::size_t i = 0; i < 8; ++i) {
+        digest[i * 4 + 0] = static_cast<std::uint8_t>(finalS[i] & 0xFFu);
+        digest[i * 4 + 1] = static_cast<std::uint8_t>((finalS[i] >> 8) & 0xFFu);
+        digest[i * 4 + 2] = static_cast<std::uint8_t>((finalS[i] >> 16) & 0xFFu);
+        digest[i * 4 + 3] = static_cast<std::uint8_t>((finalS[i] >> 24) & 0xFFu);
+    }
+    return digest;
+}
+
 } // namespace
 
 // Replaceable global allocation functions, so a test can make large allocations fail.
@@ -680,6 +850,48 @@ private slots:
             bgra[pixels * 4u - 2u] ^= 0x01u;
             QVERIFY(sds::lossless::blake3_rgb24_from_bgra(bgra.data(), w * 4, w, 1) != oneShot);
         }
+    }
+
+    void blake3SimdMultiChunkParity()
+    {
+        const std::array<std::size_t, 13> sizes {
+            0u, 1024u, 4096u, 4097u, 8192u, 8193u, 16384u, 16385u, 24576u, 32768u, 32769u, 131072u, 1048577u
+        };
+        std::vector<std::uint8_t> data(sizes.back());
+        std::uint32_t rng = 0x13579BDFu;
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            data[i] = static_cast<std::uint8_t>((rng >> 24) ^ (i & 0xFFu));
+        }
+
+        for (const std::size_t sz : sizes) {
+            const std::uint8_t* ptr = (sz == 0) ? nullptr : data.data();
+            const std::size_t sliceLen = (sz <= 32768u) ? 1u : 137u;
+            const auto expected = refBlake3Incremental(ptr, sz, sliceLen);
+            const auto actual = sds::lossless::blake3_hash(ptr, sz);
+            QCOMPARE(actual, expected);
+        }
+
+        constexpr std::size_t kBenchBytes = 4u * 1024u * 1024u;
+        std::vector<std::uint8_t> benchBuf(kBenchBytes, 0x5Au);
+        for (std::size_t i = 0; i < benchBuf.size(); i += 64) {
+            benchBuf[i] = static_cast<std::uint8_t>(i >> 6);
+        }
+        (void)sds::lossless::blake3_hash(benchBuf.data(), benchBuf.size());
+
+        QElapsedTimer timer;
+        timer.start();
+        std::array<std::uint8_t, 32> digest {};
+        constexpr int kIters = 16;
+        for (int i = 0; i < kIters; ++i) {
+            benchBuf[0] = static_cast<std::uint8_t>(i);
+            digest = sds::lossless::blake3_hash(benchBuf.data(), benchBuf.size());
+        }
+        const double totalMs = static_cast<double>(timer.nsecsElapsed()) / 1e6;
+        const double per4MibMs = totalMs / static_cast<double>(kIters);
+        const double gbPerSec = (static_cast<double>(kBenchBytes) * kIters) / (totalMs * 1e6);
+        QVERIFY(digest[0] != digest[1] || digest[2] != digest[3]);
+        qInfo("[Blake3Bench] 4MiB=%.3f ms | throughput=%.2f GB/s", per4MibMs, gbPerSec);
     }
 
     void clientRejects101WithoutConnectionUpgrade()

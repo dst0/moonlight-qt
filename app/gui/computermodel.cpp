@@ -95,6 +95,8 @@ QVariant ComputerModel::data(const QModelIndex& index, int role) const
         return computer->pairState == NvComputer::PS_PAIRED &&
                !computer->isNvidiaServerSoftware &&
                computer->hasSdsFeature(QStringLiteral("lossless_video"));
+    case UuidRole:
+        return computer->uuid;
     case DetailsRole: {
         QString state, pairState;
 
@@ -173,6 +175,7 @@ QHash<int, QByteArray> ComputerModel::roleNames() const
     names[AdaptiveTileRefinementEnabledRole] = "adaptiveTileRefinementEnabled";
     names[SupportsHostEncoderRole] = "supportsHostEncoder";
     names[SupportsLosslessVideoRole] = "supportsLosslessVideo";
+    names[UuidRole] = "uuid";
 
     return names;
 }
@@ -280,6 +283,13 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
     result.insert(QStringLiteral("supportsLosslessVideo"), supportsLosslessVideo);
     result.insert(QStringLiteral("losslessBackends"), sdsLosslessBackends);
     result.insert(QStringLiteral("losslessModeOverride"), prefs->losslessModeOverrideState(fp));
+    result.insert(QStringLiteral("videoModeOverride"), prefs->videoModeOverrideState(fp));
+    result.insert(QStringLiteral("videoDecoderOverride"), prefs->videoDecoderOverrideState(fp));
+    result.insert(QStringLiteral("videoCodecOverride"), prefs->videoCodecOverrideState(fp));
+    result.insert(QStringLiteral("rendererOverride"), prefs->rendererOverrideState(fp));
+    result.insert(QStringLiteral("losslessDecoderOverride"), prefs->losslessDecoderOverrideState(fp));
+    result.insert(QStringLiteral("hdrOverride"), prefs->hdrOverrideState(fp));
+    result.insert(QStringLiteral("yuv444Override"), prefs->yuv444OverrideState(fp));
     result.insert(QStringLiteral("supportsHostEncoder"), supportsHostEncoder);
     result.insert(QStringLiteral("hostEncoderConfig"), static_cast<int>(prefs->hostEncoderForHost(fp)));
     result.insert(QStringLiteral("hasMultipleAdapters"), paired && adapterList.size() > 1);
@@ -289,6 +299,7 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
     result.insert(QStringLiteral("selectedCaptureAdapterId"), prefs->hostCaptureAdapterOverride(fp));
     result.insert(QStringLiteral("matchHostResolutionOverride"), prefs->matchHostResolutionOverrideState(fp));
     result.insert(QStringLiteral("revertHostResolutionOverride"), prefs->revertHostResolutionOverrideState(fp));
+    result.insert(QStringLiteral("hostResolutionModeOverride"), prefs->hostResolutionModeOverrideState(fp));
     result.insert(QStringLiteral("muteHostSpeakersOverride"), muteState);
     result.insert(QStringLiteral("gameOptimizationsOverride"), prefs->gameOptimizationsOverrideState(fp));
     result.insert(QStringLiteral("quitAppAfterOverride"), prefs->quitAppAfterOverrideState(fp));
@@ -319,6 +330,12 @@ bool ComputerModel::setPcSettings(int computerIndex, const QString& expectedFing
 
     const QString& fingerprint = expectedFingerprint;
     auto prefs = StreamingPreferences::get();
+    if (settings.contains(QStringLiteral("videoModeOverride"))) {
+        prefs->setVideoModeForHost(fingerprint, settings.value(QStringLiteral("videoModeOverride")).toInt());
+    }
+    if (settings.contains(QStringLiteral("hostResolutionModeOverride"))) {
+        prefs->setHostResolutionModeForHost(fingerprint, settings.value(QStringLiteral("hostResolutionModeOverride")).toInt());
+    }
     if (settings.contains(QStringLiteral("adaptiveTileRefinement"))) {
         prefs->setAdaptiveRefinementForHost(fingerprint, settings.value(QStringLiteral("adaptiveTileRefinement")).toBool());
     }
@@ -352,6 +369,24 @@ bool ComputerModel::setPcSettings(int computerIndex, const QString& expectedFing
     }
     if (settings.contains(QStringLiteral("losslessModeOverride"))) {
         prefs->setLosslessModeOverride(fingerprint, settings.value(QStringLiteral("losslessModeOverride")).toInt());
+    }
+    if (settings.contains(QStringLiteral("videoDecoderOverride"))) {
+        prefs->setVideoDecoderOverride(fingerprint, settings.value(QStringLiteral("videoDecoderOverride")).toInt());
+    }
+    if (settings.contains(QStringLiteral("videoCodecOverride"))) {
+        prefs->setVideoCodecOverride(fingerprint, settings.value(QStringLiteral("videoCodecOverride")).toInt());
+    }
+    if (settings.contains(QStringLiteral("rendererOverride"))) {
+        prefs->setRendererOverride(fingerprint, settings.value(QStringLiteral("rendererOverride")).toInt());
+    }
+    if (settings.contains(QStringLiteral("losslessDecoderOverride"))) {
+        prefs->setLosslessDecoderOverride(fingerprint, settings.value(QStringLiteral("losslessDecoderOverride")).toInt());
+    }
+    if (settings.contains(QStringLiteral("hdrOverride"))) {
+        prefs->setHdrOverride(fingerprint, settings.value(QStringLiteral("hdrOverride")).toInt());
+    }
+    if (settings.contains(QStringLiteral("yuv444Override"))) {
+        prefs->setYuv444Override(fingerprint, settings.value(QStringLiteral("yuv444Override")).toInt());
     }
     if (settings.contains(QStringLiteral("quitAppAfterOverride"))) {
         prefs->setQuitAppAfterOverride(fingerprint, settings.value(QStringLiteral("quitAppAfterOverride")).toInt());

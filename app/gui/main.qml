@@ -6,11 +6,13 @@ import QtQuick.Controls.Material 2.2
 
 import ComputerManager 1.0
 import StreamingPreferences 1.0
+import StreamSessionManager 1.0
 import SystemProperties 1.0
 import SdlGamepadKeyNavigation 1.0
 
 ApplicationWindow {
     property bool pollingActive: false
+    property bool forceCloseConfirmed: false
 
     // Set by SettingsView to force the back operation to pop all
     // pages except the initial view. This is required when doing
@@ -100,7 +102,11 @@ ApplicationWindow {
         applyToolTipStyle(ToolTip.toolTip)
 
         // Show the window according to the user's preferences
-        if (SystemProperties.hasDesktopEnvironment) {
+        if (!isGuiLaunch) {
+            window.width = 640
+            window.height = 240
+            window.show()
+        } else if (SystemProperties.hasDesktopEnvironment) {
             if (StreamingPreferences.uiDisplayMode == StreamingPreferences.UI_MAXIMIZED) {
                 window.showMaximized()
             }
@@ -116,6 +122,8 @@ ApplicationWindow {
 
         // Display any modal dialogs for configuration warnings
         if (isGuiLaunch) {
+            StreamSessionManager.setComputerManager(ComputerManager)
+
             if (SystemProperties.isWow64) {
                 wow64Dialog.open()
             }
@@ -384,6 +392,62 @@ ApplicationWindow {
                 verticalAlignment: Qt.AlignVCenter
             }
 
+            Rectangle {
+                id: activeStreamsPill
+                visible: isGuiLaunch && StreamSessionManager.activeStreamCount > 0
+                radius: 12
+                color: window.theme.accentHoverBg
+                border.width: 1
+                border.color: window.theme.accent
+                implicitWidth: activeStreamsLabel.implicitWidth + 18
+                implicitHeight: activeStreamsLabel.implicitHeight + 8
+
+                readonly property var clientTotal: StreamSessionManager.metricsRevision >= 0
+                                                   ? StreamSessionManager.totalClientMetrics
+                                                   : null
+
+                function formatPct(val) {
+                    return (val === undefined || val === null || val < 0) ? "—" : Math.round(val) + "%"
+                }
+
+                function formatMem(bytes) {
+                    if (bytes === undefined || bytes === null || bytes < 0) {
+                        return "—"
+                    }
+                    if (bytes >= 1073741824) {
+                        return (bytes / 1073741824).toFixed(1) + "G"
+                    }
+                    return Math.round(bytes / 1048576) + "M"
+                }
+
+                Label {
+                    id: activeStreamsLabel
+                    anchors.centerIn: parent
+                    text: qsTr("%1 active stream(s)").arg(StreamSessionManager.activeStreamCount)
+                    color: window.theme.accent
+                    font.pointSize: 10
+                    font.weight: Font.DemiBold
+                }
+
+                MouseArea {
+                    id: activeStreamsHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.NoButton
+                }
+
+                ToolTip.delay: 300
+                ToolTip.timeout: 6000
+                ToolTip.visible: activeStreamsHover.containsMouse
+                ToolTip.text: clientTotal
+                              ? qsTr("Moonlight clients total — CPU: %1 · GPU: %2 · RAM: %3 · VRAM: %4")
+                                    .arg(formatPct(clientTotal.clientCpu))
+                                    .arg(formatPct(clientTotal.clientGpu))
+                                    .arg(formatMem(clientTotal.clientRamBytes))
+                                    .arg(formatMem(clientTotal.clientVramBytes))
+                              : ""
+            }
+
             NavigableToolButton {
                 id: addPcButton
                 visible: stackView.currentItem instanceof PcView
@@ -512,13 +576,51 @@ ApplicationWindow {
         helpUrl: "https://github.com/moonlight-stream/moonlight-docs/wiki/Gamepad-Mapping"
     }
 
+    onClosing: function(close) {
+        if (isGuiLaunch && StreamSessionManager.activeStreamCount > 0 && !forceCloseConfirmed) {
+            close.accepted = false
+            closeActiveStreamsDialog.open()
+        }
+    }
+
+    Connections {
+        target: StreamSessionManager
+        function onStreamLaunchFailed(computerName, errorMessage) {
+            streamSegueErrorDialog.quitAfter = false
+            streamSegueErrorDialog.text = qsTr("Failed to start stream for %1: %2").arg(computerName).arg(errorMessage)
+            streamSegueErrorDialog.open()
+        }
+        function onStreamAlreadyRunning(computerName) {
+            streamSegueErrorDialog.quitAfter = false
+            streamSegueErrorDialog.text = qsTr("%1 is already streaming in another window.").arg(computerName)
+            streamSegueErrorDialog.open()
+        }
+    }
+
     // This dialog appears when quitting via keyboard or gamepad button
     NavigableMessageDialog {
         id: quitConfirmationDialog
         standardButtons: Dialog.Yes | Dialog.No
-        text: qsTr("Are you sure you want to quit?")
+        text: isGuiLaunch && StreamSessionManager.activeStreamCount > 0
+              ? qsTr("Are you sure you want to quit? %1 active stream window(s) will be disconnected.").arg(StreamSessionManager.activeStreamCount)
+              : qsTr("Are you sure you want to quit?")
         // For keyboard/gamepad navigation
-        onAccepted: Qt.quit()
+        onAccepted: {
+            forceCloseConfirmed = true
+            StreamSessionManager.stopAllStreams()
+            Qt.quit()
+        }
+    }
+
+    NavigableMessageDialog {
+        id: closeActiveStreamsDialog
+        standardButtons: Dialog.Yes | Dialog.No
+        text: qsTr("%1 active stream window(s) are currently running. Closing Moonlight will disconnect all of them. Quit anyway?").arg(StreamSessionManager.activeStreamCount)
+        onAccepted: {
+            forceCloseConfirmed = true
+            StreamSessionManager.stopAllStreams()
+            Qt.quit()
+        }
     }
 
     // HACK: This belongs in StreamSegue but keeping a dialog around after the parent

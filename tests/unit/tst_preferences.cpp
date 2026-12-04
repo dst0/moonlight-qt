@@ -299,6 +299,359 @@ private slots:
         QCOMPARE(StreamingPreferences::adaptiveRefinementThresholdFromPercent(99), 26);
     }
 
+    void separateStreamWindowDefaultsPersistenceAndConflicts()
+    {
+        QTemporaryDir profileDir;
+        QVERIFY(profileDir.isValid());
+        QCoreApplication::setOrganizationName(QStringLiteral("SdsUnitTest"));
+        QCoreApplication::setApplicationName(QStringLiteral("SeparateWindowPrefsTest"));
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profileDir.path());
+
+        StreamingPreferences* prefs = StreamingPreferences::get();
+        prefs->reload();
+
+        // Enabled by default
+        QVERIFY(prefs->separateStreamWindow);
+
+        // Compatible combinations: Windowed or Borderless stream + Windowed or Maximized GUI
+        prefs->windowMode = StreamingPreferences::WM_WINDOWED;
+        prefs->uiDisplayMode = StreamingPreferences::UI_WINDOWED;
+        QVERIFY(prefs->effectiveSeparateStreamWindow(true, false));
+
+        prefs->windowMode = StreamingPreferences::WM_FULLSCREEN_DESKTOP;
+        prefs->uiDisplayMode = StreamingPreferences::UI_MAXIMIZED;
+        QVERIFY(prefs->effectiveSeparateStreamWindow(true, false));
+
+        // Contradictions disable separate-window mode
+        prefs->windowMode = StreamingPreferences::WM_FULLSCREEN;
+        QVERIFY(!prefs->effectiveSeparateStreamWindow(true, false));
+
+        prefs->windowMode = StreamingPreferences::WM_FULLSCREEN_DESKTOP;
+        prefs->uiDisplayMode = StreamingPreferences::UI_FULLSCREEN;
+        QVERIFY(!prefs->effectiveSeparateStreamWindow(true, false));
+
+        prefs->uiDisplayMode = StreamingPreferences::UI_WINDOWED;
+        QVERIFY(!prefs->effectiveSeparateStreamWindow(false, false));
+        QVERIFY(!prefs->effectiveSeparateStreamWindow(true, true));
+
+        // Persistence
+        QSignalSpy separateSpy(prefs, &StreamingPreferences::separateStreamWindowChanged);
+        prefs->separateStreamWindow = false;
+        emit prefs->separateStreamWindowChanged();
+        QCOMPARE(separateSpy.count(), 1);
+        QVERIFY(!prefs->effectiveSeparateStreamWindow(true, false));
+        prefs->save();
+
+        prefs->separateStreamWindow = true;
+        prefs->reload();
+        QVERIFY(!prefs->separateStreamWindow);
+    }
+
+    void perHostDecoderCodecRendererHdrYuv444Overrides()
+    {
+        QTemporaryDir profileDir;
+        QVERIFY(profileDir.isValid());
+        QCoreApplication::setOrganizationName(QStringLiteral("SdsUnitTest"));
+        QCoreApplication::setApplicationName(QStringLiteral("PerHostVideoOverridesTest"));
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profileDir.path());
+
+        StreamingPreferences* prefs = StreamingPreferences::get();
+        prefs->reload();
+
+        prefs->videoDecoderSelection = StreamingPreferences::VDS_AUTO;
+        prefs->videoCodecConfig = StreamingPreferences::VCC_AUTO;
+        prefs->rendererSelection = StreamingPreferences::RS_AUTO;
+        prefs->losslessDecoderMode = StreamingPreferences::LDM_AUTO;
+        prefs->enableHdr = false;
+        prefs->enableYUV444 = false;
+
+        const QString fpA = QStringLiteral("fp_host_a");
+        const QString fpB = QStringLiteral("fp_host_b");
+
+        // Defaults fall back to -1 (Global Default)
+        QCOMPARE(prefs->videoDecoderOverrideState(fpA), -1);
+        QCOMPARE(prefs->videoCodecOverrideState(fpA), -1);
+        QCOMPARE(prefs->rendererOverrideState(fpA), -1);
+        QCOMPARE(prefs->losslessDecoderOverrideState(fpA), -1);
+        QCOMPARE(prefs->hdrOverrideState(fpA), -1);
+        QCOMPARE(prefs->yuv444OverrideState(fpA), -1);
+        QCOMPARE(prefs->videoDecoderForHost(fpA), StreamingPreferences::VDS_AUTO);
+        QCOMPARE(prefs->videoCodecForHost(fpA), StreamingPreferences::VCC_AUTO);
+        QCOMPARE(prefs->rendererForHost(fpA), StreamingPreferences::RS_AUTO);
+        QCOMPARE(prefs->losslessDecoderForHost(fpA), StreamingPreferences::LDM_AUTO);
+        QVERIFY(!prefs->hdrForHost(fpA));
+        QVERIFY(!prefs->yuv444ForHost(fpA));
+
+        // Configure Host A and Host B with distinct settings simultaneously
+        prefs->setVideoDecoderOverride(fpA, StreamingPreferences::VDS_FORCE_HARDWARE);
+        prefs->setVideoCodecOverride(fpA, StreamingPreferences::VCC_FORCE_HEVC);
+        prefs->setRendererOverride(fpA, StreamingPreferences::RS_METAL);
+        prefs->setLosslessDecoderOverride(fpA, StreamingPreferences::LDM_GPU);
+        prefs->setHdrOverride(fpA, 1);
+        prefs->setYuv444Override(fpA, 0);
+
+        prefs->setVideoDecoderOverride(fpB, StreamingPreferences::VDS_FORCE_SOFTWARE);
+        prefs->setVideoCodecOverride(fpB, StreamingPreferences::VCC_FORCE_AV1);
+        prefs->setRendererOverride(fpB, StreamingPreferences::RS_VULKAN);
+        prefs->setLosslessDecoderOverride(fpB, StreamingPreferences::LDM_CPU);
+        prefs->setHdrOverride(fpB, 0);
+        prefs->setYuv444Override(fpB, 1);
+
+        QCOMPARE(prefs->videoDecoderForHost(fpA), StreamingPreferences::VDS_FORCE_HARDWARE);
+        QCOMPARE(prefs->videoCodecForHost(fpA), StreamingPreferences::VCC_FORCE_HEVC);
+        QCOMPARE(prefs->rendererForHost(fpA), StreamingPreferences::RS_METAL);
+        QCOMPARE(prefs->losslessDecoderForHost(fpA), StreamingPreferences::LDM_GPU);
+        QVERIFY(prefs->hdrForHost(fpA));
+        QVERIFY(!prefs->yuv444ForHost(fpA));
+
+        QCOMPARE(prefs->videoDecoderForHost(fpB), StreamingPreferences::VDS_FORCE_SOFTWARE);
+        QCOMPARE(prefs->videoCodecForHost(fpB), StreamingPreferences::VCC_FORCE_AV1);
+        QCOMPARE(prefs->rendererForHost(fpB), StreamingPreferences::RS_VULKAN);
+        QCOMPARE(prefs->losslessDecoderForHost(fpB), StreamingPreferences::LDM_CPU);
+        QVERIFY(!prefs->hdrForHost(fpB));
+        QVERIFY(prefs->yuv444ForHost(fpB));
+
+        // Out-of-range enum overrides clamp safely to Auto
+        prefs->setVideoDecoderOverride(fpA, 999);
+        prefs->setVideoCodecOverride(fpA, StreamingPreferences::VCC_FORCE_HEVC_HDR_DEPRECATED);
+        prefs->setRendererOverride(fpA, 999);
+        prefs->setLosslessDecoderOverride(fpA, 999);
+        QCOMPARE(prefs->videoDecoderOverrideState(fpA), static_cast<int>(StreamingPreferences::VDS_AUTO));
+        QCOMPARE(prefs->videoCodecOverrideState(fpA), static_cast<int>(StreamingPreferences::VCC_AUTO));
+        QCOMPARE(prefs->rendererOverrideState(fpA), static_cast<int>(StreamingPreferences::RS_AUTO));
+        QCOMPARE(prefs->losslessDecoderOverrideState(fpA), static_cast<int>(StreamingPreferences::LDM_AUTO));
+
+        // Re-set valid values on Host A, persist, and reload
+        prefs->setVideoDecoderOverride(fpA, StreamingPreferences::VDS_FORCE_HARDWARE);
+        prefs->setVideoCodecOverride(fpA, StreamingPreferences::VCC_FORCE_H264);
+        prefs->setRendererOverride(fpA, StreamingPreferences::RS_AVSBDL);
+        prefs->setLosslessDecoderOverride(fpA, StreamingPreferences::LDM_GPU);
+        prefs->save();
+
+        prefs->hostVideoDecoderOverrides.clear();
+        prefs->hostVideoCodecOverrides.clear();
+        prefs->hostRendererOverrides.clear();
+        prefs->hostLosslessDecoderOverrides.clear();
+        prefs->hostHdrOverrides.clear();
+        prefs->hostYuv444Overrides.clear();
+        prefs->reload();
+
+        QCOMPARE(prefs->videoDecoderForHost(fpA), StreamingPreferences::VDS_FORCE_HARDWARE);
+        QCOMPARE(prefs->videoCodecForHost(fpA), StreamingPreferences::VCC_FORCE_H264);
+        QCOMPARE(prefs->rendererForHost(fpA), StreamingPreferences::RS_AVSBDL);
+        QCOMPARE(prefs->losslessDecoderForHost(fpA), StreamingPreferences::LDM_GPU);
+        QVERIFY(prefs->hdrForHost(fpA));
+        QVERIFY(!prefs->yuv444ForHost(fpA));
+
+        QCOMPARE(prefs->videoDecoderForHost(fpB), StreamingPreferences::VDS_FORCE_SOFTWARE);
+        QCOMPARE(prefs->videoCodecForHost(fpB), StreamingPreferences::VCC_FORCE_AV1);
+        QCOMPARE(prefs->rendererForHost(fpB), StreamingPreferences::RS_VULKAN);
+        QCOMPARE(prefs->losslessDecoderForHost(fpB), StreamingPreferences::LDM_CPU);
+        QVERIFY(!prefs->hdrForHost(fpB));
+        QVERIFY(prefs->yuv444ForHost(fpB));
+
+        // Clearing Host A leaves Host B untouched
+        QVERIFY(prefs->clearHostOverrides(fpA));
+        QCOMPARE(prefs->videoDecoderOverrideState(fpA), -1);
+        QCOMPARE(prefs->videoCodecOverrideState(fpA), -1);
+        QCOMPARE(prefs->rendererOverrideState(fpA), -1);
+        QCOMPARE(prefs->losslessDecoderOverrideState(fpA), -1);
+        QCOMPARE(prefs->hdrOverrideState(fpA), -1);
+        QCOMPARE(prefs->yuv444OverrideState(fpA), -1);
+
+        QCOMPARE(prefs->videoDecoderForHost(fpB), StreamingPreferences::VDS_FORCE_SOFTWARE);
+        QCOMPARE(prefs->videoCodecForHost(fpB), StreamingPreferences::VCC_FORCE_AV1);
+        QCOMPARE(prefs->rendererForHost(fpB), StreamingPreferences::RS_VULKAN);
+        QCOMPARE(prefs->losslessDecoderForHost(fpB), StreamingPreferences::LDM_CPU);
+        QVERIFY(!prefs->hdrForHost(fpB));
+        QVERIFY(prefs->yuv444ForHost(fpB));
+    }
+
+    void compositeModeMappersAndPrecedence()
+    {
+        QTemporaryDir profileDir;
+        QVERIFY(profileDir.isValid());
+        QCoreApplication::setOrganizationName(QStringLiteral("SdsUnitTest"));
+        QCoreApplication::setApplicationName(QStringLiteral("CompositeModesTest"));
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profileDir.path());
+
+        StreamingPreferences* prefs = StreamingPreferences::get();
+        prefs->reload();
+
+        // 1. Legacy conflicting flags resolve according to Session runtime precedence
+        prefs->enableLosslessMode = true;
+        prefs->enableHdr = true;
+        prefs->enableYUV444 = true;
+        QCOMPARE(prefs->videoMode(), StreamingPreferences::VM_LOSSLESS);
+
+        prefs->enableLosslessMode = false;
+        QCOMPARE(prefs->videoMode(), StreamingPreferences::VM_HDR_YUV444);
+
+        prefs->enableYUV444 = false;
+        QCOMPARE(prefs->videoMode(), StreamingPreferences::VM_HDR);
+
+        prefs->enableHdr = false;
+        prefs->enableYUV444 = true;
+        QCOMPARE(prefs->videoMode(), StreamingPreferences::VM_YUV444);
+
+        prefs->enableYUV444 = false;
+        QCOMPARE(prefs->videoMode(), StreamingPreferences::VM_STANDARD);
+
+        // 2. Global setVideoMode atomically clears mutually exclusive flags
+        struct VideoModeCase {
+            StreamingPreferences::VideoMode input;
+            StreamingPreferences::VideoMode expectedMode;
+            bool lossless;
+            bool hdr;
+            bool yuv444;
+        };
+        const VideoModeCase cases[] = {
+            { StreamingPreferences::VM_LOSSLESS,            StreamingPreferences::VM_LOSSLESS,   true,  false, false },
+            { StreamingPreferences::VM_HDR_YUV444,          StreamingPreferences::VM_HDR_YUV444, false, true,  true  },
+            { StreamingPreferences::VM_HDR,                 StreamingPreferences::VM_HDR,        false, true,  false },
+            { StreamingPreferences::VM_YUV444,              StreamingPreferences::VM_YUV444,     false, false, true  },
+            { StreamingPreferences::VM_ADAPTIVE_REFINEMENT, StreamingPreferences::VM_STANDARD,   false, false, false },
+            { StreamingPreferences::VM_STANDARD,            StreamingPreferences::VM_STANDARD,   false, false, false },
+        };
+        for (const auto& tc : cases) {
+            prefs->enableLosslessMode = true;
+            prefs->enableHdr = true;
+            prefs->enableYUV444 = true;
+            prefs->setVideoMode(tc.input);
+            QCOMPARE(prefs->videoMode(), tc.expectedMode);
+            QCOMPARE(prefs->enableLosslessMode, tc.lossless);
+            QCOMPARE(prefs->enableHdr, tc.hdr);
+            QCOMPARE(prefs->enableYUV444, tc.yuv444);
+        }
+
+        // 3. Per-host VideoMode overrides Global without leakage
+        const QString fpA = QStringLiteral("fp_composite_a");
+        const QString fpB = QStringLiteral("fp_composite_b");
+        const QString fpC = QStringLiteral("fp_composite_c");
+
+        prefs->setVideoMode(StreamingPreferences::VM_LOSSLESS);
+        QCOMPARE(prefs->videoModeOverrideState(fpB), -1);
+        QCOMPARE(prefs->effectiveVideoModeForHost(fpB), StreamingPreferences::VM_LOSSLESS);
+
+        // Host A explicitly forces Standard even while Global is Lossless
+        prefs->setVideoModeForHost(fpA, StreamingPreferences::VM_STANDARD);
+        QCOMPARE(prefs->videoModeOverrideState(fpA), static_cast<int>(StreamingPreferences::VM_STANDARD));
+        QCOMPARE(prefs->effectiveVideoModeForHost(fpA), StreamingPreferences::VM_STANDARD);
+        QVERIFY(!prefs->losslessModeForHost(fpA));
+        QVERIFY(!prefs->hdrForHost(fpA));
+        QVERIFY(!prefs->yuv444ForHost(fpA));
+        QVERIFY(!prefs->adaptiveRefinementForHost(fpA));
+
+        // Host C selects Adaptive Refinement (macOS per-PC mode) even while Global is Lossless
+        prefs->setVideoModeForHost(fpC, StreamingPreferences::VM_ADAPTIVE_REFINEMENT);
+        QCOMPARE(prefs->videoModeOverrideState(fpC), static_cast<int>(StreamingPreferences::VM_ADAPTIVE_REFINEMENT));
+        QCOMPARE(prefs->effectiveVideoModeForHost(fpC), StreamingPreferences::VM_ADAPTIVE_REFINEMENT);
+        QVERIFY(prefs->adaptiveRefinementForHost(fpC));
+        QVERIFY(!prefs->losslessModeForHost(fpC));
+        QVERIFY(!prefs->hdrForHost(fpC));
+        QVERIFY(!prefs->yuv444ForHost(fpC));
+
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->videoMode(), StreamingPreferences::VM_LOSSLESS);
+        QCOMPARE(prefs->effectiveVideoModeForHost(fpA), StreamingPreferences::VM_STANDARD);
+        QCOMPARE(prefs->videoModeOverrideState(fpB), -1);
+        QCOMPARE(prefs->effectiveVideoModeForHost(fpB), StreamingPreferences::VM_LOSSLESS);
+        QCOMPARE(prefs->effectiveVideoModeForHost(fpC), StreamingPreferences::VM_ADAPTIVE_REFINEMENT);
+
+        // Resetting Host A to -1 returns it to Global Default
+        prefs->setVideoModeForHost(fpA, -1);
+        QCOMPARE(prefs->videoModeOverrideState(fpA), -1);
+        QCOMPARE(prefs->effectiveVideoModeForHost(fpA), StreamingPreferences::VM_LOSSLESS);
+
+        // clearHostOverrides clears Host C cleanly
+        QVERIFY(prefs->clearHostOverrides(fpC));
+        QCOMPARE(prefs->videoModeOverrideState(fpC), -1);
+        QCOMPARE(prefs->effectiveVideoModeForHost(fpC), StreamingPreferences::VM_LOSSLESS);
+
+        // 4. VsyncMode transitions
+        prefs->setVsyncMode(StreamingPreferences::VSM_VSYNC_FRAME_PACING);
+        QCOMPARE(prefs->vsyncMode(), StreamingPreferences::VSM_VSYNC_FRAME_PACING);
+        QVERIFY(prefs->enableVsync);
+        QVERIFY(prefs->framePacing);
+
+        prefs->setVsyncMode(StreamingPreferences::VSM_VSYNC);
+        QCOMPARE(prefs->vsyncMode(), StreamingPreferences::VSM_VSYNC);
+        QVERIFY(prefs->enableVsync);
+        QVERIFY(!prefs->framePacing);
+
+        prefs->setVsyncMode(StreamingPreferences::VSM_OFF);
+        QCOMPARE(prefs->vsyncMode(), StreamingPreferences::VSM_OFF);
+        QVERIFY(!prefs->enableVsync);
+        QVERIFY(!prefs->framePacing);
+
+        // 5. HostResolutionMode (global + per-host)
+        prefs->setHostResolutionMode(StreamingPreferences::HRM_MATCH_REVERT);
+        QCOMPARE(prefs->hostResolutionMode(), StreamingPreferences::HRM_MATCH_REVERT);
+        QVERIFY(prefs->matchHostResolution);
+        QVERIFY(prefs->revertHostResolution);
+
+        QCOMPARE(prefs->hostResolutionModeOverrideState(fpA), -1);
+        prefs->setHostResolutionModeForHost(fpA, StreamingPreferences::HRM_OFF);
+        QCOMPARE(prefs->hostResolutionModeOverrideState(fpA), static_cast<int>(StreamingPreferences::HRM_OFF));
+        QVERIFY(!prefs->matchHostResolutionForHost(fpA));
+        QVERIFY(!prefs->effectiveRevertHostResolutionForHost(fpA));
+
+        prefs->setHostResolutionModeForHost(fpA, StreamingPreferences::HRM_MATCH_KEEP);
+        QCOMPARE(prefs->hostResolutionModeOverrideState(fpA), static_cast<int>(StreamingPreferences::HRM_MATCH_KEEP));
+        QVERIFY(prefs->matchHostResolutionForHost(fpA));
+        QVERIFY(!prefs->effectiveRevertHostResolutionForHost(fpA));
+
+        prefs->setHostResolutionModeForHost(fpA, -1);
+        QCOMPARE(prefs->hostResolutionModeOverrideState(fpA), -1);
+        QVERIFY(prefs->effectiveRevertHostResolutionForHost(fpA));
+
+        prefs->setHostResolutionMode(StreamingPreferences::HRM_OFF);
+        QCOMPARE(prefs->hostResolutionMode(), StreamingPreferences::HRM_OFF);
+        QVERIFY(!prefs->matchHostResolution);
+        QVERIFY(!prefs->revertHostResolution);
+
+        // 6. MicMode transitions
+        prefs->setMicMode(StreamingPreferences::MM_ON_ECHO_CANCEL);
+        QCOMPARE(prefs->micMode(), StreamingPreferences::MM_ON_ECHO_CANCEL);
+        QVERIFY(prefs->micPassthrough);
+        QVERIFY(prefs->micEchoCancellation);
+
+        prefs->setMicMode(StreamingPreferences::MM_ON_RAW);
+        QCOMPARE(prefs->micMode(), StreamingPreferences::MM_ON_RAW);
+        QVERIFY(prefs->micPassthrough);
+        QVERIFY(!prefs->micEchoCancellation);
+
+        prefs->setMicMode(StreamingPreferences::MM_OFF);
+        QCOMPARE(prefs->micMode(), StreamingPreferences::MM_OFF);
+        QVERIFY(!prefs->micPassthrough);
+
+        // 7. FileTransferMode transitions + persistence
+        prefs->setFileTransferMode(StreamingPreferences::FTM_AUTO_DOWNLOAD);
+        QCOMPARE(prefs->fileTransferMode(), StreamingPreferences::FTM_AUTO_DOWNLOAD);
+        QVERIFY(prefs->fileTransfer);
+        QVERIFY(prefs->autoDownloadOutbox);
+
+        prefs->setFileTransferMode(StreamingPreferences::FTM_MANUAL);
+        QCOMPARE(prefs->fileTransferMode(), StreamingPreferences::FTM_MANUAL);
+        QVERIFY(prefs->fileTransfer);
+        QVERIFY(!prefs->autoDownloadOutbox);
+
+        prefs->setFileTransferMode(StreamingPreferences::FTM_OFF);
+        QCOMPARE(prefs->fileTransferMode(), StreamingPreferences::FTM_OFF);
+        QVERIFY(!prefs->fileTransfer);
+
+        prefs->save();
+        prefs->reload();
+        QCOMPARE(prefs->vsyncMode(), StreamingPreferences::VSM_OFF);
+        QCOMPARE(prefs->hostResolutionMode(), StreamingPreferences::HRM_OFF);
+        QCOMPARE(prefs->micMode(), StreamingPreferences::MM_OFF);
+        QCOMPARE(prefs->fileTransferMode(), StreamingPreferences::FTM_OFF);
+    }
+
 private:
     QString m_OrigOrg;
     QString m_OrigApp;

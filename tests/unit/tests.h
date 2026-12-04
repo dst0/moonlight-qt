@@ -17,6 +17,7 @@ int runStartupHardeningTests(int argc, char** argv);
 // Child-process modes used by tst_startuphardening
 int runPluginPathProbe(const char* plantedDir, const char* bundlePlugins, const char* mode);
 int runOpenSslProbe(const char* cnf, bool policy, const char* extraLib);
+int runStreamSessionManagerTests(int argc, char** argv);
 int runPacked444Tests(int argc, char** argv);
 int runAdaptiveRefinementTests(int argc, char** argv);
 int runLosslessCodecTests(int argc, char** argv);

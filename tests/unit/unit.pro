@@ -39,6 +39,7 @@ SOURCES += \
     tst_preferences.cpp \
     tst_qmlsafety.cpp \
     tst_startuphardening.cpp \
+    tst_streamsessionmanager.cpp \
     test_adaptiverefinement.cpp \
     test_connectionframestats.cpp \
     test_lossless_codec.cpp \
@@ -53,6 +54,8 @@ SOURCES += \
     $$APP_DIR/backend/wakeplan.cpp \
     $$APP_DIR/backend/identitymanager.cpp \
     $$APP_DIR/gui/qmlnetworkpolicy.cpp \
+    $$APP_DIR/backend/processmetrics.cpp \
+    $$APP_DIR/backend/streamsessionmanager.cpp \
     $$APP_DIR/settings/streamingpreferences.cpp \
     $$APP_DIR/path.cpp \
     $$APP_DIR/startuphardening.cpp \
@@ -71,6 +74,8 @@ HEADERS += \
     $$APP_DIR/backend/nvcomputer.h \
     $$APP_DIR/backend/nvhttp.h \
     $$APP_DIR/gui/qmlnetworkpolicy.h \
+    $$APP_DIR/backend/processmetrics.h \
+    $$APP_DIR/backend/streamsessionmanager.h \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
     $$APP_DIR/streaming/video/adaptiverefinement.h \
@@ -88,6 +93,7 @@ macx {
         test_metal_refinement.h \
         test_metal_ycocgr.h \
         $$APP_DIR/streaming/streamutils.h \
+        $$APP_DIR/streaming/video/clientgpumetrics.h \
         $$APP_DIR/streaming/video/lossless_metal.h \
         $$APP_DIR/streaming/video/lossless_render_slots.h \
         $$APP_DIR/streaming/video/lossless_renderer.h \
@@ -99,6 +105,7 @@ macx {
         test_metal_ycocgr.mm \
         $$APP_DIR/backend/keychain_mac.cpp \
         $$APP_DIR/streaming/streamutils.cpp \
+        $$APP_DIR/streaming/video/clientgpumetrics.cpp \
         $$APP_DIR/streaming/video/lossless_metal.mm \
         $$APP_DIR/streaming/video/overlaymanager.cpp
     LIBS += -framework Security -framework CoreFoundation -framework Metal -framework Foundation -framework Cocoa -framework QuartzCore -framework CoreGraphics

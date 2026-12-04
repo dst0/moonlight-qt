@@ -1,44 +1,19 @@
 import QtQuick 2.9
-import QtQuick.Controls 2.2
-import QtQuick.Controls.Material 2.2
+import QtQuick.Controls 2.5
 
 import SdlGamepadKeyNavigation 1.0
 import SystemProperties 1.0
 
 // https://stackoverflow.com/questions/45029968/how-do-i-set-the-combobox-width-to-fit-the-largest-item
 ComboBox {
-    id: control
-
+    id: combo
     property int textWidth
     property int desiredWidth : leftPadding + textWidth + indicator.width + rightPadding
     property int maximumWidth : parent.width
+    property string enabledRole: ""
+    property int lastEnabledIndex: 0
 
     implicitWidth: desiredWidth < maximumWidth ? desiredWidth : maximumWidth
-
-    // Items can be host-supplied (GPU adapter names). The style's MenuItem label renders
-    // AutoText, so markup in a name would be parsed (and "<img src=x>" crashes Qt Quick). This is
-    // the Material default delegate with a plain-text label. The closed combo box shows
-    // displayText in a TextField, which never interprets markup.
-    delegate: MenuItem {
-        id: plainTextItem
-        required property var model
-        required property int index
-
-        width: ListView.view ? ListView.view.width : implicitWidth
-        text: model[control.textRole]
-        Material.foreground: control.currentIndex === index ? ListView.view.contentItem.Material.accent : ListView.view.contentItem.Material.foreground
-        highlighted: control.highlightedIndex === index
-        hoverEnabled: control.hoverEnabled
-
-        contentItem: Text {
-            text: plainTextItem.text
-            textFormat: Text.PlainText
-            font: plainTextItem.font
-            color: plainTextItem.enabled ? plainTextItem.Material.foreground : plainTextItem.Material.hintTextColor
-            elide: Text.ElideRight
-            verticalAlignment: Text.AlignVCenter
-        }
-    }
 
     TextMetrics {
         id: popupMetrics
@@ -46,6 +21,48 @@ ComboBox {
 
     TextMetrics {
         id: textMetrics
+    }
+
+    function itemDataAt(idx) {
+        if (!model || idx < 0 || idx >= count) {
+            return null
+        }
+        if (typeof model.get === "function") {
+            return model.get(idx)
+        }
+        if (model.length !== undefined) {
+            return model[idx]
+        }
+        return null
+    }
+
+    function isIndexEnabled(idx) {
+        if (idx < 0 || idx >= count) {
+            return false
+        }
+        if (enabledRole === "") {
+            return true
+        }
+        var item = itemDataAt(idx)
+        if (item !== null && item !== undefined && typeof item === "object" && item[enabledRole] !== undefined) {
+            return !!item[enabledRole]
+        }
+        return true
+    }
+
+    function stepEnabled(delta) {
+        if (count <= 0) {
+            return
+        }
+        var idx = currentIndex + delta
+        while (idx >= 0 && idx < count) {
+            if (isIndexEnabled(idx)) {
+                currentIndex = idx
+                activated(idx)
+                return
+            }
+            idx += delta
+        }
     }
 
     function recalculateWidth() {
@@ -60,9 +77,56 @@ ComboBox {
         }
     }
 
+    // Items can be host-supplied (GPU adapter names). A Label renders AutoText, so markup in a
+    // name would be parsed (and "<img src=x>" crashes Qt Quick); the item label is plain text.
+    // The closed combo box shows displayText in a TextField, which never interprets markup.
+    delegate: ItemDelegate {
+        id: comboItemDelegate
+        width: combo.popup.width
+        text: combo.textAt(index)
+        font: combo.font
+        highlighted: combo.highlightedIndex === index
+        enabled: combo.isIndexEnabled(index)
+        opacity: enabled ? 1.0 : 0.45
+
+        contentItem: Label {
+            text: comboItemDelegate.text
+            textFormat: Text.PlainText
+            font: comboItemDelegate.font
+            color: !comboItemDelegate.enabled
+                   ? ((typeof window !== "undefined" && window.theme) ? window.theme.textSecondary : "#888888")
+                   : (comboItemDelegate.highlighted && typeof window !== "undefined" && window.theme
+                      ? window.theme.accent
+                      : ((typeof window !== "undefined" && window.theme) ? window.theme.textPrimary : "#1f2328"))
+            elide: Text.ElideRight
+            verticalAlignment: Text.AlignVCenter
+        }
+
+        background: Rectangle {
+            implicitHeight: 34
+            color: comboItemDelegate.highlighted && comboItemDelegate.enabled && typeof window !== "undefined" && window.theme
+                   ? window.theme.bgHover
+                   : "transparent"
+        }
+    }
+
+    onCurrentIndexChanged: {
+        if (currentIndex >= 0 && isIndexEnabled(currentIndex)) {
+            lastEnabledIndex = currentIndex
+        }
+    }
+
     // We call this every time the options change (and init)
     // so we can adjust the combo box width here too
-    onActivated: recalculateWidth()
+    onActivated: function(idx) {
+        var targetIdx = (idx !== undefined) ? idx : currentIndex
+        if (!isIndexEnabled(targetIdx)) {
+            currentIndex = lastEnabledIndex
+            return
+        }
+        lastEnabledIndex = targetIdx
+        recalculateWidth()
+    }
 
     popup.onAboutToShow: {
         // Switch to normal navigation for combo boxes
@@ -92,10 +156,28 @@ ComboBox {
     }
 
     Keys.onLeftPressed: {
-        decrementCurrentIndex()
+        stepEnabled(-1)
     }
 
     Keys.onRightPressed: {
-        incrementCurrentIndex()
+        stepEnabled(1)
+    }
+
+    Keys.onUpPressed: function(event) {
+        if (!popup.visible) {
+            stepEnabled(-1)
+            event.accepted = true
+        } else {
+            event.accepted = false
+        }
+    }
+
+    Keys.onDownPressed: function(event) {
+        if (!popup.visible) {
+            stepEnabled(1)
+            event.accepted = true
+        } else {
+            event.accepted = false
+        }
     }
 }

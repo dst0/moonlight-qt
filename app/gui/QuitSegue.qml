@@ -3,12 +3,16 @@ import QtQuick.Controls 2.2
 
 import ComputerManager 1.0
 import Session 1.0
+import StreamSessionManager 1.0
 
 Item {
     property string appName
     property var quitRunningAppFn
     property Session nextSession : null
     property string nextAppName : ""
+    property bool nextLaunchSeparateWindow : false
+    property string nextComputerUuid : ""
+    property string nextComputerName : ""
 
     property string stageText : qsTr("Quitting %1...").arg(appName)
 
@@ -22,7 +26,11 @@ Item {
         }
 
         // If we're supposed to launch another game after this, do so now
-        if (error === undefined && nextSession !== null) {
+        if (error === undefined && nextLaunchSeparateWindow) {
+            StreamSessionManager.launchStream(nextComputerUuid, nextComputerName, nextAppName)
+            stackView.pop()
+        }
+        else if (error === undefined && nextSession !== null) {
             var component = Qt.createComponent("StreamSegue.qml")
             var segue = component.createObject(stackView, {"appName": nextAppName, "session": nextSession})
             stackView.replace(segue)

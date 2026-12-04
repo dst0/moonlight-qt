@@ -235,7 +235,11 @@ bool renderPackedShaderOnGpu(const std::vector<uint16_t>& lumaPlane,
         return false;
     }
 
+#if defined(__x86_64__)
     const MTLStorageMode storageMode = device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+#else
+    const MTLStorageMode storageMode = MTLStorageModeShared;
+#endif
 
     MTLTextureDescriptor* lumDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Unorm
                                                                                        width:layout.encW
@@ -271,9 +275,13 @@ bool renderPackedShaderOnGpu(const std::vector<uint16_t>& lumaPlane,
         { {  1.0f, -1.0f, 0.0f, 1.0f }, { 1.0f, 1.0f } },
         { {  1.0f,  1.0f, 0.0f, 1.0f }, { 1.0f, 0.0f } },
     };
+#if defined(__x86_64__)
     const MTLResourceOptions bufOpts = device.hasUnifiedMemory
         ? MTLResourceStorageModeShared
         : MTLResourceStorageModeManaged;
+#else
+    const MTLResourceOptions bufOpts = MTLResourceStorageModeShared;
+#endif
     id<MTLBuffer> vbuf = [[device newBufferWithBytes:verts length:sizeof(verts) options:bufOpts] autorelease];
 
     Packed444ParamsGpu params{};
@@ -302,11 +310,13 @@ bool renderPackedShaderOnGpu(const std::vector<uint16_t>& lumaPlane,
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
 
+#if defined(__x86_64__)
     if (storageMode == MTLStorageModeManaged) {
         id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
         [blit synchronizeResource:rtTex];
         [blit endEncoding];
     }
+#endif
 
     [cmd commit];
     [cmd waitUntilCompleted];

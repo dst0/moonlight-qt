@@ -26,7 +26,8 @@ class ComputerModel : public QAbstractListModel
         SupportsAdaptiveTileRefinementRole,
         AdaptiveTileRefinementEnabledRole,
         SupportsHostEncoderRole,
-        SupportsLosslessVideoRole
+        SupportsLosslessVideoRole,
+        UuidRole
     };
 
 public:

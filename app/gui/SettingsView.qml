@@ -667,111 +667,559 @@ Flickable {
                     }
                 }
 
-                CheckBox {
-                    id: matchHostResolutionCheck
-                    hoverEnabled: true
+                Label {
                     width: parent.width
-                    text: qsTr("Match host resolution while streaming")
+                    text: qsTr("Host resolution matching")
                     font.pointSize: 12
-                    checked: StreamingPreferences.matchHostResolution
-                    onCheckedChanged: {
-                        if (StreamingPreferences.matchHostResolution !== checked) {
-                            StreamingPreferences.matchHostResolution = checked
-                        }
-                        if (!checked) {
-                            if (StreamingPreferences.revertHostResolution) {
-                                StreamingPreferences.revertHostResolution = false
+                    wrapMode: Text.Wrap
+                }
+
+                AutoResizingComboBox {
+                    id: hostResolutionModeComboBox
+                    textRole: "text"
+                    hoverEnabled: true
+
+                    function buildModel() {
+                        return [
+                            { text: qsTr("Off (Keep host resolution)"), val: StreamingPreferences.HRM_OFF },
+                            { text: qsTr("Match while streaming (Keep after)"), val: StreamingPreferences.HRM_MATCH_KEEP },
+                            { text: qsTr("Match & revert on disconnect"), val: StreamingPreferences.HRM_MATCH_REVERT }
+                        ]
+                    }
+
+                    function syncIndex() {
+                        var current = StreamingPreferences.hostResolutionMode()
+                        for (var i = 0; i < model.length; i++) {
+                            if (model[i].val === current) {
+                                currentIndex = i
+                                recalculateWidth()
+                                return
                             }
-                            revertHostResolutionCheck.checked = false
                         }
+                        currentIndex = 0
+                        recalculateWidth()
+                    }
+
+                    function reinitialize() {
+                        model = buildModel()
+                        syncIndex()
+                    }
+
+                    Component.onCompleted: {
+                        reinitialize()
+                        languageChanged.connect(reinitialize)
+                    }
+
+                    onActivated: {
+                        StreamingPreferences.setHostResolutionMode(model[currentIndex].val)
                     }
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
                     ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Switches the host desktop resolution and refresh rate to match your Moonlight stream resolution on launch (when supported by Sunshine).")
+                    ToolTip.text: qsTr("Optionally switches the host desktop resolution and refresh rate to match your stream on launch, and optionally restores it on disconnect (when supported by Sunshine).")
                 }
 
-                CheckBox {
-                    id: revertHostResolutionCheck
-                    x: 20
+                RowLayout {
+                    width: parent.width
+                    spacing: 6
+
+                    Label {
+                        text: qsTr("Video mode")
+                        font.pointSize: 12
+                        wrapMode: Text.Wrap
+                    }
+
+                    Rectangle {
+                        id: adaptiveHintButton
+                        visible: SystemProperties.isDarwin
+                        Layout.alignment: Qt.AlignVCenter
+                        width: 18
+                        height: 18
+                        radius: 9
+                        color: adaptiveHintMouse.containsMouse || pinned ? window.theme.accentHoverBg : "transparent"
+                        border.width: 1
+                        border.color: adaptiveHintMouse.containsMouse || pinned ? window.theme.accent : window.theme.textSecondary
+
+                        property bool pinned: false
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: "i"
+                            color: adaptiveHintMouse.containsMouse || adaptiveHintButton.pinned ? window.theme.accent : window.theme.textSecondary
+                            font.bold: true
+                            font.pointSize: 9
+                        }
+
+                        Timer {
+                            id: adaptiveHintHoverTimer
+                            interval: 150
+                            onTriggered: {
+                                if (adaptiveHintMouse.containsMouse && !adaptiveHintToolTip.opened) {
+                                    adaptiveHintToolTip.open()
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            id: adaptiveHintMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onEntered: {
+                                if (!adaptiveHintButton.pinned) {
+                                    adaptiveHintHoverTimer.restart()
+                                }
+                            }
+                            onExited: {
+                                adaptiveHintHoverTimer.stop()
+                                if (!adaptiveHintButton.pinned) {
+                                    adaptiveHintToolTip.close()
+                                }
+                            }
+                            onClicked: {
+                                adaptiveHintHoverTimer.stop()
+                                if (adaptiveHintButton.pinned) {
+                                    adaptiveHintButton.pinned = false
+                                    adaptiveHintToolTip.close()
+                                } else {
+                                    adaptiveHintButton.pinned = true
+                                    adaptiveHintToolTip.open()
+                                }
+                            }
+                        }
+
+                        Text {
+                            id: adaptiveHintTextHelper
+                            visible: false
+                            font: adaptiveHintToolTip.font
+                            textFormat: Text.PlainText
+                            text: adaptiveHintToolTip.text
+                        }
+
+                        StyledToolTip {
+                            id: adaptiveHintToolTip
+                            parent: adaptiveHintButton
+                            timeout: -1
+                            closePolicy: adaptiveHintButton.pinned
+                                         ? (Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent)
+                                         : Popup.NoAutoClose
+                            contentWidth: Math.min(adaptiveHintTextHelper.width, 380)
+                            text: qsTr("For fast 4:2:0 motion with lossless RGB text in IDEs/desktops, select \"Adaptive Lossless Text\" per PC: click the gear icon on a paired PC card (or Right-Click -> PC Settings...) before connecting.")
+                            onClosed: adaptiveHintButton.pinned = false
+                        }
+                    }
+
+                    Item {
+                        Layout.fillWidth: true
+                    }
+                }
+
+                AutoResizingComboBox {
+                    id: videoModeComboBox
+                    textRole: "text"
+                    enabledRole: "itemEnabled"
                     hoverEnabled: true
-                    width: parent.width - 20
-                    enabled: StreamingPreferences.matchHostResolution
-                    text: qsTr("Revert host resolution when stream ends")
-                    font.pointSize: 12
-                    checked: StreamingPreferences.matchHostResolution && StreamingPreferences.revertHostResolution
-                    onCheckedChanged: {
-                        if (StreamingPreferences.matchHostResolution &&
-                                StreamingPreferences.revertHostResolution !== checked) {
-                            StreamingPreferences.revertHostResolution = checked
-                        }
+
+                    function buildModel() {
+                        var hdrSupported = SystemProperties.supportsHdr
+                        var curMode = StreamingPreferences.videoMode()
+                        return [
+                            { text: qsTr("Standard (YUV 4:2:0 SDR)"), val: StreamingPreferences.VM_STANDARD, itemEnabled: true },
+                            { text: qsTr("YUV 4:4:4 (Sharp Text / Desktop)"), val: StreamingPreferences.VM_YUV444, itemEnabled: true },
+                            {
+                                text: hdrSupported ? qsTr("HDR (10-bit)") : qsTr("HDR (10-bit — Unsupported on this PC)"),
+                                val: StreamingPreferences.VM_HDR,
+                                itemEnabled: hdrSupported || curMode === StreamingPreferences.VM_HDR
+                            },
+                            {
+                                text: hdrSupported ? qsTr("HDR + YUV 4:4:4 (10-bit Native)") : qsTr("HDR + YUV 4:4:4 (Unsupported on this PC)"),
+                                val: StreamingPreferences.VM_HDR_YUV444,
+                                itemEnabled: hdrSupported || curMode === StreamingPreferences.VM_HDR_YUV444
+                            },
+                            { text: qsTr("Bit-Exact Lossless (RGB24 — SDLL v1)"), val: StreamingPreferences.VM_LOSSLESS, itemEnabled: true }
+                        ]
                     }
 
-                    ToolTip.delay: 1000
-                    ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Restores the host desktop to its original resolution when the stream disconnects. Leaving this unchecked keeps the stream resolution on the host.")
-                }
-
-                Label {
-                    width: parent.width
-                    id: bitrateTitle
-                    text: qsTr("Video bitrate:")
-                    font.pointSize: 12
-                    wrapMode: Text.Wrap
-                }
-
-                Label {
-                    width: parent.width
-                    id: bitrateDesc
-                    text: qsTr("Lower the bitrate on slower connections. Raise the bitrate to increase image quality.")
-                    font.pointSize: 9
-                    wrapMode: Text.Wrap
-                }
-
-                Row {
-                    width: parent.width
-                    spacing: 5
-
-                    Slider {
-                        id: slider
-
-                        value: StreamingPreferences.bitrateKbps
-
-                        stepSize: 500
-                        from : 500
-                        to: StreamingPreferences.unlockBitrate ? 500000 : 150000
-
-                        snapMode: "SnapOnRelease"
-                        width: Math.min(bitrateDesc.implicitWidth, parent.width - (resetBitrateButton.visible ? resetBitrateButton.width + parent.spacing : 0))
-
-                        onValueChanged: {
-                            bitrateTitle.text = qsTr("Video bitrate: %1 Mbps").arg(value / 1000.0)
-                            StreamingPreferences.bitrateKbps = value
+                    function syncIndex() {
+                        var current = StreamingPreferences.videoMode()
+                        for (var i = 0; i < model.length; i++) {
+                            if (model[i].val === current) {
+                                currentIndex = i
+                                recalculateWidth()
+                                return
+                            }
                         }
-
-                        onMoved: {
-                            StreamingPreferences.autoAdjustBitrate = false
-                        }
-
-                        Component.onCompleted: {
-                            // Refresh the text after translations change
-                            languageChanged.connect(valueChanged)
-                        }
+                        currentIndex = 0
+                        recalculateWidth()
                     }
 
-                    Button {
-                        id: resetBitrateButton
-                        text: qsTr("Use Default (%1 Mbps)").arg(StreamingPreferences.getDefaultBitrate(StreamingPreferences.width, StreamingPreferences.height, StreamingPreferences.fps, StreamingPreferences.enableYUV444) / 1000.0)
-                        visible: StreamingPreferences.bitrateKbps !== StreamingPreferences.getDefaultBitrate(StreamingPreferences.width, StreamingPreferences.height, StreamingPreferences.fps, StreamingPreferences.enableYUV444)
+                    function reinitialize() {
+                        model = buildModel()
+                        syncIndex()
+                    }
+
+                    Component.onCompleted: {
+                        reinitialize()
+                        languageChanged.connect(reinitialize)
+                    }
+
+                    Connections {
+                        target: StreamingPreferences
+                        function onEnableLosslessModeChanged() { videoModeComboBox.syncIndex() }
+                        function onEnableHdrChanged() { videoModeComboBox.syncIndex() }
+                        function onEnableYUV444Changed() { videoModeComboBox.syncIndex() }
+                    }
+
+                    onActivated: {
+                        var prevYuv444 = StreamingPreferences.enableYUV444
+                        StreamingPreferences.setVideoMode(model[currentIndex].val)
+                        if (StreamingPreferences.enableYUV444 !== prevYuv444 && StreamingPreferences.autoAdjustBitrate) {
+                            StreamingPreferences.bitrateKbps = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width,
+                                                                                                      StreamingPreferences.height,
+                                                                                                      StreamingPreferences.fps,
+                                                                                                      StreamingPreferences.enableYUV444)
+                            slider.value = StreamingPreferences.bitrateKbps
+                        }
+                    }
+                }
+
+                InlineNoticeBanner {
+                    id: videoModeBanner
+                    width: parent.width
+
+                    readonly property bool isLossless: StreamingPreferences.enableLosslessMode
+                    readonly property bool isHdr: !isLossless && StreamingPreferences.enableHdr
+                    readonly property bool isYuv444: !isLossless && StreamingPreferences.enableYUV444
+                    readonly property bool h264HdrConflict: isHdr && StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_H264
+                    readonly property bool badCodecForPacked444: isYuv444 && !isHdr &&
+                                                                 (StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_H264 ||
+                                                                  StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_AV1)
+                    readonly property bool badRendererForPacked444: isYuv444 && !isHdr && SystemProperties.isDarwin &&
+                                                                    StreamingPreferences.rendererSelection !== StreamingPreferences.RS_AUTO &&
+                                                                    StreamingPreferences.rendererSelection !== StreamingPreferences.RS_METAL
+                    readonly property int packedTileW: Math.floor((StreamingPreferences.width + 63) / 64) * 64
+                    readonly property int packedHalfW: Math.floor((Math.floor((StreamingPreferences.width + 1) / 2) + 63) / 64) * 64
+                    readonly property int packedTileH: Math.floor((StreamingPreferences.height + 63) / 64) * 64
+                    readonly property bool packedResTooSmall: isYuv444 && !isHdr && (StreamingPreferences.width < 64 || StreamingPreferences.height < 64)
+                    readonly property bool packedResExceeds4K: isYuv444 && !isHdr && ((packedTileW + packedHalfW) > 8192 || (2 * packedTileH) > 4352)
+                    readonly property bool hasWarning: h264HdrConflict || badCodecForPacked444 || badRendererForPacked444 || packedResTooSmall || packedResExceeds4K
+
+                    severity: hasWarning ? "warning" : (isLossless || isHdr || isYuv444 ? "info" : "muted")
+                    text: {
+                        if (isLossless) {
+                            return qsTr("Streams pixel-for-pixel exact 8-bit RGB24 frames with per-frame hash verification (best over wired LAN). Bypasses HDR, YUV 4:4:4, lossy codec/decoder, and bitrate settings.")
+                        }
+                        if (h264HdrConflict) {
+                            return qsTr("Conflict: H.264 does not support 10-bit HDR streaming. Switch Video codec to Automatic, HEVC, or AV1.")
+                        }
+                        if (hasWarning) {
+                            var warnings = []
+                            if (badCodecForPacked444) {
+                                warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or HEVC codec; forcing H.264/AV1 falls back to 4:2:0 on hosts without native 4:4:4."))
+                            }
+                            if (badRendererForPacked444) {
+                                warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or Metal renderer on macOS; Vulkan/AVSampleBufferDisplayLayer falls back to 4:2:0 on hosts without native 4:4:4."))
+                            }
+                            if (packedResTooSmall) {
+                                warnings.push(qsTr("Selected resolution is below the 64x64 minimum for packed hardware 4:4:4."))
+                            } else if (packedResExceeds4K) {
+                                warnings.push(qsTr("Selected resolution exceeds the default 4K (3840x2160) limit for packed hardware 4:4:4 on hosts without native 4:4:4."))
+                            }
+                            return warnings.join("\n")
+                        }
+                        if (isHdr && isYuv444) {
+                            return qsTr("10-bit HDR + YUV 4:4:4 requires a host with native 10-bit 4:4:4 support. Packed hardware 4:4:4 cannot be combined with HDR and falls back to 10-bit HDR 4:2:0.")
+                        }
+                        if (isHdr) {
+                            return qsTr("The stream will be 10-bit HDR-capable, though some games require an HDR monitor on the host PC.")
+                        }
+                        if (isYuv444) {
+                            return SystemProperties.isDarwin
+                                ? qsTr("Uses native 4:4:4 when the host supports it, or packed 10-bit HEVC YCoCg-R 4:4:4 via Metal on compatible hosts (4:2:0 fallback on legacy hosts).")
+                                : qsTr("Uses native 4:4:4 when the host supports it (falls back to 4:2:0 on unsupported hosts).")
+                        }
+                        return qsTr("Fastest 4:2:0 SDR streaming with lowest latency and bandwidth.")
+                    }
+                    actionText: {
+                        if (h264HdrConflict || badCodecForPacked444) {
+                            return qsTr("Switch codec to Automatic")
+                        }
+                        if (badRendererForPacked444) {
+                            return qsTr("Switch renderer to Automatic")
+                        }
+                        return ""
+                    }
+                    secondaryActionText: (badCodecForPacked444 && badRendererForPacked444)
+                                         ? qsTr("Switch renderer to Automatic")
+                                         : ""
+                    onActionTriggered: {
+                        if (h264HdrConflict || badCodecForPacked444) {
+                            StreamingPreferences.videoCodecConfig = StreamingPreferences.VCC_AUTO
+                        } else if (badRendererForPacked444) {
+                            StreamingPreferences.rendererSelection = StreamingPreferences.RS_AUTO
+                        }
+                    }
+                    onSecondaryActionTriggered: {
+                        StreamingPreferences.rendererSelection = StreamingPreferences.RS_AUTO
+                    }
+                }
+
+                Rectangle {
+                    id: losslessDisclosureHeader
+                    width: parent.width
+                    height: losslessDisclosureLabel.implicitHeight + 8
+                    visible: !StreamingPreferences.enableLosslessMode
+                    focus: true
+                    activeFocusOnTab: true
+                    radius: 4
+                    color: activeFocus ? window.theme.bgHover : "transparent"
+                    border.width: activeFocus ? 1 : 0
+                    border.color: window.theme.accent
+
+                    property bool expanded: false
+
+                    Label {
+                        id: losslessDisclosureLabel
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: parent.left
+                        anchors.leftMargin: 4
+                        text: (losslessDisclosureHeader.expanded ? "▾ " : "▸ ") + qsTr("Lossless defaults for per-PC overrides")
+                        font.pointSize: 10
+                        color: window.theme.accent
+                    }
+
+                    Keys.onSpacePressed: expanded = !expanded
+                    Keys.onReturnPressed: expanded = !expanded
+                    Keys.onEnterPressed: expanded = !expanded
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            var defaultBitrate = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width, StreamingPreferences.height, StreamingPreferences.fps, StreamingPreferences.enableYUV444)
-                            StreamingPreferences.bitrateKbps = defaultBitrate
-                            StreamingPreferences.autoAdjustBitrate = true
-                            slider.value = defaultBitrate
+                            losslessDisclosureHeader.forceActiveFocus(Qt.MouseFocusReason)
+                            losslessDisclosureHeader.expanded = !losslessDisclosureHeader.expanded
                         }
                     }
+                }
+
+                Rectangle {
+                    id: losslessPipelinePanel
+                    width: parent.width
+                    visible: StreamingPreferences.enableLosslessMode || losslessDisclosureHeader.expanded
+                    implicitHeight: losslessPipelineColumn.implicitHeight + 14
+                    radius: 6
+                    color: window.theme.isDark ? "#1d2128" : "#f6f8fa"
+                    border.width: 1
+                    border.color: window.theme.border
+
+                    Column {
+                        id: losslessPipelineColumn
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 8
+                        spacing: 6
+
+                        RowLayout {
+                            width: parent.width
+                            spacing: 10
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Client lossless decoder & renderer")
+                                font.pointSize: 11
+                                wrapMode: Text.Wrap
+                            }
+
+                            AutoResizingComboBox {
+                                id: losslessDecoderCombo
+                                model: ListModel {
+                                    id: losslessDecoderListModel
+                                    ListElement { text: qsTr("Automatic (GPU Compute / CPU)"); val: StreamingPreferences.LDM_AUTO }
+                                    ListElement { text: qsTr("GPU Compute (Metal / D3D11 / Vulkan)"); val: StreamingPreferences.LDM_GPU }
+                                    ListElement { text: qsTr("CPU SIMD (Software + SDL/Native)"); val: StreamingPreferences.LDM_CPU }
+                                }
+                                textRole: "text"
+                                function reinitialize() {
+                                    var saved = StreamingPreferences.losslessDecoderMode
+                                    currentIndex = 0
+                                    for (var i = 0; i < losslessDecoderListModel.count; i++) {
+                                        if (losslessDecoderListModel.get(i).val === saved) {
+                                            currentIndex = i
+                                            break
+                                        }
+                                    }
+                                    recalculateWidth()
+                                }
+                                Component.onCompleted: {
+                                    reinitialize()
+                                    languageChanged.connect(reinitialize)
+                                }
+                                onActivated: {
+                                    StreamingPreferences.losslessDecoderMode = losslessDecoderListModel.get(currentIndex).val
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            width: parent.width
+                            spacing: 10
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Per-frame bit-exact hash verification")
+                                font.pointSize: 11
+                                wrapMode: Text.Wrap
+                            }
+
+                            AutoResizingComboBox {
+                                id: losslessHashCombo
+                                model: ListModel {
+                                    id: losslessHashListModel
+                                    ListElement { text: qsTr("CRC32C (Hardware Accelerated)"); val: StreamingPreferences.LHM_CRC32C }
+                                    ListElement { text: qsTr("BLAKE3-256 (Cryptographic)"); val: StreamingPreferences.LHM_BLAKE3 }
+                                    ListElement { text: qsTr("Off"); val: StreamingPreferences.LHM_OFF }
+                                }
+                                textRole: "text"
+                                function reinitialize() {
+                                    var saved = StreamingPreferences.losslessHashMode
+                                    currentIndex = 0
+                                    for (var i = 0; i < losslessHashListModel.count; i++) {
+                                        if (losslessHashListModel.get(i).val === saved) {
+                                            currentIndex = i
+                                            break
+                                        }
+                                    }
+                                    recalculateWidth()
+                                }
+                                Component.onCompleted: {
+                                    reinitialize()
+                                    languageChanged.connect(reinitialize)
+                                }
+                                onActivated: {
+                                    StreamingPreferences.losslessHashMode = losslessHashListModel.get(currentIndex).val
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            width: parent.width
+                            spacing: 10
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Host lossless encoder")
+                                font.pointSize: 11
+                                wrapMode: Text.Wrap
+                            }
+
+                            AutoResizingComboBox {
+                                id: losslessHostEncCombo
+                                model: ListModel {
+                                    id: losslessHostEncListModel
+                                    ListElement { text: qsTr("Automatic (GPU Compute / CPU)"); val: StreamingPreferences.LHEM_AUTO }
+                                    ListElement { text: qsTr("GPU Compute"); val: StreamingPreferences.LHEM_GPU }
+                                    ListElement { text: qsTr("CPU SIMD"); val: StreamingPreferences.LHEM_CPU }
+                                }
+                                textRole: "text"
+                                function reinitialize() {
+                                    var saved = StreamingPreferences.losslessHostEncoderMode
+                                    currentIndex = 0
+                                    for (var i = 0; i < losslessHostEncListModel.count; i++) {
+                                        if (losslessHostEncListModel.get(i).val === saved) {
+                                            currentIndex = i
+                                            break
+                                        }
+                                    }
+                                    recalculateWidth()
+                                }
+                                Component.onCompleted: {
+                                    reinitialize()
+                                    languageChanged.connect(reinitialize)
+                                }
+                                onActivated: {
+                                    StreamingPreferences.losslessHostEncoderMode = losslessHostEncListModel.get(currentIndex).val
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Column {
+                    width: parent.width
+                    spacing: 4
+                    enabled: !StreamingPreferences.enableLosslessMode
+                    opacity: enabled ? 1.0 : 0.45
+
+                    Label {
+                        width: parent.width
+                        id: bitrateTitle
+                        text: qsTr("Video bitrate:")
+                        font.pointSize: 12
+                        wrapMode: Text.Wrap
+                    }
+
+                    Label {
+                        width: parent.width
+                        id: bitrateDesc
+                        text: qsTr("Lower the bitrate on slower connections. Raise the bitrate to increase image quality.")
+                        font.pointSize: 9
+                        wrapMode: Text.Wrap
+                    }
+
+                    Row {
+                        width: parent.width
+                        spacing: 5
+
+                        Slider {
+                            id: slider
+
+                            value: StreamingPreferences.bitrateKbps
+
+                            stepSize: 500
+                            from : 500
+                            to: StreamingPreferences.unlockBitrate ? 500000 : 150000
+
+                            snapMode: "SnapOnRelease"
+                            width: Math.min(bitrateDesc.implicitWidth, parent.width - (resetBitrateButton.visible ? resetBitrateButton.width + parent.spacing : 0))
+
+                            onValueChanged: {
+                                bitrateTitle.text = qsTr("Video bitrate: %1 Mbps").arg(value / 1000.0)
+                                StreamingPreferences.bitrateKbps = value
+                            }
+
+                            onMoved: {
+                                StreamingPreferences.autoAdjustBitrate = false
+                            }
+
+                            Component.onCompleted: {
+                                // Refresh the text after translations change
+                                languageChanged.connect(valueChanged)
+                            }
+                        }
+
+                        Button {
+                            id: resetBitrateButton
+                            text: qsTr("Use Default (%1 Mbps)").arg(StreamingPreferences.getDefaultBitrate(StreamingPreferences.width, StreamingPreferences.height, StreamingPreferences.fps, StreamingPreferences.enableYUV444) / 1000.0)
+                            visible: StreamingPreferences.bitrateKbps !== StreamingPreferences.getDefaultBitrate(StreamingPreferences.width, StreamingPreferences.height, StreamingPreferences.fps, StreamingPreferences.enableYUV444)
+                            onClicked: {
+                                var defaultBitrate = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width, StreamingPreferences.height, StreamingPreferences.fps, StreamingPreferences.enableYUV444)
+                                StreamingPreferences.bitrateKbps = defaultBitrate
+                                StreamingPreferences.autoAdjustBitrate = true
+                                slider.value = defaultBitrate
+                            }
+                        }
+                    }
+                }
+
+                Label {
+                    width: parent.width
+                    visible: StreamingPreferences.enableLosslessMode
+                    text: qsTr("Not used in Bit-Exact Lossless mode (streams raw pixel-exact RGB24 frames).")
+                    font.pointSize: 9
+                    color: window.theme.textSecondary
+                    wrapMode: Text.Wrap
                 }
 
                 Label {
@@ -816,6 +1264,21 @@ Flickable {
                         return model
                     }
 
+                    function syncIndex() {
+                        if (!visible) {
+                            return
+                        }
+                        var savedWm = StreamingPreferences.windowMode
+                        for (var i = 0; i < model.count; i++) {
+                            if (savedWm === model.get(i).val) {
+                                currentIndex = i
+                                recalculateWidth()
+                                return
+                            }
+                        }
+                        currentIndex = 0
+                        recalculateWidth()
+                    }
 
                     // This is used on initialization and upon retranslation
                     function reinitialize() {
@@ -825,24 +1288,17 @@ Flickable {
                         }
 
                         model = createModel()
-                        currentIndex = 0
-
-                        // Set the current value based on the saved preferences
-                        var savedWm = StreamingPreferences.windowMode
-                        for (var i = 0; i < model.count; i++) {
-                             var thisWm = model.get(i).val;
-                             if (savedWm === thisWm) {
-                                 currentIndex = i
-                                 break
-                             }
-                        }
-
-                        activated(currentIndex)
+                        syncIndex()
                     }
 
                     Component.onCompleted: {
                         reinitialize()
                         languageChanged.connect(reinitialize)
+                    }
+
+                    Connections {
+                        target: StreamingPreferences
+                        function onWindowModeChanged() { windowModeComboBox.syncIndex() }
                     }
 
                     id: windowModeComboBox
@@ -860,214 +1316,57 @@ Flickable {
                     ToolTip.text: qsTr("Fullscreen generally provides the best performance, but borderless windowed may work better with features like macOS Spaces, Alt+Tab, screenshot tools, on-screen overlays, etc.")
                 }
 
-                Row {
-                    spacing: 5
+                Label {
                     width: parent.width
-
-                    CheckBox {
-                        id: vsyncCheck
-                        hoverEnabled: true
-                        text: qsTr("V-Sync")
-                        font.pointSize:  12
-                        checked: StreamingPreferences.enableVsync
-                        onCheckedChanged: {
-                            StreamingPreferences.enableVsync = checked
-                        }
-
-                        ToolTip.delay: 1000
-                        ToolTip.timeout: 5000
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Disabling V-Sync allows sub-frame rendering latency, but it can display visible tearing")
-                    }
-
-                    CheckBox {
-                        id: framePacingCheck
-                        hoverEnabled: true
-                        text: qsTr("Frame pacing")
-                        font.pointSize:  12
-                        enabled: StreamingPreferences.enableVsync
-                        checked: StreamingPreferences.enableVsync && StreamingPreferences.framePacing
-                        onCheckedChanged: {
-                            StreamingPreferences.framePacing = checked
-                        }
-                        ToolTip.delay: 1000
-                        ToolTip.timeout: 5000
-                        ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Frame pacing reduces micro-stutter by delaying frames that come in too early")
-                    }
+                    text: qsTr("Frame synchronization")
+                    font.pointSize: 12
+                    wrapMode: Text.Wrap
                 }
 
-                CheckBox {
-                    id: enableHdr
-                    width: parent.width
-                    text: qsTr("Enable HDR")
-                    font.pointSize: 12
+                AutoResizingComboBox {
+                    id: vsyncModeComboBox
+                    textRole: "text"
+                    hoverEnabled: true
 
-                    enabled: SystemProperties.supportsHdr
-                    checked: enabled && StreamingPreferences.enableHdr
-                    onCheckedChanged: {
-                        StreamingPreferences.enableHdr = checked
+                    function buildModel() {
+                        return [
+                            { text: qsTr("Off (Lowest latency)"), val: StreamingPreferences.VSM_OFF },
+                            { text: qsTr("V-Sync"), val: StreamingPreferences.VSM_VSYNC },
+                            { text: qsTr("V-Sync + Frame pacing (Smoothest)"), val: StreamingPreferences.VSM_VSYNC_FRAME_PACING }
+                        ]
                     }
 
-                    // Updating StreamingPreferences.videoCodecConfig is handled above
+                    function syncIndex() {
+                        var current = StreamingPreferences.vsyncMode()
+                        for (var i = 0; i < model.length; i++) {
+                            if (model[i].val === current) {
+                                currentIndex = i
+                                recalculateWidth()
+                                return
+                            }
+                        }
+                        currentIndex = 0
+                        recalculateWidth()
+                    }
+
+                    function reinitialize() {
+                        model = buildModel()
+                        syncIndex()
+                    }
+
+                    Component.onCompleted: {
+                        reinitialize()
+                        languageChanged.connect(reinitialize)
+                    }
+
+                    onActivated: {
+                        StreamingPreferences.setVsyncMode(model[currentIndex].val)
+                    }
 
                     ToolTip.delay: 1000
                     ToolTip.timeout: 5000
                     ToolTip.visible: hovered
-                    ToolTip.text: enabled ?
-                                      qsTr("The stream will be HDR-capable, but some games may require an HDR monitor on your host PC to enable HDR mode.")
-                                    :
-                                      qsTr("HDR streaming is not supported on this PC.")
-                }
-            }
-        }
-
-        SettingsGroupBox {
-            id: losslessSettingsGroupBox
-            width: (parent.width - (parent.leftPadding + parent.rightPadding))
-            title: qsTr("Bit-Exact Lossless Mode (SDS)")
-            font.pointSize: 12
-
-            Column {
-                anchors.fill: parent
-                spacing: 6
-
-                CheckBox {
-                    id: enableLosslessModeCheck
-                    width: parent.width
-                    text: qsTr("Enable bit-exact RGB24 lossless streaming (SDLL v1)")
-                    font.pointSize: 12
-                    checked: StreamingPreferences.enableLosslessMode
-                    onCheckedChanged: {
-                        StreamingPreferences.enableLosslessMode = checked
-                    }
-                    ToolTip.delay: 1000
-                    ToolTip.timeout: 6000
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Streams pixel-for-pixel exact 8-bit RGB24 frames with per-frame hash verification (bypasses HDR and lossy codecs). Best over wired LAN.")
-                }
-
-                RowLayout {
-                    width: parent.width
-                    spacing: 10
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: qsTr("Client lossless decoder & renderer")
-                        font.pointSize: 11
-                        wrapMode: Text.Wrap
-                    }
-
-                    AutoResizingComboBox {
-                        id: losslessDecoderCombo
-                        model: ListModel {
-                            id: losslessDecoderListModel
-                            ListElement { text: qsTr("Automatic (GPU Compute / CPU)"); val: StreamingPreferences.LDM_AUTO }
-                            ListElement { text: qsTr("GPU Compute (Metal / D3D11 / Vulkan)"); val: StreamingPreferences.LDM_GPU }
-                            ListElement { text: qsTr("CPU SIMD (Software + SDL/Native)"); val: StreamingPreferences.LDM_CPU }
-                        }
-                        textRole: "text"
-                        function reinitialize() {
-                            var saved = StreamingPreferences.losslessDecoderMode
-                            currentIndex = 0
-                            for (var i = 0; i < losslessDecoderListModel.count; i++) {
-                                if (losslessDecoderListModel.get(i).val === saved) {
-                                    currentIndex = i
-                                    break
-                                }
-                            }
-                            recalculateWidth()
-                        }
-                        Component.onCompleted: {
-                            reinitialize()
-                            languageChanged.connect(reinitialize)
-                        }
-                        onActivated: {
-                            StreamingPreferences.losslessDecoderMode = losslessDecoderListModel.get(currentIndex).val
-                        }
-                    }
-                }
-
-                RowLayout {
-                    width: parent.width
-                    spacing: 10
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: qsTr("Per-frame bit-exact hash verification")
-                        font.pointSize: 11
-                        wrapMode: Text.Wrap
-                    }
-
-                    AutoResizingComboBox {
-                        id: losslessHashCombo
-                        model: ListModel {
-                            id: losslessHashListModel
-                            ListElement { text: qsTr("CRC32C (Hardware Accelerated)"); val: StreamingPreferences.LHM_CRC32C }
-                            ListElement { text: qsTr("BLAKE3-256 (Cryptographic)"); val: StreamingPreferences.LHM_BLAKE3 }
-                            ListElement { text: qsTr("Off"); val: StreamingPreferences.LHM_OFF }
-                        }
-                        textRole: "text"
-                        function reinitialize() {
-                            var saved = StreamingPreferences.losslessHashMode
-                            currentIndex = 0
-                            for (var i = 0; i < losslessHashListModel.count; i++) {
-                                if (losslessHashListModel.get(i).val === saved) {
-                                    currentIndex = i
-                                    break
-                                }
-                            }
-                            recalculateWidth()
-                        }
-                        Component.onCompleted: {
-                            reinitialize()
-                            languageChanged.connect(reinitialize)
-                        }
-                        onActivated: {
-                            StreamingPreferences.losslessHashMode = losslessHashListModel.get(currentIndex).val
-                        }
-                    }
-                }
-
-                RowLayout {
-                    width: parent.width
-                    spacing: 10
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: qsTr("Host lossless encoder")
-                        font.pointSize: 11
-                        wrapMode: Text.Wrap
-                    }
-
-                    AutoResizingComboBox {
-                        id: losslessHostEncCombo
-                        model: ListModel {
-                            id: losslessHostEncListModel
-                            ListElement { text: qsTr("Automatic (GPU Compute / CPU)"); val: StreamingPreferences.LHEM_AUTO }
-                            ListElement { text: qsTr("GPU Compute"); val: StreamingPreferences.LHEM_GPU }
-                            ListElement { text: qsTr("CPU SIMD"); val: StreamingPreferences.LHEM_CPU }
-                        }
-                        textRole: "text"
-                        function reinitialize() {
-                            var saved = StreamingPreferences.losslessHostEncoderMode
-                            currentIndex = 0
-                            for (var i = 0; i < losslessHostEncListModel.count; i++) {
-                                if (losslessHostEncListModel.get(i).val === saved) {
-                                    currentIndex = i
-                                    break
-                                }
-                            }
-                            recalculateWidth()
-                        }
-                        Component.onCompleted: {
-                            reinitialize()
-                            languageChanged.connect(reinitialize)
-                        }
-                        onActivated: {
-                            StreamingPreferences.losslessHostEncoderMode = losslessHostEncListModel.get(currentIndex).val
-                        }
-                    }
+                    ToolTip.text: qsTr("Disabling V-Sync allows sub-frame rendering latency, but may show tearing. Frame pacing reduces micro-stutter when V-Sync is enabled.")
                 }
             }
         }
@@ -1164,16 +1463,61 @@ Flickable {
                 }
 
                 // secure-desktop-stream: microphone passthrough
-                CheckBox {
-                    id: micPassthroughCheck
+                Label {
                     width: parent.width
-                    text: qsTr("Send my microphone to the host PC")
+                    text: qsTr("Microphone passthrough")
                     font.pointSize: 12
+                    wrapMode: Text.Wrap
                     visible: StreamingPreferences.micCaptureSupported
-                    checked: StreamingPreferences.micPassthrough
-                    onCheckedChanged: {
-                        StreamingPreferences.micPassthrough = checked
-                        if (checked) {
+                }
+
+                AutoResizingComboBox {
+                    id: micModeComboBox
+                    visible: StreamingPreferences.micCaptureSupported
+                    textRole: "text"
+                    hoverEnabled: true
+
+                    function buildModel() {
+                        return [
+                            { text: qsTr("Off"), val: StreamingPreferences.MM_OFF },
+                            { text: qsTr("On (With echo cancellation)"), val: StreamingPreferences.MM_ON_ECHO_CANCEL },
+                            { text: qsTr("On (Raw, no echo cancellation)"), val: StreamingPreferences.MM_ON_RAW }
+                        ]
+                    }
+
+                    function syncIndex() {
+                        if (!visible) {
+                            return
+                        }
+                        var current = StreamingPreferences.micMode()
+                        for (var i = 0; i < model.length; i++) {
+                            if (model[i].val === current) {
+                                currentIndex = i
+                                recalculateWidth()
+                                return
+                            }
+                        }
+                        currentIndex = 0
+                        recalculateWidth()
+                    }
+
+                    function reinitialize() {
+                        if (!visible) {
+                            return
+                        }
+                        model = buildModel()
+                        syncIndex()
+                    }
+
+                    Component.onCompleted: {
+                        reinitialize()
+                        languageChanged.connect(reinitialize)
+                    }
+
+                    onActivated: {
+                        var prevPassthrough = StreamingPreferences.micPassthrough
+                        StreamingPreferences.setMicMode(model[currentIndex].val)
+                        if (!prevPassthrough && StreamingPreferences.micPassthrough) {
                             // Ask for macOS microphone access now rather than mid-stream
                             StreamingPreferences.requestMicrophonePermission()
                         }
@@ -1183,24 +1527,6 @@ Flickable {
                     ToolTip.timeout: 5000
                     ToolTip.visible: hovered
                     ToolTip.text: qsTr("Only works with hosts that offer microphone passthrough to this client. Press Ctrl+Alt+Shift+U during the stream to mute or unmute.")
-                }
-
-                CheckBox {
-                    id: micEchoCancellationCheck
-                    width: parent.width
-                    text: qsTr("Cancel echo from the stream audio on my microphone")
-                    font.pointSize: 12
-                    visible: StreamingPreferences.micCaptureSupported
-                    enabled: micPassthroughCheck.checked
-                    checked: StreamingPreferences.micEchoCancellation
-                    onCheckedChanged: {
-                        StreamingPreferences.micEchoCancellation = checked
-                    }
-
-                    ToolTip.delay: 1000
-                    ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Uses voice processing so host audio played through your speakers is not sent back to the host.")
                 }
             }
         }
@@ -1440,24 +1766,30 @@ Flickable {
                 }
 
                 AutoResizingComboBox {
-                    // ignore setting the index at first, and actually set it when the component is loaded
-                    Component.onCompleted: {
+                    function syncIndex() {
                         if (!visible) {
-                            // Do nothing if the control won't even be visible
                             return
                         }
-
                         var saved_uidisplaymode = StreamingPreferences.uiDisplayMode
-                        currentIndex = 0
                         for (var i = 0; i < uiDisplayModeListModel.count; i++) {
-                            var el_uidisplaymode = uiDisplayModeListModel.get(i).val;
-                            if (saved_uidisplaymode === el_uidisplaymode) {
+                            if (saved_uidisplaymode === uiDisplayModeListModel.get(i).val) {
                                 currentIndex = i
-                                break
+                                recalculateWidth()
+                                return
                             }
                         }
+                        currentIndex = 0
+                        recalculateWidth()
+                    }
 
-                        activated(currentIndex)
+                    // ignore setting the index at first, and actually set it when the component is loaded
+                    Component.onCompleted: {
+                        syncIndex()
+                    }
+
+                    Connections {
+                        target: StreamingPreferences
+                        function onUiDisplayModeChanged() { uiDisplayModeComboBox.syncIndex() }
                     }
 
                     id: uiDisplayModeComboBox
@@ -1481,6 +1813,128 @@ Flickable {
                     // ::onActivated must be used, as it only listens for when the index is changed by a human
                     onActivated : {
                         StreamingPreferences.uiDisplayMode = uiDisplayModeListModel.get(currentIndex).val
+                    }
+                }
+
+                Label {
+                    width: parent.width
+                    text: qsTr("Session windows")
+                    font.pointSize: 12
+                    wrapMode: Text.Wrap
+                    visible: SystemProperties.hasDesktopEnvironment
+                }
+
+                AutoResizingComboBox {
+                    id: sessionWindowsComboBox
+                    visible: SystemProperties.hasDesktopEnvironment
+                    enabled: !SystemProperties.rendererAlwaysFullScreen
+                    textRole: "text"
+                    hoverEnabled: true
+
+                    function buildModel() {
+                        return [
+                            { text: qsTr("Multi-window (keep main window open — multiple PCs)"), val: true },
+                            { text: qsTr("Single-window (hide main window while streaming)"), val: false }
+                        ]
+                    }
+
+                    function syncIndex() {
+                        if (!visible) {
+                            return
+                        }
+                        var current = StreamingPreferences.separateStreamWindow
+                        for (var i = 0; i < model.length; i++) {
+                            if (model[i].val === current) {
+                                currentIndex = i
+                                recalculateWidth()
+                                return
+                            }
+                        }
+                        currentIndex = 0
+                        recalculateWidth()
+                    }
+
+                    function reinitialize() {
+                        if (!visible) {
+                            return
+                        }
+                        model = buildModel()
+                        syncIndex()
+                    }
+
+                    Component.onCompleted: {
+                        reinitialize()
+                        languageChanged.connect(reinitialize)
+                    }
+
+                    onActivated: {
+                        StreamingPreferences.separateStreamWindow = !!model[currentIndex].val
+                    }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 6000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Multi-window keeps the main Moonlight window open and launches each PC stream in its own window so you can connect to multiple computers at the same time.")
+                }
+
+                InlineNoticeBanner {
+                    id: sessionWindowsBanner
+                    width: parent.width
+                    visible: SystemProperties.hasDesktopEnvironment && StreamingPreferences.separateStreamWindow
+
+                    readonly property bool exclusiveStreamConflict: StreamingPreferences.windowMode === StreamingPreferences.WM_FULLSCREEN
+                    readonly property bool fullscreenGuiConflict: StreamingPreferences.uiDisplayMode === StreamingPreferences.UI_FULLSCREEN
+                    readonly property bool hasConflict: SystemProperties.rendererAlwaysFullScreen || exclusiveStreamConflict || fullscreenGuiConflict
+
+                    severity: hasConflict ? "warning" : "info"
+                    text: {
+                        if (SystemProperties.rendererAlwaysFullScreen) {
+                            return qsTr("Unavailable: The active video renderer requires fullscreen output.")
+                        }
+                        var conflicts = []
+                        if (exclusiveStreamConflict) {
+                            conflicts.push(qsTr("Conflict: Display mode is set to Fullscreen, which prevents separate stream windows."))
+                        }
+                        if (fullscreenGuiConflict) {
+                            conflicts.push(qsTr("Conflict: GUI display mode is set to Fullscreen, which hides the desktop while open."))
+                        }
+                        if (conflicts.length > 0) {
+                            return conflicts.join("\n")
+                        }
+                        if (StreamingPreferences.backgroundGamepad) {
+                            return qsTr("Active: Each stream opens in its own window. Note: Background gamepad input is enabled, so gamepad presses will go to all open stream windows.")
+                        }
+                        return qsTr("Active: Main window stays open and each PC stream opens in a separate window.")
+                    }
+                    actionText: {
+                        if (SystemProperties.rendererAlwaysFullScreen) {
+                            return ""
+                        }
+                        if (exclusiveStreamConflict) {
+                            return qsTr("Switch to Borderless windowed")
+                        }
+                        if (fullscreenGuiConflict) {
+                            return qsTr("Switch GUI to Windowed")
+                        }
+                        if (StreamingPreferences.backgroundGamepad) {
+                            return qsTr("Disable background gamepad")
+                        }
+                        return ""
+                    }
+                    secondaryActionText: (!SystemProperties.rendererAlwaysFullScreen && exclusiveStreamConflict && fullscreenGuiConflict)
+                                         ? qsTr("Switch GUI to Windowed")
+                                         : ""
+                    onActionTriggered: {
+                        if (exclusiveStreamConflict) {
+                            StreamingPreferences.windowMode = StreamingPreferences.WM_FULLSCREEN_DESKTOP
+                        } else if (fullscreenGuiConflict) {
+                            StreamingPreferences.uiDisplayMode = StreamingPreferences.UI_WINDOWED
+                        } else if (StreamingPreferences.backgroundGamepad) {
+                            StreamingPreferences.backgroundGamepad = false
+                        }
+                    }
+                    onSecondaryActionTriggered: {
+                        StreamingPreferences.uiDisplayMode = StreamingPreferences.UI_WINDOWED
                     }
                 }
 
@@ -1797,15 +2251,51 @@ Flickable {
                     ToolTip.text: qsTr("Text and images copied on either side become available on the other side. The host must grant this client clipboard permission.")
                 }
 
-                CheckBox {
-                    id: sdsFileTransferCheck
-                    hoverEnabled: true
+                Label {
                     width: parent.width
-                    text: qsTr("Allow file transfer while streaming")
+                    text: qsTr("File transfer")
                     font.pointSize: 12
-                    checked: StreamingPreferences.fileTransfer
-                    onCheckedChanged: {
-                        StreamingPreferences.fileTransfer = checked
+                    wrapMode: Text.Wrap
+                }
+
+                AutoResizingComboBox {
+                    id: fileTransferModeComboBox
+                    textRole: "text"
+                    hoverEnabled: true
+
+                    function buildModel() {
+                        return [
+                            { text: qsTr("Off"), val: StreamingPreferences.FTM_OFF },
+                            { text: qsTr("On (Manual download)"), val: StreamingPreferences.FTM_MANUAL },
+                            { text: qsTr("On (Auto-download host outbox)"), val: StreamingPreferences.FTM_AUTO_DOWNLOAD }
+                        ]
+                    }
+
+                    function syncIndex() {
+                        var current = StreamingPreferences.fileTransferMode()
+                        for (var i = 0; i < model.length; i++) {
+                            if (model[i].val === current) {
+                                currentIndex = i
+                                recalculateWidth()
+                                return
+                            }
+                        }
+                        currentIndex = 0
+                        recalculateWidth()
+                    }
+
+                    function reinitialize() {
+                        model = buildModel()
+                        syncIndex()
+                    }
+
+                    Component.onCompleted: {
+                        reinitialize()
+                        languageChanged.connect(reinitialize)
+                    }
+
+                    onActivated: {
+                        StreamingPreferences.setFileTransferMode(model[currentIndex].val)
                     }
 
                     ToolTip.delay: 1000
@@ -1815,23 +2305,10 @@ Flickable {
                 }
 
                 CheckBox {
-                    id: sdsAutoDownloadCheck
-                    hoverEnabled: true
-                    width: parent.width
-                    enabled: sdsFileTransferCheck.checked
-                    text: qsTr("Download files from the host outbox automatically")
-                    font.pointSize: 12
-                    checked: StreamingPreferences.autoDownloadOutbox
-                    onCheckedChanged: {
-                        StreamingPreferences.autoDownloadOutbox = checked
-                    }
-                }
-
-                CheckBox {
                     id: sdsFileClipboardCheck
                     hoverEnabled: true
                     width: parent.width
-                    enabled: sdsClipboardSyncCheck.checked && sdsFileTransferCheck.checked
+                    enabled: sdsClipboardSyncCheck.checked && StreamingPreferences.fileTransfer
                     text: qsTr("Copy files between approved paired computers")
                     font.pointSize: 12
                     checked: StreamingPreferences.fileClipboard
@@ -1840,6 +2317,16 @@ Flickable {
                     ToolTip.timeout: 10000
                     ToolTip.visible: hovered
                     ToolTip.text: qsTr("Copying files during a stream exchanges metadata first and transfers bytes on demand when you Paste into Finder or the host file manager. Requires separate host approval and clipboard/file permissions. Folders and Cut are unsupported.")
+                }
+
+                Label {
+                    width: parent.width
+                    leftPadding: sdsFileClipboardCheck.indicator ? (sdsFileClipboardCheck.leftPadding + sdsFileClipboardCheck.indicator.width + sdsFileClipboardCheck.spacing) : 32
+                    visible: !sdsFileClipboardCheck.enabled
+                    text: qsTr("Requires both Clipboard sharing and File transfer to be enabled.")
+                    font.pointSize: 9
+                    color: window.theme.textSecondary
+                    wrapMode: Text.Wrap
                 }
             }
         }
@@ -1853,360 +2340,223 @@ Flickable {
                 anchors.fill: parent
                 spacing: 5
 
-                Label {
+                InlineNoticeBanner {
                     width: parent.width
-                    id: resVDSTitle
-                    text: qsTr("Video decoder")
-                    font.pointSize: 12
-                    wrapMode: Text.Wrap
-                }
-
-                AutoResizingComboBox {
-                    // ignore setting the index at first, and actually set it when the component is loaded
-                    Component.onCompleted: {
-                        var saved_vds = StreamingPreferences.videoDecoderSelection
-                        currentIndex = 0
-                        for (var i = 0; i < decoderListModel.count; i++) {
-                            var el_vds = decoderListModel.get(i).val;
-                            if (saved_vds === el_vds) {
-                                currentIndex = i
-                                break
-                            }
-                        }
-                        activated(currentIndex)
-                    }
-
-                    id: decoderComboBox
-                    textRole: "text"
-                    model: ListModel {
-                        id: decoderListModel
-                        ListElement {
-                            text: qsTr("Automatic (Recommended)")
-                            val: StreamingPreferences.VDS_AUTO
-                        }
-                        ListElement {
-                            text: qsTr("Force software decoding")
-                            val: StreamingPreferences.VDS_FORCE_SOFTWARE
-                        }
-                        ListElement {
-                            text: qsTr("Force hardware decoding")
-                            val: StreamingPreferences.VDS_FORCE_HARDWARE
-                        }
-                    }
-                    // ::onActivated must be used, as it only listens for when the index is changed by a human
-                    onActivated: {
-                        if (enabled) {
-                            StreamingPreferences.videoDecoderSelection = decoderListModel.get(currentIndex).val
+                    visible: StreamingPreferences.enableLosslessMode
+                    severity: "info"
+                    text: qsTr("Video decoder, codec, renderer, and bitrate limit are bypassed globally while Bit-Exact Lossless mode is active.")
+                    actionText: qsTr("Switch to Standard mode")
+                    onActionTriggered: {
+                        var prevYuv444 = StreamingPreferences.enableYUV444
+                        StreamingPreferences.setVideoMode(StreamingPreferences.VM_STANDARD)
+                        if (StreamingPreferences.enableYUV444 !== prevYuv444 && StreamingPreferences.autoAdjustBitrate) {
+                            StreamingPreferences.bitrateKbps = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width,
+                                                                                                      StreamingPreferences.height,
+                                                                                                      StreamingPreferences.fps,
+                                                                                                      StreamingPreferences.enableYUV444)
+                            slider.value = StreamingPreferences.bitrateKbps
                         }
                     }
                 }
 
-                Label {
+                Column {
                     width: parent.width
-                    id: resVCCTitle
-                    text: qsTr("Video codec")
-                    font.pointSize: 12
-                    wrapMode: Text.Wrap
-                }
+                    spacing: 5
+                    enabled: !StreamingPreferences.enableLosslessMode
+                    opacity: enabled ? 1.0 : 0.45
 
-                AutoResizingComboBox {
-                    // ignore setting the index at first, and actually set it when the component is loaded
-                    Component.onCompleted: {
-                        var saved_vcc = StreamingPreferences.videoCodecConfig
-
-                        // Default to Automatic (relevant if HDR is enabled,
-                        // where we will match none of the codecs in the list)
-                        currentIndex = 0
-
-                        for(var i = 0; i < codecListModel.count; i++) {
-                            var el_vcc = codecListModel.get(i).val;
-                            if (saved_vcc === el_vcc) {
-                                currentIndex = i
-                                break
-                            }
-                        }
-
-                        activated(currentIndex)
+                    Label {
+                        width: parent.width
+                        id: resVDSTitle
+                        text: qsTr("Video decoder")
+                        font.pointSize: 12
+                        wrapMode: Text.Wrap
                     }
 
-                    id: codecComboBox
-                    textRole: "text"
-                    model: ListModel {
-                        id: codecListModel
-                        ListElement {
-                            text: qsTr("Automatic (Recommended)")
-                            val: StreamingPreferences.VCC_AUTO
-                        }
-                        ListElement {
-                            text: qsTr("H.264")
-                            val: StreamingPreferences.VCC_FORCE_H264
-                        }
-                        ListElement {
-                            text: qsTr("HEVC (H.265)")
-                            val: StreamingPreferences.VCC_FORCE_HEVC
-                        }
-                        ListElement {
-                            text: qsTr("AV1")
-                            val: StreamingPreferences.VCC_FORCE_AV1
-                        }
-                    }
-                    // ::onActivated must be used, as it only listens for when the index is changed by a human
-                    onActivated : {
-                        if (enabled) {
-                            StreamingPreferences.videoCodecConfig = codecListModel.get(currentIndex).val
-                        }
-                    }
-                }
-
-                Label {
-                    width: parent.width
-                    id: rendererTitle
-                    text: qsTr("Renderer")
-                    font.pointSize: 12
-                    wrapMode: Text.Wrap
-                    visible: SystemProperties.isDarwin
-                }
-
-                AutoResizingComboBox {
-                    // ignore setting the index at first, and actually set it when the component is loaded
-                    Component.onCompleted: {
-                        var saved_rs = StreamingPreferences.rendererSelection
-
-                        // Default to Automatic
-                        currentIndex = 0
-
-                        for(var i = 0; i < rendererListModel.count; i++) {
-                            var el_rs = rendererListModel.get(i).val;
-                            if (saved_rs === el_rs) {
-                                currentIndex = i
-                                break
-                            }
-                        }
-
-                        activated(currentIndex)
-                    }
-
-                    id: rendererComboBox
-                    visible: SystemProperties.isDarwin
-                    textRole: "text"
-                    model: ListModel {
-                        id: rendererListModel
-                        ListElement {
-                            text: qsTr("Automatic (Recommended)")
-                            val: StreamingPreferences.RS_AUTO
-                        }
-                        ListElement {
-                            text: "Vulkan"
-                            val: StreamingPreferences.RS_VULKAN
-                        }
-                        ListElement {
-                            text: "Metal"
-                            val: StreamingPreferences.RS_METAL
-                        }
-                        ListElement {
-                            text: "AVSampleBufferDisplayLayer"
-                            val: StreamingPreferences.RS_AVSBDL
-                        }
-                    }
-                    // ::onActivated must be used, as it only listens for when the index is changed by a human
-                    onActivated : {
-                        StreamingPreferences.rendererSelection = rendererListModel.get(currentIndex).val
-                    }
-                }
-
-                ColumnLayout {
-                    width: parent.width
-                    spacing: 0
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-
-                        CheckBox {
-                            id: enableYUV444
-                            text: qsTr("Enable YUV 4:4:4")
-                            font.pointSize: 12
-
-                            checked: StreamingPreferences.enableYUV444
-                            onCheckedChanged: {
-                                // This is called on init, so only reset to default bitrate when checked state changes.
-                                if (StreamingPreferences.enableYUV444 != checked) {
-                                    StreamingPreferences.enableYUV444 = checked
-                                    if (StreamingPreferences.autoAdjustBitrate) {
-                                        StreamingPreferences.bitrateKbps = StreamingPreferences.getDefaultBitrate(StreamingPreferences.width,
-                                                                                                                  StreamingPreferences.height,
-                                                                                                                  StreamingPreferences.fps,
-                                                                                                                  StreamingPreferences.enableYUV444);
-                                        slider.value = StreamingPreferences.bitrateKbps
-                                    }
+                    AutoResizingComboBox {
+                        function syncIndex() {
+                            var saved_vds = StreamingPreferences.videoDecoderSelection
+                            for (var i = 0; i < decoderListModel.count; i++) {
+                                if (saved_vds === decoderListModel.get(i).val) {
+                                    currentIndex = i
+                                    recalculateWidth()
+                                    return
                                 }
                             }
-
-                            ToolTip.delay: 1000
-                            ToolTip.timeout: 5000
-                            ToolTip.visible: hovered
-                            ToolTip.text: enabled ?
-                                              qsTr("Good for streaming desktop and text-heavy games, but not recommended for fast-paced games.")
-                                            :
-                                              qsTr("YUV 4:4:4 is not supported on this PC.")
+                            currentIndex = 0
+                            recalculateWidth()
                         }
 
-                        Rectangle {
-                            id: adaptiveHintButton
-                            visible: SystemProperties.isDarwin
-                            Layout.alignment: Qt.AlignVCenter
-                            width: 18
-                            height: 18
-                            radius: 9
-                            color: adaptiveHintMouse.containsMouse || pinned ? window.theme.accentHoverBg : "transparent"
-                            border.width: 1
-                            border.color: adaptiveHintMouse.containsMouse || pinned ? window.theme.accent : window.theme.textSecondary
-
-                            property bool pinned: false
-
-                            Label {
-                                anchors.centerIn: parent
-                                text: "i"
-                                color: adaptiveHintMouse.containsMouse || adaptiveHintButton.pinned ? window.theme.accent : window.theme.textSecondary
-                                font.bold: true
-                                font.pointSize: 9
-                            }
-
-                            Timer {
-                                id: adaptiveHintHoverTimer
-                                interval: 150
-                                onTriggered: {
-                                    if (adaptiveHintMouse.containsMouse && !adaptiveHintToolTip.opened) {
-                                        adaptiveHintToolTip.open()
-                                    }
-                                }
-                            }
-
-                            MouseArea {
-                                id: adaptiveHintMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onEntered: {
-                                    if (!adaptiveHintButton.pinned) {
-                                        adaptiveHintHoverTimer.restart()
-                                    }
-                                }
-                                onExited: {
-                                    adaptiveHintHoverTimer.stop()
-                                    if (!adaptiveHintButton.pinned) {
-                                        adaptiveHintToolTip.close()
-                                    }
-                                }
-                                onClicked: {
-                                    adaptiveHintHoverTimer.stop()
-                                    if (adaptiveHintButton.pinned) {
-                                        adaptiveHintButton.pinned = false
-                                        adaptiveHintToolTip.close()
-                                    } else {
-                                        adaptiveHintButton.pinned = true
-                                        adaptiveHintToolTip.open()
-                                    }
-                                }
-                            }
-
-                            Text {
-                                id: adaptiveHintTextHelper
-                                visible: false
-                                font: adaptiveHintToolTip.font
-                                textFormat: Text.PlainText
-                                text: adaptiveHintToolTip.text
-                            }
-
-                            StyledToolTip {
-                                id: adaptiveHintToolTip
-                                parent: adaptiveHintButton
-                                timeout: -1
-                                closePolicy: adaptiveHintButton.pinned
-                                             ? (Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent)
-                                             : Popup.NoAutoClose
-                                contentWidth: Math.min(adaptiveHintTextHelper.width, 380)
-                                text: qsTr("For fast 4:2:0 motion with lossless RGB text in IDEs/desktops, enable \"Adaptive dirty-tile lossless refinement\" per PC: click the gear icon on a paired PC card (or Right-Click -> PC Settings...) before connecting.")
-                                onClosed: adaptiveHintButton.pinned = false
-                            }
+                        Component.onCompleted: {
+                            syncIndex()
                         }
 
-                        Item {
-                            Layout.fillWidth: true
+                        id: decoderComboBox
+                        textRole: "text"
+                        model: ListModel {
+                            id: decoderListModel
+                            ListElement {
+                                text: qsTr("Automatic (Recommended)")
+                                val: StreamingPreferences.VDS_AUTO
+                            }
+                            ListElement {
+                                text: qsTr("Force software decoding")
+                                val: StreamingPreferences.VDS_FORCE_SOFTWARE
+                            }
+                            ListElement {
+                                text: qsTr("Force hardware decoding")
+                                val: StreamingPreferences.VDS_FORCE_HARDWARE
+                            }
+                        }
+                        // ::onActivated must be used, as it only listens for when the index is changed by a human
+                        onActivated: {
+                            if (enabled) {
+                                StreamingPreferences.videoDecoderSelection = decoderListModel.get(currentIndex).val
+                            }
                         }
                     }
 
                     Label {
-                        id: yuv444StatusLabel
-                        Layout.fillWidth: true
-                        Layout.leftMargin: enableYUV444.indicator ? (enableYUV444.leftPadding + enableYUV444.indicator.width + enableYUV444.spacing) : 32
-                        Layout.topMargin: -8
-                        Layout.bottomMargin: 4
-                        font.pointSize: 10
+                        width: parent.width
+                        id: resVCCTitle
+                        text: qsTr("Video codec")
+                        font.pointSize: 12
                         wrapMode: Text.Wrap
-                        visible: enableYUV444.checked && text.length > 0
+                    }
 
-                        readonly property bool hdrActive: enableHdr.checked
-                        readonly property bool badCodec: StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_H264 ||
-                                                         StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_AV1
-                        readonly property bool badRenderer: SystemProperties.isDarwin &&
-                                                            StreamingPreferences.rendererSelection !== StreamingPreferences.RS_AUTO &&
-                                                            StreamingPreferences.rendererSelection !== StreamingPreferences.RS_METAL
-                        readonly property int packedTileW: Math.floor((StreamingPreferences.width + 63) / 64) * 64
-                        readonly property int packedHalfW: Math.floor((Math.floor((StreamingPreferences.width + 1) / 2) + 63) / 64) * 64
-                        readonly property int packedTileH: Math.floor((StreamingPreferences.height + 63) / 64) * 64
-                        readonly property bool packedResTooSmall: StreamingPreferences.width < 64 || StreamingPreferences.height < 64
-                        readonly property bool packedResExceeds4K: (packedTileW + packedHalfW) > 8192 || (2 * packedTileH) > 4352
-                        readonly property bool hasWarning: hdrActive || badCodec || badRenderer || packedResTooSmall || packedResExceeds4K
+                    AutoResizingComboBox {
+                        function syncIndex() {
+                            var saved_vcc = StreamingPreferences.videoCodecConfig
+                            for (var i = 0; i < codecListModel.count; i++) {
+                                if (saved_vcc === codecListModel.get(i).val) {
+                                    currentIndex = i
+                                    recalculateWidth()
+                                    return
+                                }
+                            }
+                            currentIndex = 0
+                            recalculateWidth()
+                        }
 
-                        color: hasWarning ? window.theme.warningText : window.theme.infoText
-                        textFormat: Text.PlainText
-                        text: {
-                            if (!enableYUV444.checked) {
-                                return ""
+                        Component.onCompleted: {
+                            syncIndex()
+                        }
+
+                        Connections {
+                            target: StreamingPreferences
+                            function onVideoCodecConfigChanged() { codecComboBox.syncIndex() }
+                        }
+
+                        id: codecComboBox
+                        textRole: "text"
+                        model: ListModel {
+                            id: codecListModel
+                            ListElement {
+                                text: qsTr("Automatic (Recommended)")
+                                val: StreamingPreferences.VCC_AUTO
                             }
-                            var warnings = []
-                            if (hdrActive) {
-                                warnings.push(qsTr("Packed hardware 4:4:4 (used on hosts without native 4:4:4) cannot be combined with HDR and will stream 10-bit HDR 4:2:0."))
+                            ListElement {
+                                text: qsTr("H.264")
+                                val: StreamingPreferences.VCC_FORCE_H264
                             }
-                            if (badCodec) {
-                                warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or HEVC codec; forcing H.264/AV1 falls back to 4:2:0 on hosts without native 4:4:4."))
+                            ListElement {
+                                text: qsTr("HEVC (H.265)")
+                                val: StreamingPreferences.VCC_FORCE_HEVC
                             }
-                            if (badRenderer) {
-                                warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or Metal renderer on macOS; Vulkan/AVSampleBufferDisplayLayer falls back to 4:2:0 on hosts without native 4:4:4."))
+                            ListElement {
+                                text: qsTr("AV1")
+                                val: StreamingPreferences.VCC_FORCE_AV1
                             }
-                            if (packedResTooSmall) {
-                                warnings.push(qsTr("Selected resolution is below the 64x64 minimum for packed hardware 4:4:4."))
-                            } else if (packedResExceeds4K) {
-                                warnings.push(qsTr("Selected resolution exceeds the default 4K (3840x2160) limit for packed hardware 4:4:4 on hosts without native 4:4:4."))
+                        }
+                        // ::onActivated must be used, as it only listens for when the index is changed by a human
+                        onActivated : {
+                            if (enabled) {
+                                StreamingPreferences.videoCodecConfig = codecListModel.get(currentIndex).val
                             }
-                            if (warnings.length > 0) {
-                                return warnings.join("\n")
-                            }
-                            return SystemProperties.isDarwin
-                                ? qsTr("Uses native 4:4:4 when the host supports it, or packed 10-bit HEVC YCoCg-R 4:4:4 via Metal on compatible hosts (4:2:0 fallback on legacy hosts).")
-                                : qsTr("Uses native 4:4:4 when the host supports it (falls back to 4:2:0 on unsupported hosts).")
                         }
                     }
-                }
 
-                CheckBox {
-                    id: unlockBitrate
-                    width: parent.width
-                    text: qsTr("Unlock bitrate limit (Experimental)")
-                    font.pointSize: 12
-
-                    checked: StreamingPreferences.unlockBitrate
-                    onCheckedChanged: {
-                        StreamingPreferences.unlockBitrate = checked
-                        StreamingPreferences.bitrateKbps = Math.min(StreamingPreferences.bitrateKbps, slider.to)
-                        slider.value = StreamingPreferences.bitrateKbps
+                    Label {
+                        width: parent.width
+                        id: rendererTitle
+                        text: qsTr("Renderer")
+                        font.pointSize: 12
+                        wrapMode: Text.Wrap
+                        visible: SystemProperties.isDarwin
                     }
 
-                    ToolTip.delay: 1000
-                    ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("This unlocks extremely high video bitrates for use with Sunshine hosts. It should only be used when streaming over an Ethernet LAN connection.")
+                    AutoResizingComboBox {
+                        function syncIndex() {
+                            if (!visible) {
+                                return
+                            }
+                            var saved_rs = StreamingPreferences.rendererSelection
+                            for (var i = 0; i < rendererListModel.count; i++) {
+                                if (saved_rs === rendererListModel.get(i).val) {
+                                    currentIndex = i
+                                    recalculateWidth()
+                                    return
+                                }
+                            }
+                            currentIndex = 0
+                            recalculateWidth()
+                        }
+
+                        Component.onCompleted: {
+                            syncIndex()
+                        }
+
+                        Connections {
+                            target: StreamingPreferences
+                            function onRendererSelectionChanged() { rendererComboBox.syncIndex() }
+                        }
+
+                        id: rendererComboBox
+                        visible: SystemProperties.isDarwin
+                        textRole: "text"
+                        model: ListModel {
+                            id: rendererListModel
+                            ListElement {
+                                text: qsTr("Automatic (Recommended)")
+                                val: StreamingPreferences.RS_AUTO
+                            }
+                            ListElement {
+                                text: "Vulkan"
+                                val: StreamingPreferences.RS_VULKAN
+                            }
+                            ListElement {
+                                text: "Metal"
+                                val: StreamingPreferences.RS_METAL
+                            }
+                            ListElement {
+                                text: "AVSampleBufferDisplayLayer"
+                                val: StreamingPreferences.RS_AVSBDL
+                            }
+                        }
+                        // ::onActivated must be used, as it only listens for when the index is changed by a human
+                        onActivated : {
+                            StreamingPreferences.rendererSelection = rendererListModel.get(currentIndex).val
+                        }
+                    }
+
+                    CheckBox {
+                        id: unlockBitrate
+                        width: parent.width
+                        text: qsTr("Unlock bitrate limit (Experimental)")
+                        font.pointSize: 12
+
+                        checked: StreamingPreferences.unlockBitrate
+                        onCheckedChanged: {
+                            StreamingPreferences.unlockBitrate = checked
+                            StreamingPreferences.bitrateKbps = Math.min(StreamingPreferences.bitrateKbps, slider.to)
+                            slider.value = StreamingPreferences.bitrateKbps
+                        }
+
+                        ToolTip.delay: 1000
+                        ToolTip.timeout: 5000
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("This unlocks extremely high video bitrates for use with Sunshine hosts. It should only be used when streaming over an Ethernet LAN connection.")
+                    }
                 }
 
                 CheckBox {

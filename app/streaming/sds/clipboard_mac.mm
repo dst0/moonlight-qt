@@ -348,6 +348,12 @@ void publishConcreteImages(NSPasteboard* pb, const QByteArray& pngBytes)
     }
 }
 
+bool pasteboardHasFileUrls(NSPasteboard* pb)
+{
+    return [pb canReadObjectForClasses:@[[NSURL class]]
+                               options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+}
+
 bool extractPasteboardFilePaths(NSPasteboard* pb, QStringList* pathsOut, QString* error)
 {
     pathsOut->clear();
@@ -581,8 +587,7 @@ public:
             if (m_OwnedLazyChangeCount >= 0 && static_cast<qint64>([pb changeCount]) == m_OwnedLazyChangeCount) {
                 return result;
             }
-            if ([[pb types] containsObject:NSPasteboardTypeFileURL] ||
-                    [[pb types] containsObject:NSFilenamesPboardType]) return result;
+            if (pasteboardHasFileUrls(pb)) return result;
 
             NSString* str = [pb stringForType:NSPasteboardTypeString];
             if (str != nil) {
@@ -660,8 +665,7 @@ public:
             if (m_OwnedLazyChangeCount >= 0 && static_cast<qint64>([pb changeCount]) == m_OwnedLazyChangeCount) {
                 return false;
             }
-            return [[pb types] containsObject:NSPasteboardTypeFileURL] ||
-                    [[pb types] containsObject:NSFilenamesPboardType];
+            return pasteboardHasFileUrls(pb);
         }
     }
 
@@ -706,8 +710,7 @@ public:
             if (m_OwnedLazyChangeCount >= 0 && static_cast<qint64>([pb changeCount]) == m_OwnedLazyChangeCount) {
                 return false;
             }
-            if ([[pb types] containsObject:NSPasteboardTypeFileURL] ||
-                    [[pb types] containsObject:NSFilenamesPboardType]) {
+            if (pasteboardHasFileUrls(pb)) {
                 return false;
             }
 

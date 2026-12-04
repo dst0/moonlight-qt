@@ -66,6 +66,7 @@ bool VTBaseRenderer::checkDecoderCapabilities(id<MTLDevice> device, PDECODER_PAR
         // simple API to check for Main10 hardware decoding, and if we don't
         // have it, we'll silently get software decoding with horrible performance.
         if (params->videoFormat == VIDEO_FORMAT_H265_MAIN10) {
+#if defined(__x86_64__)
             // Exclude all GPUs earlier than macOSGPUFamily2
             // https://developer.apple.com/documentation/metal/mtlfeatureset/mtlfeatureset_macos_gpufamily2_v1
             if ([device supportsFamily:MTLGPUFamilyMac2]) {
@@ -93,6 +94,13 @@ bool VTBaseRenderer::checkDecoderCapabilities(id<MTLDevice> device, PDECODER_PAR
                             "No HEVC Main10 support on macOS GPUFamily1 GPUs");
                 return false;
             }
+#else
+            if (![device supportsFamily:MTLGPUFamilyApple7]) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                            "No HEVC Main10 support on pre-Apple7 GPU");
+                return false;
+            }
+#endif
         }
     }
     else if (params->videoFormat & VIDEO_FORMAT_MASK_AV1) {

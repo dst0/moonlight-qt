@@ -8,6 +8,7 @@
 
 #include <Limelight.h>
 #include <QMutex>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QSslServer>
 #include <QTcpServer>
@@ -133,6 +134,9 @@ private slots:
 
     void pinMismatchDoesNotFallbackToHttp()
     {
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:.*valid hosts")));
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting TLS connection:.*self-signed")));
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("\"serverinfo\" request failed with error: QNetworkReply::SslHandshakeFailedError")));
         const TestCert pinned = TestCerts::makeSelfSigned("Pinned Host");
         const TestCert impostor = TestCerts::makeSelfSigned("Impostor Host");
 
@@ -174,6 +178,7 @@ private slots:
 
     void rikeyErrorRedaction()
     {
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("\"launch\" request failed with error: QNetworkReply::InternalServerError")));
         const TestCert pinned = TestCerts::makeSelfSigned("Pinned Launch Host");
         QSslServer httpsServer;
         QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();

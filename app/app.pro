@@ -179,6 +179,8 @@ SOURCES += \
     backend/nvhttp.cpp \
     backend/nvpairingmanager.cpp \
     backend/computermanager.cpp \
+    backend/processmetrics.cpp \
+    backend/streamsessionmanager.cpp \
     backend/boxartmanager.cpp \
     backend/certpinning.cpp \
     backend/lanpolicy.cpp \
@@ -205,6 +207,7 @@ SOURCES += \
     streaming/streamutils.cpp \
     streaming/video/adaptiverefinement.cpp \
     streaming/video/adaptiverefinement_codec.cpp \
+    streaming/video/clientgpumetrics.cpp \
     streaming/video/packed444.cpp \
     path.cpp \
     startuphardening.cpp \
@@ -227,6 +230,8 @@ HEADERS += \
     backend/sdslaunchparams.h \
     backend/nvpairingmanager.h \
     backend/computermanager.h \
+    backend/processmetrics.h \
+    backend/streamsessionmanager.h \
     backend/boxartmanager.h \
     backend/certpinning.h \
     backend/lanpolicy.h \
@@ -256,6 +261,7 @@ HEADERS += \
     settings/mappingmanager.h \
     gui/sdlgamepadkeynavigation.h \
     streaming/video/overlaymanager.h \
+    streaming/video/clientgpumetrics.h \
     backend/systemproperties.h
 
 # secure-desktop-stream: shared clipboard and in-stream file transfer
@@ -642,10 +648,7 @@ macx {
     APP_BUNDLE_RESOURCES.files = moonlight.icns
     APP_BUNDLE_RESOURCES.path = Contents/Resources
 
-    APP_BUNDLE_PLIST.files = $$OUT_PWD/Info.plist
-    APP_BUNDLE_PLIST.path = Contents
-
-    QMAKE_BUNDLE_DATA += APP_BUNDLE_RESOURCES APP_BUNDLE_PLIST
+    QMAKE_BUNDLE_DATA += APP_BUNDLE_RESOURCES
 
     !disable-prebuilts {
         APP_BUNDLE_FRAMEWORKS.files = $$files(../libs/mac/Frameworks/*.framework, true) $$files(../libs/mac/lib/*.dylib, true)

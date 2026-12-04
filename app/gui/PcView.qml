@@ -6,6 +6,7 @@ import ComputerModel 1.0
 
 import ComputerManager 1.0
 import StreamingPreferences 1.0
+import StreamSessionManager 1.0
 import SystemProperties 1.0
 import SdlGamepadKeyNavigation 1.0
 
@@ -113,25 +114,73 @@ CenteredGridView {
         padding: 12
 
         property alias pcContextMenu : pcContextMenuLoader.item
+        readonly property bool isStreamingLocally: model.uuid !== "" && StreamSessionManager.activeComputerUuids.indexOf(model.uuid) >= 0
+        readonly property var liveMetrics: (isStreamingLocally && StreamSessionManager.metricsRevision >= 0)
+                                           ? StreamSessionManager.streamMetrics(model.uuid)
+                                           : null
+
+        function formatMetricPct(val) {
+            if (val === undefined || val === null || val < 0) {
+                return "—"
+            }
+            return Math.round(val) + "%"
+        }
+
+        function formatMetricMem(bytes) {
+            if (bytes === undefined || bytes === null || bytes < 0) {
+                return "—"
+            }
+            if (bytes >= 1073741824) {
+                return (bytes / 1073741824).toFixed(1) + "G"
+            }
+            return Math.round(bytes / 1048576) + "M"
+        }
 
         background: Rectangle {
             anchors.fill: parent
             anchors.margins: 8
             radius: 12
-            color: pcCardDelegate.hovered || pcCardDelegate.highlighted
+            color: (pcCardDelegate.hovered || pcCardDelegate.highlighted || liveMetricsHover.containsMouse)
                    ? window.theme.bgHover
                    : window.theme.bgSurface
             border.width: pcCardDelegate.highlighted ? 2 : 1
             border.color: pcCardDelegate.highlighted ? window.theme.accent : window.theme.border
         }
 
+        Rectangle {
+            id: localStreamBadge
+            visible: pcCardDelegate.isStreamingLocally
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.margins: 14
+            z: 2
+            radius: 10
+            color: window.theme.successText
+            width: Math.min(localStreamBadgeLabel.implicitWidth + 14, pcCardDelegate.width - 28)
+            height: localStreamBadgeLabel.implicitHeight + 6
+
+            Label {
+                id: localStreamBadgeLabel
+                anchors.fill: parent
+                anchors.leftMargin: 7
+                anchors.rightMargin: 7
+                text: qsTr("Streaming")
+                color: "#ffffff"
+                font.pointSize: 9
+                font.weight: Font.DemiBold
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+            }
+        }
+
         Image {
             id: pcIcon
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.top: parent.top
-            anchors.topMargin: 28
-            width: 148
-            height: 148
+            anchors.topMargin: pcCardDelegate.isStreamingLocally ? 38 : 28
+            width: pcCardDelegate.isStreamingLocally ? 96 : 148
+            height: pcCardDelegate.isStreamingLocally ? 96 : 148
             source: window.tintedUrl(model.online ? window.theme.textPrimary : window.theme.textSecondary,
                                      "res/desktop_windows-48px.svg")
             sourceSize {
@@ -174,27 +223,143 @@ CenteredGridView {
             text: model.name
 
             anchors.top: pcIcon.bottom
-            anchors.topMargin: 12
-            anchors.bottom: parent.bottom
-            anchors.bottomMargin: 16
+            anchors.topMargin: pcCardDelegate.isStreamingLocally ? 6 : 12
+            anchors.bottom: pcCardDelegate.isStreamingLocally ? liveMetricsBox.top : parent.bottom
+            anchors.bottomMargin: pcCardDelegate.isStreamingLocally ? 6 : 16
             anchors.left: parent.left
             anchors.leftMargin: 18
             anchors.right: parent.right
             anchors.rightMargin: 18
             color: model.online ? window.theme.textPrimary : window.theme.textSecondary
-            font.pointSize: 20
+            font.pointSize: pcCardDelegate.isStreamingLocally ? 17 : 20
             font.weight: Font.Medium
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignTop
             wrapMode: Text.Wrap
+            maximumLineCount: pcCardDelegate.isStreamingLocally ? 1 : 2
             elide: Text.ElideRight
+        }
+
+        Rectangle {
+            id: liveMetricsBox
+            visible: pcCardDelegate.isStreamingLocally
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: 16
+            anchors.rightMargin: 16
+            anchors.bottomMargin: 16
+            height: liveMetricsColumn.implicitHeight + 12
+            radius: 8
+            color: window.theme.isDark ? "#1c2128" : "#f3f4f6"
+            border.width: 1
+            border.color: window.theme.border
+
+            Column {
+                id: liveMetricsColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: 8
+                anchors.rightMargin: 8
+                spacing: 3
+
+                RowLayout {
+                    width: parent.width
+                    spacing: 4
+
+                    Label {
+                        id: clientMetricTitle
+                        text: qsTr("Client")
+                        color: window.theme.accent
+                        font.pointSize: 8.5
+                        font.weight: Font.DemiBold
+                        Layout.minimumWidth: 34
+                        Layout.maximumWidth: 58
+                        elide: Text.ElideRight
+                    }
+
+                    Label {
+                        readonly property var m: pcCardDelegate.liveMetrics
+                        text: m ? ("CPU " + pcCardDelegate.formatMetricPct(m.clientCpu)
+                                   + " · GPU " + pcCardDelegate.formatMetricPct(m.clientGpu)
+                                   + " · " + pcCardDelegate.formatMetricMem(m.clientRamBytes)
+                                   + "/" + pcCardDelegate.formatMetricMem(m.clientVramBytes))
+                                : "—"
+                        color: window.theme.textPrimary
+                        font.pointSize: 8.5
+                        fontSizeMode: Text.HorizontalFit
+                        minimumPointSize: 6.5
+                        Layout.fillWidth: true
+                        elide: Text.ElideNone
+                        horizontalAlignment: Text.AlignRight
+                    }
+                }
+
+                RowLayout {
+                    width: parent.width
+                    spacing: 4
+
+                    Label {
+                        text: qsTr("Host")
+                        color: window.theme.successText
+                        font.pointSize: 8.5
+                        font.weight: Font.DemiBold
+                        Layout.minimumWidth: 34
+                        Layout.maximumWidth: 58
+                        elide: Text.ElideRight
+                    }
+
+                    Label {
+                        readonly property var m: pcCardDelegate.liveMetrics
+                        text: m ? ("CPU " + pcCardDelegate.formatMetricPct(m.hostCpu)
+                                   + " · GPU " + pcCardDelegate.formatMetricPct(m.hostGpu)
+                                   + " · " + pcCardDelegate.formatMetricMem(m.hostRamBytes)
+                                   + "/" + pcCardDelegate.formatMetricMem(m.hostVramBytes))
+                                : "—"
+                        color: window.theme.textPrimary
+                        font.pointSize: 8.5
+                        fontSizeMode: Text.HorizontalFit
+                        minimumPointSize: 6.5
+                        Layout.fillWidth: true
+                        elide: Text.ElideNone
+                        horizontalAlignment: Text.AlignRight
+                    }
+                }
+            }
+
+            MouseArea {
+                id: liveMetricsHover
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.NoButton
+            }
+
+            ToolTip.delay: 300
+            ToolTip.timeout: 6000
+            ToolTip.visible: liveMetricsHover.containsMouse
+            ToolTip.text: {
+                var m = pcCardDelegate.liveMetrics
+                if (!m) {
+                    return ""
+                }
+                return qsTr("Process resource usage (CPU · GPU · RAM / VRAM)\nMoonlight (Client): CPU %1 · GPU %2 · RAM %3 · VRAM %4\nSunshine (Host): CPU %5 · GPU %6 · RAM %7 · VRAM %8")
+                    .arg(pcCardDelegate.formatMetricPct(m.clientCpu))
+                    .arg(pcCardDelegate.formatMetricPct(m.clientGpu))
+                    .arg(pcCardDelegate.formatMetricMem(m.clientRamBytes))
+                    .arg(pcCardDelegate.formatMetricMem(m.clientVramBytes))
+                    .arg(pcCardDelegate.formatMetricPct(m.hostCpu))
+                    .arg(pcCardDelegate.formatMetricPct(m.hostGpu))
+                    .arg(pcCardDelegate.formatMetricMem(m.hostRamBytes))
+                    .arg(pcCardDelegate.formatMetricMem(m.hostVramBytes))
+            }
         }
 
         // Display a tooltip with the full name if it's truncated
         ToolTip.text: model.name
         ToolTip.delay: 1000
         ToolTip.timeout: 5000
-        ToolTip.visible: (hovered || highlighted) && pcNameText.truncated
+        ToolTip.visible: (hovered || highlighted) && !liveMetricsHover.containsMouse && pcNameText.truncated
 
         Loader {
             id: pcContextMenuLoader
@@ -206,6 +371,11 @@ CenteredGridView {
                     text: qsTr("PC Status: %1").arg(model.online ? qsTr("Online") : qsTr("Offline"))
                     font.bold: true
                     enabled: false
+                }
+                NavigableMenuItem {
+                    text: qsTr("Disconnect Stream")
+                    onTriggered: StreamSessionManager.stopStream(model.uuid)
+                    visible: pcCardDelegate.isStreamingLocally
                 }
                 NavigableMenuItem {
                     text: qsTr("View All Apps")
@@ -431,7 +601,6 @@ CenteredGridView {
         property bool hostOnline: true
         property bool capabilitiesKnown: true
         property bool supportsAdaptiveRefinement: false
-        property bool adaptiveRefinementEnabled: false
         property int adaptiveRefinementTolerance: 4
         property bool supportsHostEncoder: true
         property int hostEncoderConfig: StreamingPreferences.HEC_AUTO
@@ -440,38 +609,61 @@ CenteredGridView {
         property var adapters: []
         property string selectedAdapterId: ""
         property string selectedCaptureAdapterId: ""
-        property int matchHostResolutionOverride: -1
-        property int revertHostResolutionOverride: -1
+        property int videoModeOverride: -1
+        property int hostResolutionModeOverride: -1
         property int muteHostSpeakersOverride: -1
         property int gameOptimizationsOverride: -1
         property int quitAppAfterOverride: -1
-        property int losslessModeOverride: -1
+        property int videoDecoderOverride: -1
+        property int videoCodecOverride: -1
+        property int rendererOverride: -1
+        property int losslessDecoderOverride: -1
         property bool supportsLosslessVideo: false
         property int openGeneration: 0
 
-        readonly property bool effectiveMatchHostRes: matchHostResolutionOverride < 0
-                                                      ? StreamingPreferences.matchHostResolution
-                                                      : (matchHostResolutionOverride > 0)
+        readonly property int globalVideoMode: (StreamingPreferences.enableLosslessMode ||
+                                                StreamingPreferences.enableHdr ||
+                                                StreamingPreferences.enableYUV444 || true)
+                                               ? StreamingPreferences.videoMode()
+                                               : StreamingPreferences.VM_STANDARD
 
-        readonly property bool effectiveLosslessMode: (supportsLosslessVideo || !capabilitiesKnown) &&
-                                                      (losslessModeOverride < 0
-                                                       ? StreamingPreferences.enableLosslessMode
-                                                       : (losslessModeOverride > 0))
+        readonly property int globalHostResolutionMode: (StreamingPreferences.matchHostResolution ||
+                                                         StreamingPreferences.revertHostResolution || true)
+                                                        ? StreamingPreferences.hostResolutionMode()
+                                                        : StreamingPreferences.HRM_OFF
 
-        readonly property bool adaptiveRefinementWillActivate: adaptiveRefinementEnabled &&
+        readonly property int effectiveVideoMode: videoModeOverride < 0
+                                                  ? globalVideoMode
+                                                  : videoModeOverride
+
+        readonly property bool effectiveLosslessMode: effectiveVideoMode === StreamingPreferences.VM_LOSSLESS
+        readonly property bool effectiveAdaptiveRefinement: effectiveVideoMode === StreamingPreferences.VM_ADAPTIVE_REFINEMENT
+        readonly property bool effectiveHdr: effectiveVideoMode === StreamingPreferences.VM_HDR ||
+                                             effectiveVideoMode === StreamingPreferences.VM_HDR_YUV444
+        readonly property bool effectiveYuv444: effectiveVideoMode === StreamingPreferences.VM_YUV444 ||
+                                                effectiveVideoMode === StreamingPreferences.VM_HDR_YUV444
+
+        readonly property int effectiveVideoCodec: videoCodecOverride < 0
+                                                   ? StreamingPreferences.videoCodecConfig
+                                                   : videoCodecOverride
+
+        readonly property int effectiveRenderer: rendererOverride < 0
+                                                 ? StreamingPreferences.rendererSelection
+                                                 : rendererOverride
+
+        readonly property bool adaptiveRefinementWillActivate: effectiveAdaptiveRefinement &&
                                                                SystemProperties.isDarwin &&
                                                                (!capabilitiesKnown || supportsAdaptiveRefinement) &&
-                                                               !StreamingPreferences.enableHdr &&
                                                                !(SystemProperties.isDarwin &&
-                                                                 StreamingPreferences.rendererSelection !== StreamingPreferences.RS_AUTO &&
-                                                                 StreamingPreferences.rendererSelection !== StreamingPreferences.RS_METAL)
+                                                                 effectiveRenderer !== StreamingPreferences.RS_AUTO &&
+                                                                 effectiveRenderer !== StreamingPreferences.RS_METAL)
 
         width: Overlay.overlay ? Math.min(680, Math.max(360, Overlay.overlay.width - 40)) : 680
         standardButtons: Dialog.Ok | Dialog.Cancel
 
         onOpened: {
             SdlGamepadKeyNavigation.setUiNavMode(true)
-            adaptiveRefinementCheck.forceActiveFocus()
+            pcVideoModeComboBox.forceActiveFocus()
         }
 
         onClosed: {
@@ -490,8 +682,6 @@ CenteredGridView {
             hostOnline = !!cfg.hostOnline
             capabilitiesKnown = cfg.capabilitiesKnown === undefined ? true : !!cfg.capabilitiesKnown
             supportsAdaptiveRefinement = !!cfg.supportsAdaptiveTileRefinement
-            adaptiveRefinementEnabled = !!cfg.adaptiveTileRefinement
-            adaptiveRefinementCheck.checked = adaptiveRefinementEnabled
             adaptiveRefinementTolerance = cfg.adaptiveTileRefinementTolerance !== undefined ? cfg.adaptiveTileRefinementTolerance : 4
             adaptiveToleranceSlider.value = adaptiveRefinementTolerance
             supportsHostEncoder = cfg.supportsHostEncoder === undefined ? true : !!cfg.supportsHostEncoder
@@ -504,13 +694,16 @@ CenteredGridView {
             selectedCaptureAdapterId = resolveSelectedAdapterId(nextAdapters, cfg.selectedCaptureAdapterId)
             adapters = nextAdapters
 
-            matchHostResolutionOverride = cfg.matchHostResolutionOverride !== undefined ? cfg.matchHostResolutionOverride : -1
-            revertHostResolutionOverride = cfg.revertHostResolutionOverride !== undefined ? cfg.revertHostResolutionOverride : -1
+            supportsLosslessVideo = !!cfg.supportsLosslessVideo
+            videoModeOverride = cfg.videoModeOverride !== undefined ? cfg.videoModeOverride : -1
+            hostResolutionModeOverride = cfg.hostResolutionModeOverride !== undefined ? cfg.hostResolutionModeOverride : -1
             muteHostSpeakersOverride = cfg.muteHostSpeakersOverride !== undefined ? cfg.muteHostSpeakersOverride : -1
             gameOptimizationsOverride = cfg.gameOptimizationsOverride !== undefined ? cfg.gameOptimizationsOverride : -1
             quitAppAfterOverride = cfg.quitAppAfterOverride !== undefined ? cfg.quitAppAfterOverride : -1
-            supportsLosslessVideo = !!cfg.supportsLosslessVideo
-            losslessModeOverride = cfg.losslessModeOverride !== undefined ? cfg.losslessModeOverride : -1
+            videoDecoderOverride = cfg.videoDecoderOverride !== undefined ? cfg.videoDecoderOverride : -1
+            videoCodecOverride = cfg.videoCodecOverride !== undefined ? cfg.videoCodecOverride : -1
+            rendererOverride = cfg.rendererOverride !== undefined ? cfg.rendererOverride : -1
+            losslessDecoderOverride = cfg.losslessDecoderOverride !== undefined ? cfg.losslessDecoderOverride : -1
 
             pcSettingsFlickable.contentY = 0
             openGeneration += 1
@@ -561,38 +754,138 @@ CenteredGridView {
             pcCaptureAdapterComboBox.recalculateWidth()
         }
 
+        function enumGlobalLabel(key) {
+            switch (key) {
+            case "videoDecoder":
+                switch (StreamingPreferences.videoDecoderSelection) {
+                case StreamingPreferences.VDS_FORCE_SOFTWARE: return qsTr("Software")
+                case StreamingPreferences.VDS_FORCE_HARDWARE: return qsTr("Hardware")
+                default: return qsTr("Automatic")
+                }
+            case "videoCodec":
+                switch (StreamingPreferences.videoCodecConfig) {
+                case StreamingPreferences.VCC_FORCE_H264: return "H.264"
+                case StreamingPreferences.VCC_FORCE_HEVC: return "HEVC"
+                case StreamingPreferences.VCC_FORCE_AV1: return "AV1"
+                default: return qsTr("Automatic")
+                }
+            case "renderer":
+                switch (StreamingPreferences.rendererSelection) {
+                case StreamingPreferences.RS_VULKAN: return "Vulkan"
+                case StreamingPreferences.RS_METAL: return "Metal"
+                case StreamingPreferences.RS_AVSBDL: return "AVSampleBufferDisplayLayer"
+                default: return qsTr("Automatic")
+                }
+            case "losslessDecoder":
+                switch (StreamingPreferences.losslessDecoderMode) {
+                case StreamingPreferences.LDM_GPU: return qsTr("GPU Compute")
+                case StreamingPreferences.LDM_CPU: return qsTr("CPU SIMD")
+                default: return qsTr("Automatic")
+                }
+            default:
+                return ""
+            }
+        }
+
+        function enumValue(key) {
+            switch (key) {
+            case "videoDecoder": return videoDecoderOverride
+            case "videoCodec": return videoCodecOverride
+            case "renderer": return rendererOverride
+            case "losslessDecoder": return losslessDecoderOverride
+            default: return -1
+            }
+        }
+
+        function setEnumValue(key, val) {
+            switch (key) {
+            case "videoDecoder":
+                videoDecoderOverride = val
+                break
+            case "videoCodec":
+                videoCodecOverride = val
+                break
+            case "renderer":
+                rendererOverride = val
+                break
+            case "losslessDecoder":
+                losslessDecoderOverride = val
+                break
+            }
+        }
+
+        function enumChoices(key) {
+            var list = [{ text: qsTr("Global Default (%1)").arg(enumGlobalLabel(key)), val: -1 }]
+            switch (key) {
+            case "videoDecoder":
+                list.push({ text: qsTr("Automatic"), val: StreamingPreferences.VDS_AUTO })
+                list.push({ text: qsTr("Force software decoding"), val: StreamingPreferences.VDS_FORCE_SOFTWARE })
+                list.push({ text: qsTr("Force hardware decoding"), val: StreamingPreferences.VDS_FORCE_HARDWARE })
+                break
+            case "videoCodec":
+                list.push({ text: qsTr("Automatic"), val: StreamingPreferences.VCC_AUTO })
+                list.push({ text: "H.264", val: StreamingPreferences.VCC_FORCE_H264 })
+                list.push({ text: "HEVC (H.265)", val: StreamingPreferences.VCC_FORCE_HEVC })
+                list.push({ text: "AV1", val: StreamingPreferences.VCC_FORCE_AV1 })
+                break
+            case "renderer":
+                list.push({ text: qsTr("Automatic"), val: StreamingPreferences.RS_AUTO })
+                list.push({ text: "Vulkan", val: StreamingPreferences.RS_VULKAN })
+                list.push({ text: "Metal", val: StreamingPreferences.RS_METAL })
+                list.push({ text: "AVSampleBufferDisplayLayer", val: StreamingPreferences.RS_AVSBDL })
+                break
+            case "losslessDecoder":
+                list.push({ text: qsTr("Automatic (GPU Compute / CPU)"), val: StreamingPreferences.LDM_AUTO })
+                list.push({ text: qsTr("GPU Compute (Metal / D3D11 / Vulkan)"), val: StreamingPreferences.LDM_GPU })
+                list.push({ text: qsTr("CPU SIMD (Software + SDL/Native)"), val: StreamingPreferences.LDM_CPU })
+                break
+            }
+            return list
+        }
+
+        function videoModeShortLabel(mode) {
+            switch (mode) {
+            case StreamingPreferences.VM_YUV444: return qsTr("YUV 4:4:4")
+            case StreamingPreferences.VM_ADAPTIVE_REFINEMENT: return qsTr("Adaptive Lossless Text")
+            case StreamingPreferences.VM_HDR: return qsTr("HDR")
+            case StreamingPreferences.VM_HDR_YUV444: return qsTr("HDR + YUV 4:4:4")
+            case StreamingPreferences.VM_LOSSLESS: return qsTr("Bit-Exact Lossless")
+            case StreamingPreferences.VM_STANDARD:
+            default:
+                return qsTr("Standard (4:2:0)")
+            }
+        }
+
+        function hostResolutionShortLabel(mode) {
+            switch (mode) {
+            case StreamingPreferences.HRM_MATCH_KEEP: return qsTr("Match (Keep)")
+            case StreamingPreferences.HRM_MATCH_REVERT: return qsTr("Match & Revert")
+            case StreamingPreferences.HRM_OFF:
+            default:
+                return qsTr("Off")
+            }
+        }
+
         function overrideGlobalDefault(key) {
             switch (key) {
-            case "matchHostResolution": return StreamingPreferences.matchHostResolution
-            case "revertHostResolution": return StreamingPreferences.revertHostResolution
             case "muteHostSpeakers": return !StreamingPreferences.playAudioOnHost
             case "gameOptimizations": return StreamingPreferences.gameOptimizations
             case "quitAppAfter": return StreamingPreferences.quitAppAfter
-            case "losslessMode": return StreamingPreferences.enableLosslessMode
             default: return false
             }
         }
 
         function overrideValue(key) {
             switch (key) {
-            case "matchHostResolution": return matchHostResolutionOverride
-            case "revertHostResolution": return revertHostResolutionOverride
             case "muteHostSpeakers": return muteHostSpeakersOverride
             case "gameOptimizations": return gameOptimizationsOverride
             case "quitAppAfter": return quitAppAfterOverride
-            case "losslessMode": return losslessModeOverride
             default: return -1
             }
         }
 
         function setOverrideValue(key, state) {
             switch (key) {
-            case "matchHostResolution":
-                matchHostResolutionOverride = state
-                break
-            case "revertHostResolution":
-                revertHostResolutionOverride = state
-                break
             case "muteHostSpeakers":
                 muteHostSpeakersOverride = state
                 break
@@ -602,36 +895,17 @@ CenteredGridView {
             case "quitAppAfter":
                 quitAppAfterOverride = state
                 break
-            case "losslessMode":
-                losslessModeOverride = state
-                break
             }
-        }
-
-        function overrideRowEnabled(key) {
-            if (key === "revertHostResolution") {
-                return effectiveMatchHostRes
-            }
-            if (key === "losslessMode") {
-                return pcSettingsDialog.supportsLosslessVideo
-            }
-            return true
         }
 
         function overrideToolTip(key) {
             switch (key) {
-            case "matchHostResolution":
-                return qsTr("Switches the host desktop resolution and refresh rate to match your Moonlight stream resolution on launch (when supported by Sunshine).")
-            case "revertHostResolution":
-                return qsTr("Restores the host desktop to its original resolution when the stream disconnects. Leaving this off keeps the stream resolution on the host.")
             case "muteHostSpeakers":
                 return qsTr("You must restart any game currently in progress for this setting to take effect.")
             case "gameOptimizations":
                 return qsTr("Lets the host apply optimized game or session display settings for streaming.")
             case "quitAppAfter":
                 return qsTr("This will close the app or game you are streaming when you end your stream. You will lose any unsaved progress!")
-            case "losslessMode":
-                return qsTr("Overrides the global bit-exact RGB24 lossless mode (SDLL v1) setting for this PC.")
             default:
                 return ""
             }
@@ -640,15 +914,17 @@ CenteredGridView {
         onAccepted: {
             if (pcIndex >= 0 && pcFingerprint.length > 0) {
                 var payload = {
-                    "adaptiveTileRefinement": adaptiveRefinementEnabled,
+                    "videoModeOverride": videoModeOverride,
+                    "hostResolutionModeOverride": hostResolutionModeOverride,
                     "adaptiveTileRefinementTolerance": adaptiveRefinementTolerance,
                     "hostEncoderConfig": hostEncoderConfig,
-                    "matchHostResolutionOverride": matchHostResolutionOverride,
-                    "revertHostResolutionOverride": revertHostResolutionOverride,
                     "muteHostSpeakersOverride": muteHostSpeakersOverride,
                     "gameOptimizationsOverride": gameOptimizationsOverride,
                     "quitAppAfterOverride": quitAppAfterOverride,
-                    "losslessModeOverride": losslessModeOverride
+                    "videoDecoderOverride": videoDecoderOverride,
+                    "videoCodecOverride": videoCodecOverride,
+                    "rendererOverride": rendererOverride,
+                    "losslessDecoderOverride": losslessDecoderOverride
                 }
                 if (hasMultipleAdapters) {
                     payload["selectedAdapterId"] = selectedAdapterId
@@ -699,144 +975,294 @@ CenteredGridView {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 8
+                        spacing: 10
 
-                        CheckBox {
-                            id: adaptiveRefinementCheck
+                        RowLayout {
                             Layout.fillWidth: true
-                            text: qsTr("Adaptive dirty-tile lossless refinement")
-                            onToggled: pcSettingsDialog.adaptiveRefinementEnabled = checked
-                        }
-
-                        Rectangle {
-                            id: adaptiveInfoButton
-                            width: 18
-                            height: 18
-                            radius: 9
-                            color: adaptiveInfoHover.containsMouse || pinned ? window.theme.accentHoverBg : "transparent"
-                            border.width: 1
-                            border.color: adaptiveInfoHover.containsMouse || pinned ? window.theme.accent : window.theme.textSecondary
-
-                            property bool pinned: false
+                            spacing: 6
 
                             Label {
-                                anchors.centerIn: parent
-                                text: "i"
-                                color: adaptiveInfoHover.containsMouse || adaptiveInfoButton.pinned ? window.theme.accent : window.theme.textSecondary
-                                font.bold: true
-                                font.pointSize: 9
+                                text: qsTr("Video mode")
+                                wrapMode: Text.Wrap
                             }
 
-                            Timer {
-                                id: adaptiveInfoHoverTimer
-                                interval: 150
-                                onTriggered: {
-                                    if (adaptiveInfoHover.containsMouse && !adaptiveInfoToolTip.opened) {
-                                        adaptiveInfoToolTip.open()
+                            Rectangle {
+                                id: adaptiveInfoButton
+                                width: 18
+                                height: 18
+                                radius: 9
+                                color: adaptiveInfoHover.containsMouse || pinned ? window.theme.accentHoverBg : "transparent"
+                                border.width: 1
+                                border.color: adaptiveInfoHover.containsMouse || pinned ? window.theme.accent : window.theme.textSecondary
+
+                                property bool pinned: false
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    text: "i"
+                                    color: adaptiveInfoHover.containsMouse || adaptiveInfoButton.pinned ? window.theme.accent : window.theme.textSecondary
+                                    font.bold: true
+                                    font.pointSize: 9
+                                }
+
+                                Timer {
+                                    id: adaptiveInfoHoverTimer
+                                    interval: 150
+                                    onTriggered: {
+                                        if (adaptiveInfoHover.containsMouse && !adaptiveInfoToolTip.opened) {
+                                            adaptiveInfoToolTip.open()
+                                        }
                                     }
+                                }
+
+                                MouseArea {
+                                    id: adaptiveInfoHover
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onEntered: {
+                                        if (!adaptiveInfoButton.pinned) {
+                                            adaptiveInfoHoverTimer.restart()
+                                        }
+                                    }
+                                    onExited: {
+                                        adaptiveInfoHoverTimer.stop()
+                                        if (!adaptiveInfoButton.pinned) {
+                                            adaptiveInfoToolTip.close()
+                                        }
+                                    }
+                                    onClicked: {
+                                        adaptiveInfoHoverTimer.stop()
+                                        if (adaptiveInfoButton.pinned) {
+                                            adaptiveInfoButton.pinned = false
+                                            adaptiveInfoToolTip.close()
+                                        } else {
+                                            adaptiveInfoButton.pinned = true
+                                            adaptiveInfoToolTip.open()
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    id: adaptiveInfoTextHelper
+                                    visible: false
+                                    font: adaptiveInfoToolTip.font
+                                    textFormat: Text.PlainText
+                                    text: adaptiveInfoToolTip.text
+                                }
+
+                                StyledToolTip {
+                                    id: adaptiveInfoToolTip
+                                    parent: adaptiveInfoButton
+                                    timeout: -1
+                                    closePolicy: adaptiveInfoButton.pinned
+                                                 ? (Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent)
+                                                 : Popup.NoAutoClose
+                                    contentWidth: Math.min(adaptiveInfoTextHelper.width, 380)
+                                    text: qsTr("Video modes are mutually exclusive per session:\n• Standard (4:2:0): fastest for games/video.\n• YUV 4:4:4: full chroma for sharp text.\n• Adaptive Lossless Text (macOS): fast 4:2:0 motion + lossless RGB over paired mTLS ONLY for settled 64x64 text/UI tiles.\n• Bit-Exact Lossless: pixel-exact RGB24 over LAN.")
+                                    onClosed: adaptiveInfoButton.pinned = false
                                 }
                             }
 
-                            MouseArea {
-                                id: adaptiveInfoHover
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onEntered: {
-                                    if (!adaptiveInfoButton.pinned) {
-                                        adaptiveInfoHoverTimer.restart()
+                            Item {
+                                Layout.fillWidth: true
+                            }
+                        }
+
+                        AutoResizingComboBox {
+                            id: pcVideoModeComboBox
+                            maximumWidth: 400
+                            textRole: "text"
+                            enabledRole: "itemEnabled"
+                            readonly property int dialogOpenGen: pcSettingsDialog.openGeneration
+                            readonly property int currentOverrideVal: pcSettingsDialog.videoModeOverride
+
+                            function buildModel() {
+                                var hdrOk = SystemProperties.supportsHdr
+                                var adaptiveOk = SystemProperties.isDarwin && (!pcSettingsDialog.capabilitiesKnown || pcSettingsDialog.supportsAdaptiveRefinement)
+                                var losslessOk = !pcSettingsDialog.capabilitiesKnown || pcSettingsDialog.supportsLosslessVideo
+                                var saved = pcSettingsDialog.videoModeOverride
+                                return [
+                                    {
+                                        text: qsTr("Global Default (%1)").arg(pcSettingsDialog.videoModeShortLabel(pcSettingsDialog.globalVideoMode)),
+                                        val: -1,
+                                        itemEnabled: true
+                                    },
+                                    {
+                                        text: qsTr("Standard (YUV 4:2:0 SDR)"),
+                                        val: StreamingPreferences.VM_STANDARD,
+                                        itemEnabled: true
+                                    },
+                                    {
+                                        text: qsTr("YUV 4:4:4 (Sharp Text / Desktop)"),
+                                        val: StreamingPreferences.VM_YUV444,
+                                        itemEnabled: true
+                                    },
+                                    {
+                                        text: adaptiveOk
+                                              ? qsTr("Adaptive Lossless Text (4:2:0 + RGB Tiles)")
+                                              : (!SystemProperties.isDarwin
+                                                 ? qsTr("Adaptive Lossless Text (macOS Metal only)")
+                                                 : qsTr("Adaptive Lossless Text (Unsupported by host)")),
+                                        val: StreamingPreferences.VM_ADAPTIVE_REFINEMENT,
+                                        itemEnabled: adaptiveOk || saved === StreamingPreferences.VM_ADAPTIVE_REFINEMENT
+                                    },
+                                    {
+                                        text: hdrOk ? qsTr("HDR (10-bit)") : qsTr("HDR (10-bit — Unsupported on client)"),
+                                        val: StreamingPreferences.VM_HDR,
+                                        itemEnabled: hdrOk || saved === StreamingPreferences.VM_HDR
+                                    },
+                                    {
+                                        text: hdrOk ? qsTr("HDR + YUV 4:4:4 (10-bit Native)") : qsTr("HDR + YUV 4:4:4 (Unsupported on client)"),
+                                        val: StreamingPreferences.VM_HDR_YUV444,
+                                        itemEnabled: hdrOk || saved === StreamingPreferences.VM_HDR_YUV444
+                                    },
+                                    {
+                                        text: losslessOk ? qsTr("Bit-Exact Lossless (RGB24 — SDLL v1)") : qsTr("Bit-Exact Lossless (Unsupported by host)"),
+                                        val: StreamingPreferences.VM_LOSSLESS,
+                                        itemEnabled: losslessOk || saved === StreamingPreferences.VM_LOSSLESS
                                     }
-                                }
-                                onExited: {
-                                    adaptiveInfoHoverTimer.stop()
-                                    if (!adaptiveInfoButton.pinned) {
-                                        adaptiveInfoToolTip.close()
-                                    }
-                                }
-                                onClicked: {
-                                    adaptiveInfoHoverTimer.stop()
-                                    if (adaptiveInfoButton.pinned) {
-                                        adaptiveInfoButton.pinned = false
-                                        adaptiveInfoToolTip.close()
-                                    } else {
-                                        adaptiveInfoButton.pinned = true
-                                        adaptiveInfoToolTip.open()
-                                    }
-                                }
+                                ]
                             }
 
-                            Text {
-                                id: adaptiveInfoTextHelper
-                                visible: false
-                                font: adaptiveInfoToolTip.font
-                                textFormat: Text.PlainText
-                                text: adaptiveInfoToolTip.text
+                            function syncIndex() {
+                                var targetVal = pcSettingsDialog.videoModeOverride
+                                var idx = 0
+                                for (var i = 0; i < model.length; i++) {
+                                    if (model[i].val === targetVal) {
+                                        idx = i
+                                        break
+                                    }
+                                }
+                                currentIndex = idx
+                                recalculateWidth()
                             }
 
-                            StyledToolTip {
-                                id: adaptiveInfoToolTip
-                                parent: adaptiveInfoButton
-                                timeout: -1
-                                closePolicy: adaptiveInfoButton.pinned
-                                             ? (Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent)
-                                             : Popup.NoAutoClose
-                                contentWidth: Math.min(adaptiveInfoTextHelper.width, 380)
-                                text: qsTr("Streams fast native 4:2:0 video for maximum FPS and low latency in games/video, and sends lossless RGB over paired mTLS ONLY for settled 64x64 text/UI tiles with a GPU zero-ghosting check (|Y_video - Y_ref| <= eps).\n\nTurn ON for IDE, terminal, code editor, or desktop work.\nTurn OFF for pure gaming or full-screen video playback.")
-                                onClosed: adaptiveInfoButton.pinned = false
+                            model: buildModel()
+                            Component.onCompleted: syncIndex()
+                            onDialogOpenGenChanged: {
+                                model = buildModel()
+                                syncIndex()
+                            }
+                            onCurrentOverrideValChanged: syncIndex()
+                            onActivated: {
+                                if (currentIndex >= 0 && currentIndex < model.length) {
+                                    pcSettingsDialog.videoModeOverride = model[currentIndex].val
+                                }
                             }
                         }
                     }
 
-                    Label {
-                        readonly property bool badRenderer: SystemProperties.isDarwin &&
-                                                            StreamingPreferences.rendererSelection !== StreamingPreferences.RS_AUTO &&
-                                                            StreamingPreferences.rendererSelection !== StreamingPreferences.RS_METAL
-                        readonly property bool hasConflict: pcSettingsDialog.adaptiveRefinementEnabled && (
-                            !SystemProperties.isDarwin ||
-                            (pcSettingsDialog.capabilitiesKnown && !pcSettingsDialog.supportsAdaptiveRefinement) ||
-                            StreamingPreferences.enableHdr ||
-                            badRenderer
-                        )
-
+                    InlineNoticeBanner {
+                        id: pcVideoModeBanner
                         Layout.fillWidth: true
-                        Layout.leftMargin: adaptiveRefinementCheck.indicator ? (adaptiveRefinementCheck.leftPadding + adaptiveRefinementCheck.indicator.width + adaptiveRefinementCheck.spacing) : 32
-                        Layout.topMargin: -8
-                        wrapMode: Text.WordWrap
-                        font.pointSize: 10
-                        color: hasConflict ? window.theme.warningText : (pcSettingsDialog.adaptiveRefinementEnabled && (!pcSettingsDialog.capabilitiesKnown || StreamingPreferences.enableYUV444) ? window.theme.infoText : window.theme.textSecondary)
-                        textFormat: Text.PlainText
+
+                        readonly property int mode: pcSettingsDialog.effectiveVideoMode
+                        readonly property bool nonMetalRenderer: SystemProperties.isDarwin &&
+                                                                 pcSettingsDialog.effectiveRenderer !== StreamingPreferences.RS_AUTO &&
+                                                                 pcSettingsDialog.effectiveRenderer !== StreamingPreferences.RS_METAL
+                        readonly property bool hostMissingLossless: mode === StreamingPreferences.VM_LOSSLESS &&
+                                                                    pcSettingsDialog.capabilitiesKnown &&
+                                                                    !pcSettingsDialog.supportsLosslessVideo
+                        readonly property bool adaptiveNotDarwin: mode === StreamingPreferences.VM_ADAPTIVE_REFINEMENT && !SystemProperties.isDarwin
+                        readonly property bool hostMissingAdaptive: mode === StreamingPreferences.VM_ADAPTIVE_REFINEMENT &&
+                                                                    SystemProperties.isDarwin &&
+                                                                    pcSettingsDialog.capabilitiesKnown &&
+                                                                    !pcSettingsDialog.supportsAdaptiveRefinement
+                        readonly property bool adaptiveRendererConflict: mode === StreamingPreferences.VM_ADAPTIVE_REFINEMENT &&
+                                                                         SystemProperties.isDarwin &&
+                                                                         nonMetalRenderer
+                        readonly property bool clientMissingHdr: pcSettingsDialog.effectiveHdr && !SystemProperties.supportsHdr
+                        readonly property bool hdrH264Conflict: pcSettingsDialog.effectiveHdr &&
+                                                                 !clientMissingHdr &&
+                                                                 pcSettingsDialog.effectiveVideoCodec === StreamingPreferences.VCC_FORCE_H264
+                        readonly property bool yuv444CodecConflict: mode === StreamingPreferences.VM_YUV444 &&
+                                                                    (pcSettingsDialog.effectiveVideoCodec === StreamingPreferences.VCC_FORCE_H264 ||
+                                                                     pcSettingsDialog.effectiveVideoCodec === StreamingPreferences.VCC_FORCE_AV1)
+                        readonly property bool yuv444RendererConflict: mode === StreamingPreferences.VM_YUV444 && nonMetalRenderer
+                        readonly property bool hasWarning: hostMissingLossless || adaptiveNotDarwin || hostMissingAdaptive ||
+                                                         adaptiveRendererConflict || clientMissingHdr || hdrH264Conflict ||
+                                                         yuv444CodecConflict || yuv444RendererConflict
+
+                        severity: hasWarning
+                                  ? "warning"
+                                  : (mode === StreamingPreferences.VM_STANDARD ? "muted" : "info")
                         text: {
-                            if (!pcSettingsDialog.adaptiveRefinementEnabled) {
-                                return qsTr("Off by default for pure 4:2:0 gaming speed. Enable per PC for razor-sharp RGB text tiles over Metal.")
+                            if (hostMissingLossless) {
+                                return qsTr("Conflict: Bit-exact lossless mode is selected (or inherited from Global), but this host does not advertise lossless_video.")
                             }
-                            if (!SystemProperties.isDarwin) {
-                                return qsTr("Conflict: Adaptive dirty-tile lossless refinement requires the macOS Metal renderer.")
+                            if (mode === StreamingPreferences.VM_LOSSLESS) {
+                                return qsTr("Bit-exact RGB24 streaming over LAN. Bypasses lossy video decoder, codec, renderer, and host encoder settings for this PC.")
                             }
-                            if (!pcSettingsDialog.capabilitiesKnown) {
-                                return qsTr("Host is offline; adaptive_tile_refinement support will be verified on connect.")
+                            if (adaptiveNotDarwin) {
+                                return qsTr("Conflict: Adaptive Lossless Text requires the macOS Metal renderer.")
                             }
-                            if (!pcSettingsDialog.supportsAdaptiveRefinement) {
+                            if (hostMissingAdaptive) {
                                 return qsTr("Conflict: This host does not currently advertise adaptive_tile_refinement.")
                             }
-                            if (StreamingPreferences.enableHdr) {
-                                return qsTr("Conflict: HDR is enabled in Global Settings. Turn off HDR to use adaptive dirty-tile refinement (HDR takes precedence).")
+                            if (adaptiveRendererConflict) {
+                                return qsTr("Conflict: Active renderer is not Metal. Switch Client renderer to Metal or Automatic to activate Adaptive Lossless Text.")
                             }
-                            if (badRenderer) {
-                                return qsTr("Conflict: A non-Metal renderer is selected in Global Settings. Switch Video Renderer to Automatic or Metal to activate adaptive tile refinement.")
+                            if (mode === StreamingPreferences.VM_ADAPTIVE_REFINEMENT) {
+                                if (!pcSettingsDialog.capabilitiesKnown) {
+                                    return qsTr("Host is offline; adaptive_tile_refinement support will be verified on connect.")
+                                }
+                                return qsTr("Active: Streams native 4:2:0 with mTLS lossless QOI-RGB24 refinement on settled 64x64 text/UI tiles.")
                             }
-                            if (StreamingPreferences.enableYUV444) {
-                                return qsTr("Note: Global YUV 4:4:4 is suppressed for this PC so motion uses fast 4:2:0 while static 64x64 text/UI tiles stay lossless RGB.")
+                            if (clientMissingHdr) {
+                                return qsTr("Conflict: HDR is not supported on this client display.")
                             }
-                            return qsTr("Active: Streams native 4:2:0 with mTLS lossless QOI-RGB24 refinement on settled 64x64 text/UI tiles.")
+                            if (hdrH264Conflict) {
+                                return qsTr("Conflict: H.264 does not support 10-bit HDR. Switch Video codec for this PC to Automatic, HEVC, or AV1.")
+                            }
+                            if (mode === StreamingPreferences.VM_HDR_YUV444) {
+                                return qsTr("10-bit HDR + YUV 4:4:4 requires a host with native 10-bit 4:4:4 support.")
+                            }
+                            if (mode === StreamingPreferences.VM_HDR) {
+                                return qsTr("10-bit HDR streaming active for this PC.")
+                            }
+                            if (yuv444CodecConflict) {
+                                return qsTr("Packed hardware 4:4:4 requires Automatic or HEVC codec; H.264/AV1 falls back to 4:2:0 on hosts without native 4:4:4.")
+                            }
+                            if (yuv444RendererConflict) {
+                                return qsTr("Packed hardware 4:4:4 requires Automatic or Metal renderer on macOS; Vulkan/AVSampleBufferDisplayLayer falls back to 4:2:0.")
+                            }
+                            if (mode === StreamingPreferences.VM_YUV444) {
+                                return SystemProperties.isDarwin
+                                    ? qsTr("Uses native 4:4:4 when supported, or packed 10-bit HEVC YCoCg-R 4:4:4 via Metal.")
+                                    : qsTr("Uses native 4:4:4 when supported (falls back to 4:2:0 on unsupported hosts).")
+                            }
+                            return qsTr("Standard 4:2:0 SDR streaming with lowest latency and bandwidth.")
+                        }
+                        actionText: {
+                            if (hostMissingLossless || adaptiveNotDarwin || hostMissingAdaptive || clientMissingHdr) {
+                                return qsTr("Use Standard for this PC")
+                            }
+                            if (adaptiveRendererConflict || yuv444RendererConflict) {
+                                return qsTr("Use Metal for this PC")
+                            }
+                            if (hdrH264Conflict || yuv444CodecConflict) {
+                                return qsTr("Use Automatic codec for this PC")
+                            }
+                            return ""
+                        }
+                        onActionTriggered: {
+                            if (hostMissingLossless || adaptiveNotDarwin || hostMissingAdaptive || clientMissingHdr) {
+                                pcSettingsDialog.videoModeOverride = StreamingPreferences.VM_STANDARD
+                            } else if (adaptiveRendererConflict || yuv444RendererConflict) {
+                                pcSettingsDialog.rendererOverride = StreamingPreferences.RS_METAL
+                            } else if (hdrH264Conflict || yuv444CodecConflict) {
+                                pcSettingsDialog.videoCodecOverride = StreamingPreferences.VCC_AUTO
+                            }
                         }
                     }
 
                     ColumnLayout {
                         id: adaptiveToleranceGroup
                         Layout.fillWidth: true
-                        Layout.leftMargin: adaptiveRefinementCheck.indicator ? (adaptiveRefinementCheck.leftPadding + adaptiveRefinementCheck.indicator.width + adaptiveRefinementCheck.spacing) : 32
+                        Layout.leftMargin: 16
                         spacing: 4
-                        visible: pcSettingsDialog.adaptiveRefinementEnabled
+                        visible: pcSettingsDialog.effectiveAdaptiveRefinement
                         enabled: !pcSettingsDialog.effectiveLosslessMode
                         opacity: enabled ? 1.0 : 0.45
 
@@ -913,10 +1339,64 @@ CenteredGridView {
                         }
                     }
 
+                    Repeater {
+                        model: [
+                            { key: "videoDecoder", label: qsTr("Client video decoder"), rowVisible: true, isLosslessOnly: false },
+                            { key: "videoCodec", label: qsTr("Video codec"), rowVisible: true, isLosslessOnly: false },
+                            { key: "renderer", label: qsTr("Client renderer"), rowVisible: SystemProperties.isDarwin, isLosslessOnly: false },
+                            { key: "losslessDecoder", label: qsTr("Lossless decoder"), rowVisible: pcSettingsDialog.effectiveLosslessMode, isLosslessOnly: true }
+                        ]
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            visible: modelData.rowVisible
+                            enabled: modelData.isLosslessOnly || !pcSettingsDialog.effectiveLosslessMode
+                            opacity: enabled ? 1.0 : 0.45
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: modelData.label
+                                wrapMode: Text.Wrap
+                            }
+
+                            AutoResizingComboBox {
+                                id: enumOverrideCombo
+                                maximumWidth: 400
+                                textRole: "text"
+                                readonly property int dialogOpenGen: pcSettingsDialog.openGeneration
+                                readonly property int currentVal: pcSettingsDialog.enumValue(modelData.key)
+                                model: pcSettingsDialog.enumChoices(modelData.key)
+                                function syncIndex() {
+                                    var targetVal = pcSettingsDialog.enumValue(modelData.key)
+                                    var idx = 0
+                                    for (var i = 0; i < model.length; i++) {
+                                        if (model[i].val === targetVal) {
+                                            idx = i
+                                            break
+                                        }
+                                    }
+                                    currentIndex = idx
+                                    recalculateWidth()
+                                }
+                                Component.onCompleted: syncIndex()
+                                onDialogOpenGenChanged: syncIndex()
+                                onCurrentValChanged: syncIndex()
+                                onModelChanged: syncIndex()
+                                onActivated: {
+                                    if (currentIndex >= 0 && currentIndex < model.length) {
+                                        pcSettingsDialog.setEnumValue(modelData.key, model[currentIndex].val)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 10
-                        enabled: !pcSettingsDialog.capabilitiesKnown || pcSettingsDialog.supportsHostEncoder
+                        enabled: (!pcSettingsDialog.capabilitiesKnown || pcSettingsDialog.supportsHostEncoder) && !pcSettingsDialog.effectiveLosslessMode
+                        opacity: !pcSettingsDialog.effectiveLosslessMode ? 1.0 : 0.45
 
                         Label {
                             Layout.fillWidth: true
@@ -959,12 +1439,13 @@ CenteredGridView {
                         wrapMode: Text.WordWrap
                         font.pointSize: 10
                         visible: !pcSettingsDialog.capabilitiesKnown ||
+                                 pcSettingsDialog.effectiveLosslessMode ||
                                  !pcSettingsDialog.supportsHostEncoder ||
-                                 (StreamingPreferences.enableYUV444 &&
+                                 (pcSettingsDialog.effectiveYuv444 &&
                                   !pcSettingsDialog.adaptiveRefinementWillActivate &&
                                   (pcSettingsDialog.hostEncoderConfig === StreamingPreferences.HEC_SOFTWARE ||
                                    pcSettingsDialog.hostEncoderConfig === StreamingPreferences.HEC_HARDWARE_VULKAN))
-                        color: (!pcSettingsDialog.capabilitiesKnown)
+                        color: (!pcSettingsDialog.capabilitiesKnown || pcSettingsDialog.effectiveLosslessMode)
                                ? window.theme.infoText
                                : (!pcSettingsDialog.supportsHostEncoder || pcSettingsDialog.hostEncoderConfig === StreamingPreferences.HEC_HARDWARE_VULKAN
                                   ? window.theme.warningText : window.theme.infoText)
@@ -972,6 +1453,9 @@ CenteredGridView {
                         text: {
                             if (!pcSettingsDialog.capabilitiesKnown) {
                                 return qsTr("Host is offline; encoder capabilities will be verified on connect.")
+                            }
+                            if (pcSettingsDialog.effectiveLosslessMode) {
+                                return qsTr("Note: Lossy host video encoder selection is bypassed while Bit-exact lossless mode (RGB24) is active.")
                             }
                             if (!pcSettingsDialog.supportsHostEncoder) {
                                 return qsTr("This host does not advertise per-session host encoder selection.")
@@ -1062,11 +1546,64 @@ CenteredGridView {
                         color: window.theme.accent
                     }
 
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Host resolution matching")
+                            wrapMode: Text.Wrap
+
+                            MouseArea {
+                                id: hostResTipHover
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                acceptedButtons: Qt.NoButton
+                            }
+                            ToolTip.delay: 800
+                            ToolTip.timeout: 6000
+                            ToolTip.visible: hostResTipHover.containsMouse
+                            ToolTip.text: qsTr("Overrides the global host resolution matching and revert behavior for this PC.")
+                        }
+
+                        AutoResizingComboBox {
+                            id: pcHostResolutionComboBox
+                            maximumWidth: 260
+                            textRole: "text"
+                            readonly property int dialogOpenGen: pcSettingsDialog.openGeneration
+                            readonly property int globalMode: pcSettingsDialog.globalHostResolutionMode
+                            model: [
+                                { text: qsTr("Global Default (%1)").arg(pcSettingsDialog.hostResolutionShortLabel(globalMode)), val: -1 },
+                                { text: qsTr("Off (Keep host resolution)"), val: StreamingPreferences.HRM_OFF },
+                                { text: qsTr("Match while streaming (Keep after)"), val: StreamingPreferences.HRM_MATCH_KEEP },
+                                { text: qsTr("Match & revert on disconnect"), val: StreamingPreferences.HRM_MATCH_REVERT }
+                            ]
+                            function syncIndex() {
+                                var targetVal = pcSettingsDialog.hostResolutionModeOverride
+                                var idx = 0
+                                for (var i = 0; i < model.length; i++) {
+                                    if (model[i].val === targetVal) {
+                                        idx = i
+                                        break
+                                    }
+                                }
+                                currentIndex = idx
+                                recalculateWidth()
+                            }
+                            Component.onCompleted: syncIndex()
+                            onDialogOpenGenChanged: syncIndex()
+                            onModelChanged: syncIndex()
+                            onActivated: {
+                                if (currentIndex >= 0 && currentIndex < model.length) {
+                                    pcSettingsDialog.hostResolutionModeOverride = model[currentIndex].val
+                                }
+                            }
+                        }
+                    }
+
                     Repeater {
                         model: [
-                            { key: "losslessMode", label: qsTr("Bit-exact lossless streaming (RGB24)") },
-                            { key: "matchHostResolution", label: qsTr("Match host resolution while streaming") },
-                            { key: "revertHostResolution", label: qsTr("Revert host resolution when stream ends") },
                             { key: "muteHostSpeakers", label: qsTr("Mute host PC speakers while streaming") },
                             { key: "gameOptimizations", label: qsTr("Optimize game settings for streaming") },
                             { key: "quitAppAfter", label: qsTr("Quit app on host PC after ending stream") }
@@ -1074,9 +1611,7 @@ CenteredGridView {
 
                         RowLayout {
                             Layout.fillWidth: true
-                            Layout.leftMargin: modelData.key === "revertHostResolution" ? 16 : 0
                             spacing: 10
-                            enabled: pcSettingsDialog.overrideRowEnabled(modelData.key)
 
                             Label {
                                 Layout.fillWidth: true
@@ -1118,7 +1653,10 @@ CenteredGridView {
                                     syncIndex()
                                     recalculateWidth()
                                 }
-                                onModelChanged: recalculateWidth()
+                                onModelChanged: {
+                                    syncIndex()
+                                    recalculateWidth()
+                                }
                                 onActivated: {
                                     var nextState = (currentIndex === 0) ? -1 : (currentIndex === 1 ? 1 : 0)
                                     pcSettingsDialog.setOverrideValue(modelData.key, nextState)

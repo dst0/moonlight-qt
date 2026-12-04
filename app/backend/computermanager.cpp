@@ -487,6 +487,41 @@ QVector<NvComputer*> ComputerManager::getComputers()
     return hosts;
 }
 
+QVariantMap ComputerManager::sdsMetricsTarget(const QString& uuid)
+{
+    QVariantMap result;
+    if (uuid.isEmpty()) {
+        return result;
+    }
+
+    QReadLocker cmLock(&m_Lock);
+    NvComputer* computer = m_KnownHosts.value(uuid, nullptr);
+    if (!computer) {
+        return result;
+    }
+
+    QReadLocker pcLock(&computer->lock);
+    if (computer->pairState != NvComputer::PS_PAIRED ||
+        computer->state != NvComputer::CS_ONLINE ||
+        computer->serverCert.isNull()) {
+        return result;
+    }
+
+    const QString host = computer->activeAddress.address();
+    if (host.isEmpty()) {
+        return result;
+    }
+
+    const quint16 httpsPort = computer->activeHttpsPort != 0
+            ? computer->activeHttpsPort
+            : DEFAULT_HTTPS_PORT;
+
+    result.insert(QStringLiteral("host"), host);
+    result.insert(QStringLiteral("httpsPort"), static_cast<int>(httpsPort));
+    result.insert(QStringLiteral("serverCertPem"), computer->serverCert.toPem());
+    return result;
+}
+
 class DeferredHostDeletionTask : public QRunnable
 {
 public:
