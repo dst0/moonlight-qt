@@ -685,6 +685,50 @@ bool NvComputer::updateAppList(QVector<NvApp> newAppList) {
     return true;
 }
 
+NvComputer::SeekMatch NvComputer::seekMatch(const QString& value) const
+{
+    const QString wanted = value.toLower();
+    if (wanted.isEmpty()) {
+        return SM_NONE;
+    }
+    bool nameMatch = false;
+    {
+        QReadLocker readLocker(&lock);
+        if (!uuid.isEmpty() && uuid.toLower() == wanted) {
+            return SM_UUID;
+        }
+        nameMatch = name.toLower() == wanted;
+    }
+    if (nameMatch) {
+        return SM_NAME_OR_ADDRESS;
+    }
+    const QVector<NvAddress> addresses = uniqueAddresses();
+    for (const NvAddress& addr : addresses) {
+        if (addr.address().toLower() == wanted || addr.toString().toLower() == wanted) {
+            return SM_NAME_OR_ADDRESS;
+        }
+    }
+    return SM_NONE;
+}
+
+NvComputer* NvComputer::bestSeekMatch(const QVector<NvComputer*>& computers, const QString& value)
+{
+    NvComputer* fallback = nullptr;
+    for (NvComputer* computer : computers) {
+        if (computer == nullptr) {
+            continue;
+        }
+        const SeekMatch match = computer->seekMatch(value);
+        if (match == SM_UUID) {
+            return computer;
+        }
+        if (match == SM_NAME_OR_ADDRESS && fallback == nullptr) {
+            fallback = computer;
+        }
+    }
+    return fallback;
+}
+
 QVector<NvAddress> NvComputer::uniqueAddresses() const
 {
     QReadLocker readLocker(&lock);

@@ -40,6 +40,8 @@ void ComputerSeeker::onComputerUpdated(NvComputer *computer)
     if (!m_TimeoutTimer->isActive()) {
         return;
     }
+    // Only the best match counts: a computer known under this UUID wins over one that merely
+    // carries it as its name (NvComputer::bestSeekMatch)
     if (matchComputer(computer) && isOnline(computer)) {
         m_ComputerManager->stopPollingAsync();
         m_TimeoutTimer->stop();
@@ -49,32 +51,12 @@ void ComputerSeeker::onComputerUpdated(NvComputer *computer)
 
 bool ComputerSeeker::matchComputer(NvComputer *computer) const
 {
-    QString value = m_ComputerName.toLower();
-
-    if (computer->name.toLower() == value || computer->uuid.toLower() == value) {
-        return true;
-    }
-
-    const auto uniqueAddresses = computer->uniqueAddresses();
-    for (const NvAddress& addr : uniqueAddresses) {
-        if (addr.address().toLower() == value || addr.toString().toLower() == value) {
-            return true;
-        }
-    }
-
-    return false;
+    return computer != nullptr && findMatchingComputer() == computer;
 }
 
 NvComputer* ComputerSeeker::findMatchingComputer() const
 {
-    const auto computers = m_ComputerManager->getComputers();
-    for (NvComputer* computer : computers) {
-        if (this->matchComputer(computer)) {
-            return computer;
-        }
-    }
-
-    return nullptr;
+    return NvComputer::bestSeekMatch(m_ComputerManager->getComputers(), m_ComputerName);
 }
 
 bool ComputerSeeker::isOnline(NvComputer *computer) const

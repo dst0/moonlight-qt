@@ -107,6 +107,24 @@ public:
     QVector<NvAddress>
     uniqueAddresses() const;
 
+    // How a host name, address or UUID given on the command line (also by the stream window
+    // processes of multi-stream, which pass the UUID) identifies this computer
+    enum SeekMatch
+    {
+        SM_NONE,
+        SM_NAME_OR_ADDRESS,
+        SM_UUID,
+    };
+
+    SeekMatch
+    seekMatch(const QString& value) const;
+
+    // The computer `value` identifies: an exact UUID match wins over a name or address match,
+    // so a host cannot take over another host's stream window by naming itself after that
+    // host's UUID. Otherwise the first name or address match, or nullptr.
+    static NvComputer*
+    bestSeekMatch(const QVector<NvComputer*>& computers, const QString& value);
+
     void
     serialize(QSettings& settings, bool serializeApps) const;
 

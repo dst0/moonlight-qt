@@ -962,6 +962,39 @@ private slots:
         }
         QCOMPARE(datagrams, body.count(QStringLiteral("writeDatagram(")));
     }
+
+    void streamWindowsUseTheTestedHostAndErrorPolicies()
+    {
+        // Multi-stream: a stream window process finds its host only through
+        // NvComputer::bestSeekMatch (UUID first, tst_streamsessionmanager), and the stderr text of
+        // a failed window reaches the UI only through sanitizeChildErrorText.
+        const QString seeker = stripComments(readFile(sourceRoot() + QStringLiteral("/app/backend/computerseeker.cpp")));
+        QVERIFY(!seeker.isEmpty());
+        QVERIFY(seeker.contains(QStringLiteral("NvComputer::bestSeekMatch(m_ComputerManager->getComputers(), m_ComputerName)")));
+        QVERIFY(!seeker.contains(QStringLiteral("->uuid")));
+        QVERIFY(!seeker.contains(QStringLiteral("->name")));
+
+        const QString manager = stripComments(readFile(sourceRoot() + QStringLiteral("/app/backend/streamsessionmanager.cpp")));
+        QVERIFY(!manager.isEmpty());
+        const qsizetype finished = manager.indexOf(QStringLiteral("void StreamSessionManager::handleProcessFinished("));
+        const qsizetype finishedEnd = manager.indexOf(QStringLiteral("\n}\n"), finished);
+        QVERIFY(finished >= 0 && finishedEnd > finished);
+        const QString body = manager.mid(finished, finishedEnd - finished);
+        QVERIFY(body.contains(QStringLiteral("sanitizeChildErrorText(tail)")));
+        QVERIFY(!body.contains(QStringLiteral("QString::fromUtf8(")));
+        // The child is started with the UUID after "--", never with a host name or address
+        QVERIFY(manager.contains(QStringLiteral("args << QStringLiteral(\"stream\") << QStringLiteral(\"--\") << trimmedUuid << trimmedApp;")));
+        // Host metrics requests go only to LAN-policy addresses, pinned
+        const qsizetype poll = manager.indexOf(QStringLiteral("void StreamSessionManager::pollHostMetricsForStream("));
+        QVERIFY(poll >= 0);
+        const QString pollBody = manager.mid(poll);
+        const qsizetype lan = pollBody.indexOf(QStringLiteral("LanPolicy::isPermittedConnectionTarget(parsedHost)"));
+        const qsizetype get = pollBody.indexOf(QStringLiteral("m_Nam->get("));
+        QVERIFY(lan > 0 && get > lan);
+        QVERIFY(pollBody.mid(0, get).contains(QStringLiteral("CertPinning::restrictToPinned(")));
+        QVERIFY(pollBody.contains(QStringLiteral("CertPinning::enforce(reply, target.serverCert)")));
+        QCOMPARE(manager.count(QStringLiteral("m_Nam->get(")), 1);
+    }
 };
 
 int runSourcePolicyTests(int argc, char** argv)
