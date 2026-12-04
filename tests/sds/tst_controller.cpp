@@ -213,6 +213,11 @@ private slots:
     void lazyHostImageIsCappedAndNeverStaged();
     void multiFileCoordinateDropAndMapping();
     void pickerFilesUploadToInbox();
+    void localClipboardWaitsForFocus();
+    void hostClipboardIsDroppedInTheBackground();
+    void startupPushWaitsForFocus();
+    void lazyOffersFollowFocus();
+    void nativeFileClipboardFollowsFocus();
 
 private:
     void make(bool clipboard = true, bool files = true, const QString& reason = QString(), bool nativeFiles = false);
@@ -224,6 +229,7 @@ private:
     QStringList m_Shown;
     int m_Hidden = 0;
     int m_Wakes = 0;
+    bool m_Focused = true; // fake focus source (SdsSession: SDL_GetKeyboardFocus() == window)
 };
 
 void TestController::init()
@@ -231,6 +237,7 @@ void TestController::init()
     m_Shown.clear();
     m_Hidden = 0;
     m_Wakes = 0;
+    m_Focused = true;
 }
 
 void TestController::cleanup()
@@ -252,6 +259,7 @@ void TestController::make(bool clipboard, bool files, const QString& reason, boo
     h.wake = [this]() { m_Wakes++; };
     h.showStatus = [this](const QString& t) { m_Shown.append(t); };
     h.hideStatus = [this]() { m_Hidden++; };
+    h.windowFocused = [this]() { return m_Focused; };
 
     auto clip = std::make_unique<FakeClipboard>();
     m_Clip = clip.get();
@@ -829,6 +837,160 @@ void TestController::pickerFilesUploadToInbox()
     m_Ctl->sendFiles({first}, 1600);
     QVERIFY(m_Client->files.isEmpty());
     QCOMPARE(m_Ctl->currentStatus(), QStringLiteral("The host does not allow sending files"));
+}
+
+// Review F4: with several stream windows, clipboard sync runs only in the focused one
+
+void TestController::localClipboardWaitsForFocus()
+{
+    make();
+    m_Ctl->start(1000);
+    deliver(ready(caps({ kPermClipboardRead, kPermClipboardWrite }), true));
+    QVERIFY(m_Client->sent.isEmpty());
+
+    // Another window (another host's stream) put this on the local clipboard
+    m_Focused = false;
+    m_Clip->userCopies("copied in another stream window");
+    m_Ctl->tick(1300);
+    m_Ctl->tick(1600);
+    QVERIFY(m_Client->sent.isEmpty());
+    QCOMPARE(m_Clip->reads, 0); // not even read in the background
+
+    // On focus gain the current local clipboard is pushed once
+    m_Focused = true;
+    m_Ctl->tick(1900);
+    QCOMPARE(m_Client->sent.size(), 1);
+    QCOMPARE(m_Client->sent[0].text, QByteArray("copied in another stream window"));
+
+    // Focus changes without a new copy push nothing
+    m_Focused = false;
+    m_Ctl->tick(2200);
+    m_Focused = true;
+    m_Ctl->tick(2500);
+    QCOMPARE(m_Client->sent.size(), 1);
+
+    // While focused, changes are pushed as before
+    m_Clip->userCopies("typed here");
+    m_Ctl->tick(2800);
+    QCOMPARE(m_Client->sent.size(), 2);
+}
+
+void TestController::hostClipboardIsDroppedInTheBackground()
+{
+    make();
+    m_Ctl->start(1000);
+    deliver(ready(caps({ kPermClipboardRead, kPermClipboardWrite }), true));
+
+    m_Focused = false;
+    deliver(hostClip("set by the host in the background"));
+    QVERIFY(m_Clip->writes.isEmpty());
+
+    // Dropped, not applied when the window gains focus
+    m_Focused = true;
+    m_Ctl->tick(1300);
+    m_Ctl->tick(1600);
+    QVERIFY(m_Clip->writes.isEmpty());
+    QVERIFY(m_Client->sent.isEmpty());
+
+    deliver(hostClip("copied while the user works in this window"));
+    QCOMPARE(m_Clip->writes.size(), 1);
+    QCOMPARE(m_Clip->writes[0].text, QByteArray("copied while the user works in this window"));
+    // ... and not echoed back
+    m_Ctl->tick(1900);
+    QVERIFY(m_Client->sent.isEmpty());
+}
+
+void TestController::startupPushWaitsForFocus()
+{
+    make();
+    m_Clip->userCopies("local text at stream start");
+    m_Focused = false;
+    m_Ctl->start(1000);
+    deliver(ready(caps({ kPermClipboardRead, kPermClipboardWrite }), false));
+    QVERIFY(m_Client->sent.isEmpty());
+    m_Ctl->tick(1300);
+    QVERIFY(m_Client->sent.isEmpty());
+
+    m_Focused = true;
+    m_Ctl->tick(1600);
+    QCOMPARE(m_Client->sent.size(), 1);
+    QCOMPARE(m_Client->sent[0].text, QByteArray("local text at stream start"));
+    m_Ctl->tick(1900);
+    QCOMPARE(m_Client->sent.size(), 1);
+}
+
+void TestController::lazyOffersFollowFocus()
+{
+    make(true, true, QString(), true);
+    m_Ctl->start(1000);
+    Capabilities c = caps({ kPermClipboardRead, kPermClipboardWrite, kPermFileUpload, kPermFileDownload });
+    c.features.insert(QStringLiteral("lazy_clipboard"));
+    deliver(ready(c, true));
+
+    ClientEvent offerEv;
+    offerEv.type = ClientEvent::LazyClipboardOfferReceived;
+    offerEv.lazyOffer.offerId = QStringLiteral("host_background");
+    offerEv.lazyOffer.kind = QStringLiteral("files");
+    offerEv.lazyOffer.fromHost = true;
+    offerEv.lazyOffer.entries.append({QStringLiteral("e0"), QStringLiteral("report.pdf"), 4096, QString()});
+
+    // In the background: the host's offer is dropped and local files are not offered
+    m_Focused = false;
+    deliver(offerEv, 1100);
+    QVERIFY(m_Clip->writtenOffers.isEmpty());
+    m_Clip->userCopiesLazyFiles({{QStringLiteral("e0"), QStringLiteral("notes.txt"), 128, QStringLiteral("/tmp/notes.txt")}});
+    m_Ctl->tick(1200);
+    QVERIFY(m_Client->publishedOffers.isEmpty());
+
+    // Focus: the local files are offered; the background host offer stays dropped
+    m_Focused = true;
+    m_Ctl->tick(1300);
+    QCOMPARE(m_Client->publishedOffers.size(), 1);
+    QVERIFY(m_Clip->writtenOffers.isEmpty());
+
+    // A host offer while focused reaches the pasteboard
+    offerEv.lazyOffer.offerId = QStringLiteral("host_focused");
+    deliver(offerEv, 1400);
+    QCOMPARE(m_Clip->writtenOffers.size(), 1);
+    QCOMPARE(m_Clip->writtenOffers[0].offerId, QStringLiteral("host_focused"));
+
+    // An image offer in the background is dropped too
+    m_Focused = false;
+    ClientEvent imageEv;
+    imageEv.type = ClientEvent::LazyClipboardOfferReceived;
+    imageEv.lazyOffer.offerId = QStringLiteral("host_image");
+    imageEv.lazyOffer.kind = QStringLiteral("image");
+    imageEv.lazyOffer.mime = QStringLiteral("image/png");
+    imageEv.lazyOffer.fromHost = true;
+    imageEv.lazyOffer.entries.append({QStringLiteral("img0"), QStringLiteral("clipboard.png"), 1024, QString()});
+    deliver(imageEv, 1500);
+    QCOMPARE(m_Clip->writtenOffers.size(), 1);
+}
+
+void TestController::nativeFileClipboardFollowsFocus()
+{
+    make(true, true, {}, true);
+    m_Ctl->start(0);
+    deliver(ready(caps({kPermClipboardRead, kPermClipboardWrite, kPermFileUpload, kPermFileDownload}), true));
+
+    m_Focused = false;
+    m_Ctl->tick(1000);
+    m_Ctl->tick(2100);
+    QVERIFY(m_Client->nativeBundles.isEmpty()); // no exchange with the host in the background
+
+    ClientEvent event;
+    event.type = ClientEvent::FileClipboardObserved;
+    event.fileBundle = encodeFileClipboard({{QStringLiteral("remote.txt"), "bytes"}});
+    event.localGeneration = m_Clip->count;
+    deliver(event);
+    QCOMPARE(m_Clip->fileWrites, 0);
+
+    m_Focused = true;
+    m_Ctl->tick(3200);
+    QCOMPARE(m_Client->nativeBundles.size(), 1);
+    event.localGeneration = m_Clip->count;
+    deliver(event);
+    QCOMPARE(m_Clip->fileWrites, 1);
 }
 
 int runControllerTests(int argc, char** argv)

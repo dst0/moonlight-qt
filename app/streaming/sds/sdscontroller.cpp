@@ -143,7 +143,13 @@ void SdsController::tick(quint64 nowMs)
     // Picks up events whose wake-up event was lost or not yet delivered
     processPendingEvents(nowMs);
 
-    if (lazyClipboardActive()) {
+    // Clipboard sync only while the stream window has keyboard focus (see the header)
+    const bool focused = windowFocused();
+
+    if (!focused) {
+        // Nothing to sync in the background
+    }
+    else if (lazyClipboardActive()) {
         const auto generation = m_Clipboard->changeCount();
         if (generation != m_FileGeneration) {
             publishLocalLazyFilesIfAny(generation, nowMs);
@@ -172,13 +178,28 @@ void SdsController::tick(quint64 nowMs)
         }
     }
 
-    if (m_Ready && !m_Stopped && clipboardWritable()) {
-        pollClipboard(nowMs);
+    if (focused && m_Ready && !m_Stopped && clipboardWritable()) {
+        if (m_PushOnFocus) {
+            // The start-up push that waited for focus
+            m_PushOnFocus = false;
+            m_Guard.pollChanged(m_Clipboard->changeCount());
+            pushLocalClipboard(nowMs);
+        }
+        else {
+            // On focus gain this pushes what was copied locally while the window was in the
+            // background
+            pollClipboard(nowMs);
+        }
     }
 
     if (m_StatusVisible && m_StatusHideAt != 0 && nowMs >= m_StatusHideAt) {
         hideMessage();
     }
+}
+
+bool SdsController::windowFocused() const
+{
+    return !m_Hooks.windowFocused || m_Hooks.windowFocused();
 }
 
 bool SdsController::clipboardWritable() const
@@ -353,7 +374,8 @@ void SdsController::pushLocalClipboard(quint64 nowMs)
 
 void SdsController::applyHostClipboard(ClipboardItem item)
 {
-    if (!clipboardReadable()) {
+    // Host content that arrives while the window is in the background is dropped
+    if (!clipboardReadable() || !windowFocused()) {
         return;
     }
 
@@ -388,7 +410,12 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
         // DESIGN 5.4: host wins. Push the local clipboard only if the host did not announce
         // content of its own.
         if (clipboardWritable() && !ev.hostProvidedClipboard) {
-            pushLocalClipboard(nowMs);
+            if (windowFocused()) {
+                pushLocalClipboard(nowMs);
+            }
+            else {
+                m_PushOnFocus = true;
+            }
         }
         break;
 
@@ -421,7 +448,8 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
         break;
 
     case ClientEvent::LazyClipboardOfferReceived:
-        if (!lazyClipboardActive() || !clipboardReadable() || !m_Caps.has(kPermFileDownload)) {
+        // Dropped in the background (see the header)
+        if (!windowFocused() || !lazyClipboardActive() || !clipboardReadable() || !m_Caps.has(kPermFileDownload)) {
             break;
         }
         if (ev.lazyOffer.kind == QLatin1String("image") &&
@@ -521,7 +549,7 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
             m_FileBaselineReady = true;
             m_FileGeneration = m_Clipboard->changeCount();
         }
-        if (!ev.fileBundle.isEmpty() && clipboardReadable() && m_Caps.has(kPermFileDownload) &&
+        if (!ev.fileBundle.isEmpty() && windowFocused() && clipboardReadable() && m_Caps.has(kPermFileDownload) &&
                 ev.localGeneration == m_Clipboard->changeCount()) {
             QString error;
             const auto generation = m_Clipboard->writeFiles(ev.fileBundle, ev.localGeneration, &error);

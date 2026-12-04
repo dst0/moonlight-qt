@@ -6,6 +6,15 @@
 // changes to the network client, applies host clipboard content, accepts dropped files and
 // turns client events into short overlay messages. It has no SDL or AppKit dependency so it
 // can be unit tested with fakes; SdsSession provides the SDL glue.
+//
+// Clipboard sync follows keyboard focus (review F4: with several stream windows, one host's
+// clipboard must not reach another host in the background). While the stream window is not
+// focused nothing moves in either direction: no local-to-host push, no host-to-local write,
+// no lazy file or image offer either way. Local changes made meanwhile are pushed when the
+// window gains focus. Host clipboard content and lazy offers that arrive while the window is
+// in the background are dropped, not applied later: only what the host copies while the user
+// works in its window reaches the local clipboard. Paste-driven transfers already under way
+// (a lazy fetch the user's paste started, a pull of an offer made while focused) continue.
 
 #include "clipboardsync.h"
 #include "sdstypes.h"
@@ -36,6 +45,7 @@ public:
         std::function<void()> wake;                       // any thread: schedule processPendingEvents()
         std::function<void(const QString&)> showStatus;   // main thread
         std::function<void()> hideStatus;                 // main thread
+        std::function<bool()> windowFocused;              // main thread; unset: always focused
     };
 
     static constexpr int kMessageMs = 4000;
@@ -78,6 +88,7 @@ private:
     void hideMessage();
     bool clipboardWritable() const;
     bool clipboardReadable() const;
+    bool windowFocused() const;
     bool lazyClipboardActive() const;
     void onHostLazyOfferDemanded(const QString& offerId);
     void publishLocalLazyFilesIfAny(qint64 generation, quint64 nowMs);
@@ -93,6 +104,7 @@ private:
 
     bool m_Started = false;
     bool m_Ready = false;
+    bool m_PushOnFocus = false;   // the start-up push waits for focus
     bool m_Stopped = false;
     qint64 m_FileGeneration = -1;
     bool m_FileBaselineReady = false;

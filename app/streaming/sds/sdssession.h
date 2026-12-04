@@ -29,11 +29,13 @@ class SdsSession
 public:
     // Returns nullptr when clipboard sync and file transfer are both disabled in the
     // settings. otherOverlayActive returns true while another feature (gamepad mouse mode)
-    // owns the status overlay.
+    // owns the status overlay. windowFocused returns true while the stream window has
+    // keyboard focus; clipboard sync runs only then (SdsController).
     static std::unique_ptr<SdsSession> create(NvComputer* computer,
                                               StreamingPreferences* prefs,
                                               Overlay::OverlayManager& overlay,
-                                              std::function<bool()> otherOverlayActive);
+                                              std::function<bool()> otherOverlayActive,
+                                              std::function<bool()> windowFocused);
 
     ~SdsSession();
 

@@ -2473,7 +2473,11 @@ void Session::exec()
 
     // secure-desktop-stream: clipboard sync and file transfer while the stream is up
     std::unique_ptr<SdsSession> sds = SdsSession::create(m_Computer, m_Preferences, m_OverlayManager,
-                                                         [this]() { return m_MouseEmulationRefCount > 0; });
+                                                         [this]() { return m_MouseEmulationRefCount > 0; },
+                                                         [this]() {
+                                                             return m_Window != nullptr &&
+                                                                    SDL_GetKeyboardFocus() == m_Window;
+                                                         });
     m_Sds = sds.get();
 
     // secure-desktop-stream: adaptive dirty-tile lossless refinement long-poll client

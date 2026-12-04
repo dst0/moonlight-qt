@@ -963,6 +963,19 @@ private slots:
         QCOMPARE(datagrams, body.count(QStringLiteral("writeDatagram(")));
     }
 
+    void sdsClipboardFollowsWindowFocus()
+    {
+        // Review F4: the controller's focus gate (tests/sds tst_controller) is fed with the
+        // stream window's SDL keyboard focus; an SdsSession without a focus source syncs nothing.
+        const QString session = stripComments(readFile(sourceRoot() + QStringLiteral("/app/streaming/session.cpp")));
+        const qsizetype create = session.indexOf(QStringLiteral("SdsSession::create("));
+        const qsizetype createEnd = session.indexOf(QStringLiteral(");"), session.indexOf(QStringLiteral("SDL_GetKeyboardFocus()"), create));
+        QVERIFY(create > 0 && createEnd > create);
+        QVERIFY(session.mid(create, createEnd - create).contains(QStringLiteral("SDL_GetKeyboardFocus() == m_Window")));
+        const QString sds = stripComments(readFile(sourceRoot() + QStringLiteral("/app/streaming/sds/sdssession.cpp")));
+        QVERIFY(sds.contains(QStringLiteral("hooks.windowFocused = windowFocused ? std::move(windowFocused) : []() { return false; };")));
+    }
+
     void qtNeverSeesTheCommandLine()
     {
         // Review F3: QGuiApplication gets argv[0] only (tested by behaviour in
