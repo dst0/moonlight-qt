@@ -23,7 +23,12 @@ public:
         setError(QNetworkReply::ContentAccessDenied,
                  QStringLiteral("Remote content is disabled in this client"));
         QMetaObject::invokeMethod(this, [this]() {
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
             emit errorOccurred(QNetworkReply::ContentAccessDenied);
+#else
+            // Qt before 5.15 (the Steam Link SDK ships 5.14.1) names this signal error()
+            emit error(QNetworkReply::ContentAccessDenied);
+#endif
             setFinished(true);
             emit finished();
         }, Qt::QueuedConnection);

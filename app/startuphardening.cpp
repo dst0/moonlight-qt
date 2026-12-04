@@ -5,6 +5,9 @@
 #include <QFileInfo>
 
 #include <openssl/crypto.h>
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+#include <openssl/conf.h>
+#endif
 
 #include <cstdint>
 #include <cstdlib>
@@ -139,7 +142,7 @@ void StartupHardening::scrubEnvironment()
 
 namespace {
 // Identifies the image a function lives in (its load address)
-const void* imageOf(const void* function)
+[[maybe_unused]] const void* imageOf(const void* function)
 {
 #ifdef Q_OS_UNIX
     Dl_info info {};
@@ -155,12 +158,19 @@ int StartupHardening::lockDownOpenSsl()
 {
     std::set<const void*> done;
     int locked = 0;
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    // OpenSSL before 1.1.0 (the Steam Link SDK ships 1.0.1) reads a configuration file only
+    // when OPENSSL_config() is called; OPENSSL_no_config() turns any later call into a no-op.
+    OPENSSL_no_config();
+    ++locked;
+#else
     // The libcrypto this binary links (Qt's OpenSSL TLS backend uses the same image)
     if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, nullptr) == 1) {
         done.insert(imageOf(reinterpret_cast<const void*>(&OPENSSL_init_crypto)));
         ++locked;
     }
-#ifdef Q_OS_DARWIN
+#endif
+#if defined(Q_OS_DARWIN) && OPENSSL_VERSION_NUMBER >= 0x10100000L
     // Other libcrypto copies already mapped as dependencies (Homebrew FFmpeg brings another
     // major version): initialize each through its own entry point. RTLD_NOLOAD never maps
     // anything new.
