@@ -984,6 +984,7 @@ Flickable {
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         anchors.leftMargin: 4
+                        textFormat: Text.PlainText
                         text: (losslessDisclosureHeader.expanded ? "▾ " : "▸ ") + qsTr("Lossless defaults for per-PC overrides")
                         font.pointSize: 10
                         color: window.theme.accent

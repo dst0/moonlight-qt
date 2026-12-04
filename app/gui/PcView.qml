@@ -281,6 +281,7 @@ CenteredGridView {
 
                     Label {
                         readonly property var m: pcCardDelegate.liveMetrics
+                        textFormat: Text.PlainText
                         text: m ? ("CPU " + pcCardDelegate.formatMetricPct(m.clientCpu)
                                    + " · GPU " + pcCardDelegate.formatMetricPct(m.clientGpu)
                                    + " · " + pcCardDelegate.formatMetricMem(m.clientRamBytes)
@@ -312,6 +313,7 @@ CenteredGridView {
 
                     Label {
                         readonly property var m: pcCardDelegate.liveMetrics
+                        textFormat: Text.PlainText
                         text: m ? ("CPU " + pcCardDelegate.formatMetricPct(m.hostCpu)
                                    + " · GPU " + pcCardDelegate.formatMetricPct(m.hostGpu)
                                    + " · " + pcCardDelegate.formatMetricMem(m.hostRamBytes)
@@ -1356,6 +1358,7 @@ CenteredGridView {
 
                             Label {
                                 Layout.fillWidth: true
+                                textFormat: Text.PlainText
                                 text: modelData.label
                                 wrapMode: Text.Wrap
                             }

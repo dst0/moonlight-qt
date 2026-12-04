@@ -423,6 +423,7 @@ ApplicationWindow {
                 Label {
                     id: activeStreamsLabel
                     anchors.centerIn: parent
+                    textFormat: Text.PlainText
                     text: qsTr("%1 active stream(s)").arg(StreamSessionManager.activeStreamCount)
                     color: window.theme.accent
                     font.pointSize: 10

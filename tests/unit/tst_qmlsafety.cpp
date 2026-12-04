@@ -4,6 +4,9 @@
 #include <QtTest>
 
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonValue>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -393,6 +396,82 @@ private slots:
         QCOMPARE(combo->property("displayText").toString(), QStringLiteral("<img src=x>GPU"));
         QVERIFY(!probe.sawConnection(500));
         QMetaObject::invokeMethod(popup, "close");
+    }
+
+    void noticeBannerShowsTextAsPlainText()
+    {
+        // Merge of main's InlineNoticeBanner: its message and both action buttons show what
+        // they are given as plain text (no markup, no image loads).
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = sourceRoot() + QStringLiteral("/app/gui");
+        QVERIFY2(QFile::exists(guiDir + QStringLiteral("/InlineNoticeBanner.qml")), qPrintable(guiDir));
+        // Same setup as the combo box test (which may already have applied it)
+        if (QQuickStyle::name() != QLatin1String("Material")) {
+            QQuickStyle::setStyle(QStringLiteral("Material"));
+        }
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Software) {
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+        }
+
+        ConnectionProbe probe;
+        QVERIFY(probe.listen());
+        const QString message = QStringLiteral("<img src=\"%1\">Host <b>notice</b>").arg(probe.url("banner.png"));
+        const QString action = QStringLiteral("<img src=\"%1\">Act").arg(probe.url("action.png"));
+        const QString secondary = QStringLiteral("<b>Second</b> &amp;");
+
+        QQmlEngine engine;
+        QmlNetworkPolicy::install(engine);
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral(
+            "import QtQuick\n"
+            "import QtQuick.Window\n"
+            "Window {\n"
+            "    width: 520; height: 200; visible: true\n"
+            "    property alias banner: banner\n"
+            "    InlineNoticeBanner { id: banner; width: 500 }\n"
+            "    function collect(item, plain, out) {\n"
+            "        for (var i = 0; i < item.children.length; ++i) {\n"
+            "            var c = item.children[i]\n"
+            "            if (c.textFormat !== undefined && c.text !== undefined && c.text.length > 0 &&\n"
+            "                    (c.textFormat === Text.PlainText) === plain) {\n"
+            "                out.push(c.text)\n"
+            "            }\n"
+            "            collect(c, plain, out)\n"
+            "        }\n"
+            "        return out\n"
+            "    }\n"
+            "    function texts(plain) { return JSON.stringify(collect(banner, plain, [])) }\n"
+            "}\n"),
+            QUrl::fromLocalFile(guiDir + QStringLiteral("/SdsBannerSafetyProbe.qml")));
+        std::unique_ptr<QObject> window(component.create());
+        QVERIFY2(window, qPrintable(component.errorString()));
+        QObject* banner = window->property("banner").value<QObject*>();
+        QVERIFY(banner);
+        banner->setProperty("severity", QStringLiteral("warning"));
+        banner->setProperty("text", message);
+        banner->setProperty("actionText", action);
+        banner->setProperty("secondaryActionText", secondary);
+
+        auto textsOf = [&](bool plain) {
+            QVariant out;
+            QMetaObject::invokeMethod(window.get(), "texts", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, plain));
+            QStringList list;
+            for (const QJsonValue& v : QJsonDocument::fromJson(out.toString().toUtf8()).array()) {
+                list.append(v.toString());
+            }
+            return list;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(textsOf(true).contains(message), 5000);
+        const QStringList plain = textsOf(true);
+        QVERIFY2(plain.contains(action), qPrintable(plain.join(QLatin1Char('|'))));
+        QVERIFY2(plain.contains(secondary), qPrintable(plain.join(QLatin1Char('|'))));
+        const QStringList other = textsOf(false);
+        for (const QString& t : { message, action, secondary }) {
+            QVERIFY2(!other.contains(t), qPrintable(other.join(QLatin1Char('|'))));
+        }
+        QVERIFY(!probe.sawConnection(500));
     }
 
     void plantedQmlCacheUnitIsNeverLoaded()
