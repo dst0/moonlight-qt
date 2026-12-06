@@ -1,9 +1,21 @@
+#include "backend/nvaddress.h"
+#include "backend/nvcomputer.h"
+#include "backend/nvhttp.h"
 #include "backend/processmetrics.h"
 #include "backend/streamsessionmanager.h"
+#include "backend/streamwindowlaunch.h"
+#include "startuphardening.h"
 #include "testcerts.h"
 #include "tests.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QProcess>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -150,6 +162,58 @@ void configureTestLaunchCommand(StreamSessionManager& manager,
     manager.setExecutableOverrideForTest(QStringLiteral("/bin/sh"),
                                          {QStringLiteral("-c"), unixCmd});
 #endif
+}
+
+// Accepts TCP connections and never answers (no TLS handshake, no HTTP response)
+class StalledServer : public QObject
+{
+    Q_OBJECT
+
+public:
+    StalledServer()
+    {
+        connect(&m_Server, &QTcpServer::newConnection, this, [this]() {
+            while (QTcpSocket* socket = m_Server.nextPendingConnection()) {
+                ++accepted;
+                m_Sockets.append(socket);
+            }
+        });
+        listening = m_Server.listen(QHostAddress::LocalHost, 0);
+    }
+
+    quint16 port() const { return m_Server.serverPort(); }
+
+    bool listening = false;
+    int accepted = 0;
+
+private:
+    QTcpServer m_Server;
+    QList<QTcpSocket*> m_Sockets;
+};
+
+// Lines "<key>=<value>" written by runStreamWindowProbe()
+QStringList probeValues(const QString& path, const QString& key)
+{
+    QFile f(path);
+    QStringList out;
+    if (!f.open(QIODevice::ReadOnly)) {
+        return out;
+    }
+    const QString prefix = key + QLatin1Char('=');
+    const QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+    for (const QString& line : lines) {
+        if (line.startsWith(prefix)) {
+            out.append(line.mid(prefix.size()));
+        }
+    }
+    return out;
+}
+
+QString serverInfoXml(const QString& hostName, const QString& uuid)
+{
+    return QStringLiteral("<root status_code=\"200\"><hostname>%1</hostname><uniqueid>%2</uniqueid>"
+                          "<HttpsPort>47984</HttpsPort><PairStatus>1</PairStatus></root>")
+        .arg(hostName, uuid);
 }
 
 } // namespace
@@ -465,7 +529,417 @@ private slots:
         manager.stopAllStreams();
         QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
     }
+
+    void childErrorTextIsPlainAndCapped()
+    {
+        // The stderr tail of a failed stream window process reaches a dialog. It can contain
+        // host-provided text (log lines): markup, controls and bidi/format characters are
+        // removed, whitespace is collapsed and only the last 300 characters are kept.
+        auto clean = [](const QByteArray& raw) { return StreamSessionManager::sanitizeChildErrorText(raw); };
+        QCOMPARE(clean("<img src=\"http://203.0.113.9/x\">Evil &amp; Co"),
+                 QStringLiteral("img src=\"http://203.0.113.9/x\"Evil amp; Co"));
+        QCOMPARE(clean("line1\nline2\r\n\tline3  "), QStringLiteral("line1 line2 line3"));
+        QCOMPARE(clean("abc\xE2\x80\xAE" "def\xE2\x80\x8B" "g"), QStringLiteral("abcdefg"));
+        QCOMPARE(clean("\x1B[31mred\x1B[0m\x01\x7F"), QStringLiteral("[31mred[0m"));
+        QCOMPARE(clean(QByteArray()), QString());
+        QCOMPARE(clean("<>&"), QString());
+
+        const QString longText = clean(QByteArray(1000, 'a') + "END");
+        QCOMPARE(longText.size(), StreamSessionManager::kMaxShownErrorChars);
+        QVERIFY(longText.endsWith(QStringLiteral("END")));
+
+        // Only the last 2 KiB of stderr are considered
+        const QString head = clean("HEAD " + QByteArray(4096, 'b'));
+        QVERIFY(!head.contains(QStringLiteral("HEAD")));
+
+        // The cut never leaves half of a surrogate pair at the start
+        QByteArray emojis = "x";
+        for (int i = 0; i < 200; ++i) {
+            emojis += "\xF0\x9F\x96\xA5"; // U+1F5A5, two UTF-16 units
+        }
+        emojis += "z";
+        const QString cut = clean(emojis);
+        QVERIFY(cut.size() <= StreamSessionManager::kMaxShownErrorChars);
+        QVERIFY(!cut.isEmpty() && cut.front().isHighSurrogate());
+        QVERIFY(cut.endsWith(QStringLiteral("z")));
+    }
+
+    void failedStreamWindowShowsSanitizedError()
+    {
+        StreamSessionManager manager;
+        QSignalSpy failedSpy(&manager, &StreamSessionManager::streamLaunchFailed);
+        // A child that prints hostile text (markup, bidi override, terminal escapes, controls)
+        // and a long tail to stderr, then fails
+        configureTestLaunchCommand(
+            manager,
+            QStringLiteral("printf '<img src=x>\\342\\200\\256Evil\\033[31mHost\\001 ' >&2; i=0; "
+                           "while [ $i -lt 100 ]; do printf 'tail-%03d ' $i >&2; i=$((i+1)); done; exit 3"));
+        QVERIFY(manager.launchStream(QStringLiteral("uuid-hostile-stderr"), QStringLiteral("Host"), QStringLiteral("Desktop")));
+#ifndef Q_OS_WIN
+        QTRY_COMPARE_WITH_TIMEOUT(failedSpy.count(), 1, 15000);
+        const QString msg = failedSpy.at(0).at(1).toString();
+        QVERIFY2(msg.size() <= StreamSessionManager::kMaxShownErrorChars, qPrintable(QString::number(msg.size())));
+        QVERIFY(msg.endsWith(QStringLiteral("tail-099")));
+        for (const QChar c : msg) {
+            QVERIFY(c != QLatin1Char('<') && c != QLatin1Char('>') && c != QLatin1Char('&'));
+            QVERIFY(c.category() != QChar::Other_Control && c.category() != QChar::Other_Format);
+        }
+        QCOMPARE(manager.activeStreamCount(), 0);
+#endif
+        manager.stopAllStreams();
+    }
+
+    void concurrentStreamWindowsAreCapped()
+    {
+        // Each stream window is a process with its own bounded client memory; the number of
+        // windows is capped so the total stays bounded too.
+        StreamSessionManager manager;
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+        configureTestLaunchCommand(manager, QStringLiteral("exec sleep 30"), readyDir.path());
+        QSignalSpy failedSpy(&manager, &StreamSessionManager::streamLaunchFailed);
+
+        const int cap = StreamSessionManager::kMaxConcurrentStreams;
+        QVERIFY(cap >= 2 && cap <= 16);
+        for (int i = 0; i < cap; ++i) {
+            QVERIFY(manager.launchStream(QStringLiteral("uuid-cap-%1").arg(i), QStringLiteral("PC %1").arg(i), QStringLiteral("Desktop")));
+        }
+        QCOMPARE(manager.activeStreamCount(), cap);
+        QCOMPARE(failedSpy.count(), 0);
+
+        QVERIFY(!manager.launchStream(QStringLiteral("uuid-cap-extra"), QStringLiteral("One too many"), QStringLiteral("Desktop")));
+        QCOMPARE(manager.activeStreamCount(), cap);
+        QCOMPARE(failedSpy.count(), 1);
+        QCOMPARE(failedSpy.at(0).at(0).toString(), QStringLiteral("One too many"));
+        QVERIFY(!manager.isComputerStreaming(QStringLiteral("uuid-cap-extra")));
+
+        // A freed slot can be used again
+        QVERIFY(manager.stopStream(QStringLiteral("uuid-cap-0")));
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), cap - 1, 10000);
+        QVERIFY(manager.launchStream(QStringLiteral("uuid-cap-extra"), QStringLiteral("One too many"), QStringLiteral("Desktop")));
+        QCOMPARE(manager.activeStreamCount(), cap);
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 10000);
+    }
+
+    void hostMetricsStayOnTheLanAndTimeOut()
+    {
+        const TestCert host = TestCerts::makeSelfSigned("sds-host-lan");
+        const TestCert clientId = TestCerts::makeSelfSigned("sds-client-lan");
+        QVERIFY(!host.cert().isNull() && !clientId.cert().isNull());
+        StalledServer stalled;
+        QVERIFY(stalled.listening);
+
+        StreamSessionManager manager;
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+        configureTestLaunchCommand(manager, QStringLiteral("exec sleep 30"), readyDir.path());
+
+        StreamSessionManager::HostMetricsTarget target;
+        target.httpsPort = stalled.port();
+        target.serverCert = host.cert();
+        target.clientCert = clientId.cert();
+        target.clientKey = clientId.key();
+
+        // Targets off the LAN policy: a public IPv4 address, a public IPv6 address and a name
+        // (only address literals are used, so no DNS lookup either)
+        const QStringList offLan {
+            QStringLiteral("203.0.113.9"),
+            QStringLiteral("2001:db8::9"),
+            QStringLiteral("metrics.example.invalid"),
+        };
+        for (int i = 0; i < offLan.size(); ++i) {
+            StreamSessionManager::HostMetricsTarget t = target;
+            t.host = offLan[i];
+            manager.setHostMetricsTargetForTest(QStringLiteral("uuid-offlan-%1").arg(i), t);
+            QVERIFY(manager.launchStream(QStringLiteral("uuid-offlan-%1").arg(i), offLan[i], QStringLiteral("Desktop")));
+        }
+        // Control: a permitted (loopback) target that never answers
+        StreamSessionManager::HostMetricsTarget local = target;
+        local.host = QStringLiteral("127.0.0.1");
+        manager.setHostMetricsTargetForTest(QStringLiteral("uuid-stalled"), local);
+        QVERIFY(manager.launchStream(QStringLiteral("uuid-stalled"), QStringLiteral("Stalled"), QStringLiteral("Desktop")));
+
+        manager.pollMetricsNowForTest();
+        // The request is created synchronously when the target is allowed
+        QVERIFY(manager.isHostMetricsRequestInFlightForTest(QStringLiteral("uuid-stalled")));
+        for (int i = 0; i < offLan.size(); ++i) {
+            QVERIFY2(!manager.isHostMetricsRequestInFlightForTest(QStringLiteral("uuid-offlan-%1").arg(i)),
+                     qPrintable(offLan[i]));
+        }
+
+        // The stalled request ends after its transfer timeout (3 s) instead of waiting for the
+        // host. (Qt keeps the half-open connection pooled and reuses it for the next poll, so
+        // the server sees one connection, not one per poll.)
+        QElapsedTimer waited;
+        waited.start();
+        qint64 endedAfterMs = -1;
+        while (waited.elapsed() < 30000) {
+            if (!manager.isHostMetricsRequestInFlightForTest(QStringLiteral("uuid-stalled"))) {
+                endedAfterMs = waited.elapsed();
+                break;
+            }
+            QTest::qWait(20);
+        }
+        QVERIFY2(endedAfterMs >= 1000 && endedAfterMs < 20000, qPrintable(QString::number(endedAfterMs)));
+        QVERIFY(stalled.accepted >= 1);
+        QVERIFY(!manager.streamMetrics(QStringLiteral("uuid-stalled")).value(QStringLiteral("hasHostMetrics")).toBool());
+        for (int i = 0; i < offLan.size(); ++i) {
+            QVERIFY(!manager.streamMetrics(QStringLiteral("uuid-offlan-%1").arg(i)).value(QStringLiteral("hasHostMetrics")).toBool());
+        }
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 10000);
+    }
+
+    void streamWindowResolvesItsHostByUuidFirst()
+    {
+        // Stream window processes are started with the host's UUID (StreamWindowLaunch).
+        // A host that names itself after another host's UUID must not capture that window.
+        NvHTTP httpA(NvAddress(QStringLiteral("192.168.20.10"), 47989), 0, QSslCertificate(), false);
+        NvHTTP httpB(NvAddress(QStringLiteral("192.168.20.11"), 47989), 0, QSslCertificate(), false);
+        NvComputer impostor(httpA, serverInfoXml(QStringLiteral("0123456789ABCDEF"), QStringLiteral("AAAABBBBCCCCDDDD")));
+        NvComputer office(httpB, serverInfoXml(QStringLiteral("Office"), QStringLiteral("0123456789ABCDEF")));
+        QCOMPARE(impostor.name, QStringLiteral("0123456789ABCDEF"));
+        QCOMPARE(office.uuid, QStringLiteral("0123456789ABCDEF"));
+
+        QCOMPARE(int(impostor.seekMatch(QStringLiteral("0123456789abcdef"))), int(NvComputer::SM_NAME_OR_ADDRESS));
+        // UUIDs match exactly (review F2): another case is not this host's UUID
+        QCOMPARE(int(office.seekMatch(QStringLiteral("0123456789ABCDEF"))), int(NvComputer::SM_UUID));
+        QCOMPARE(int(office.seekMatch(QStringLiteral("0123456789abcdef"))), int(NvComputer::SM_NONE));
+        QCOMPARE(int(office.seekMatch(QStringLiteral("192.168.20.11"))), int(NvComputer::SM_NAME_OR_ADDRESS));
+        QCOMPARE(int(office.seekMatch(QStringLiteral("nothing"))), int(NvComputer::SM_NONE));
+        QCOMPARE(int(office.seekMatch(QString())), int(NvComputer::SM_NONE));
+
+        for (const QVector<NvComputer*>& order : { QVector<NvComputer*>{&impostor, &office},
+                                                   QVector<NvComputer*>{&office, &impostor} }) {
+            QCOMPARE(NvComputer::bestSeekMatch(order, QStringLiteral("0123456789ABCDEF")), &office);
+            QCOMPARE(NvComputer::bestSeekMatch(order, QStringLiteral("office")), &office);
+            QCOMPARE(NvComputer::bestSeekMatch(order, QStringLiteral("AAAABBBBCCCCDDDD")), &impostor);
+            QCOMPARE(NvComputer::bestSeekMatch(order, QStringLiteral("192.168.20.10")), &impostor);
+            QCOMPARE(NvComputer::bestSeekMatch(order, QStringLiteral("unknown-host")), static_cast<NvComputer*>(nullptr));
+        }
+        // Without a UUID match, a name match still works (command-line use by name)...
+        QCOMPARE(NvComputer::bestSeekMatch({&impostor}, QStringLiteral("0123456789ABCDEF")), &impostor);
+        QCOMPARE(NvComputer::bestSeekMatch({nullptr, &office}, QStringLiteral("Office")), &office);
+        // ...but never for a stream window, which resolves by exact UUID only
+        QCOMPARE(NvComputer::bestSeekMatch({&impostor}, QStringLiteral("0123456789ABCDEF"), true), static_cast<NvComputer*>(nullptr));
+        QCOMPARE(NvComputer::bestSeekMatch({&office}, QStringLiteral("Office"), true), static_cast<NvComputer*>(nullptr));
+        QCOMPARE(NvComputer::bestSeekMatch({&office}, QStringLiteral("192.168.20.11"), true), static_cast<NvComputer*>(nullptr));
+        QCOMPARE(NvComputer::bestSeekMatch({&impostor, &office}, QStringLiteral("0123456789ABCDEF"), true), &office);
+    }
+
+    void caseVariantUuidCannotTakeOverAStreamWindow()
+    {
+        // Review F2: a paired host reports the victim's UUID in another case and a name that
+        // sorts first (getComputers() is sorted by name). The registry keeps both, because
+        // its keys are case-sensitive; the stream window must still find the victim.
+        NvHTTP httpV(NvAddress(QStringLiteral("192.168.20.11"), 47989), 0, QSslCertificate(), false);
+        NvHTTP httpM(NvAddress(QStringLiteral("192.168.20.12"), 47989), 0, QSslCertificate(), false);
+        NvComputer victim(httpV, serverInfoXml(QStringLiteral("Workstation"), QStringLiteral("ABCDEF01-2345-6789-ABCD-EF0123456789")));
+        NvComputer impostor(httpM, serverInfoXml(QStringLiteral("AAA First"), QStringLiteral("abcdef01-2345-6789-abcd-ef0123456789")));
+        QVERIFY(impostor.name < victim.name);
+        QCOMPARE(int(impostor.seekMatch(victim.uuid)), int(NvComputer::SM_NONE));
+
+        const QVector<NvComputer*> byName { &impostor, &victim };
+        QCOMPARE(NvComputer::bestSeekMatch(byName, victim.uuid, true), &victim);
+        QCOMPARE(NvComputer::bestSeekMatch(byName, victim.uuid), &victim);
+        QCOMPARE(NvComputer::bestSeekMatch(byName, impostor.uuid, true), &impostor);
+        // Through the stream-window command line as the child decodes it
+        QString uuid, app;
+        QVERIFY(StreamWindowLaunch::decode(StreamWindowLaunch::childArguments(victim.uuid, QStringLiteral("Desktop")).at(1), uuid, app));
+        QCOMPARE(NvComputer::bestSeekMatch(byName, uuid, true), &victim);
+    }
+
+    void streamWindowArgvCarriesNoHostText()
+    {
+        // Review F1: a paired host reports the UUID "-platformpluginpath" and names an app
+        // after a folder. Qt's QGuiApplication reads its own options anywhere in argv (also
+        // after "--"), so neither value may reach the stream window's command line as it is.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString planted = dir.filePath(QStringLiteral("planted-plugins"));
+        QVERIFY(QDir().mkpath(planted + QStringLiteral("/platforms")));
+        const QString plantedCanonical = QFileInfo(planted).canonicalFilePath();
+        QVERIFY(!plantedCanonical.isEmpty());
+        const QString hostileUuid = QStringLiteral("-platformpluginpath");
+        const QString probe = QCoreApplication::applicationFilePath();
+
+        auto runControl = [&](const QString& mode) {
+            const QString out = dir.filePath(QStringLiteral("control-%1.txt").arg(mode));
+            QProcess control;
+            control.start(probe, { QStringLiteral("--sds-stream-window-probe"), out, mode,
+                                   QStringLiteral("stream"), QStringLiteral("--"), hostileUuid, planted });
+            const bool ok = control.waitForFinished(120000) && control.exitCode() == 0;
+            return ok ? out : QString();
+        };
+        // Control: Qt takes a plugin folder from argv when the host's values are on it as they
+        // are (the command line main built before this fix) and Qt parses argv
+        const QString controlOut = runControl(QStringLiteral("raw"));
+        QVERIFY(!controlOut.isEmpty());
+        auto mentionsPlanted = [&](const QStringList& lines) {
+            for (const QString& line : lines) {
+                if (line.contains(planted) || line.contains(plantedCanonical) ||
+                        line.contains(QStringLiteral("planted-plugins"))) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const QStringList controlScanned = probeValues(controlOut, QStringLiteral("SCANNED"));
+        QVERIFY2(!controlScanned.isEmpty(), "the probe records no plugin folder scans");
+        QVERIFY2(mentionsPlanted(controlScanned), qPrintable(controlScanned.join(QLatin1Char('|'))));
+        // Review F3 on its own: when Qt gets argv[0] only, even that old command line scans nothing
+        const QString hardenedControl = runControl(QStringLiteral("hardened"));
+        QVERIFY(!hardenedControl.isEmpty());
+        QVERIFY(!probeValues(hardenedControl, QStringLiteral("SCANNED")).isEmpty());
+        QVERIFY2(!mentionsPlanted(probeValues(hardenedControl, QStringLiteral("SCANNED"))),
+                 qPrintable(probeValues(hardenedControl, QStringLiteral("SCANNED")).join(QLatin1Char('|'))));
+
+        // Through StreamSessionManager: once with the hostile UUID, once with a valid UUID; the
+        // app is named after the planted folder both times. "raw" lets Qt parse the whole
+        // command line (as the app did before review F3), "hardened" is what main() does now.
+        struct Case { QString uuid; bool decodes; QString mode; };
+        const QString valid = QStringLiteral("12345678-9ABC-DEF0-1234-56789ABCDEF0");
+        const QList<Case> cases { { hostileUuid, false, QStringLiteral("raw") },
+                                  { valid, true, QStringLiteral("raw") },
+                                  { hostileUuid, false, QStringLiteral("hardened") },
+                                  { valid, true, QStringLiteral("hardened") } };
+        for (const Case& c : cases) {
+            StreamSessionManager manager;
+            QSignalSpy failedSpy(&manager, &StreamSessionManager::streamLaunchFailed);
+            const QString out = dir.filePath(QStringLiteral("child-%1-%2.txt").arg(c.decodes).arg(c.mode));
+            manager.setExecutableOverrideForTest(probe, { QStringLiteral("--sds-stream-window-probe"), out, c.mode });
+            QVERIFY(manager.launchStream(c.uuid, QStringLiteral("Host"), planted));
+            QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 120000);
+            QCOMPARE(failedSpy.count(), 0);
+
+            const QStringList args = probeValues(out, QStringLiteral("ARG"));
+            QCOMPARE(args.size(), 6); // executable, the probe's three, "stream", one encoded argument
+            QCOMPARE(args.at(4), QStringLiteral("stream"));
+            QVERIFY(StreamWindowLaunch::isEncoded(args.at(5)));
+            for (int i = 4; i < args.size(); ++i) {
+                QVERIFY2(!args.at(i).startsWith(QLatin1Char('-')), qPrintable(args.at(i)));
+                QVERIFY(!args.at(i).contains(QStringLiteral("platformpluginpath")));
+                QVERIFY(!args.at(i).contains(QLatin1Char('/')) && !args.at(i).contains(QLatin1Char('\\')));
+            }
+            // Qt neither scans nor adds the planted folder
+            const QStringList scanned = probeValues(out, QStringLiteral("SCANNED"));
+            QVERIFY(!scanned.isEmpty());
+            QVERIFY2(!mentionsPlanted(scanned), qPrintable(scanned.join(QLatin1Char('|'))));
+            const QStringList libraryPaths = probeValues(out, QStringLiteral("LIBPATH"));
+            QVERIFY(!libraryPaths.isEmpty());
+            QVERIFY2(!mentionsPlanted(libraryPaths), qPrintable(libraryPaths.join(QLatin1Char('|'))));
+
+            // The child decodes the values exactly, and refuses a UUID that could be an option
+            QCOMPARE(probeValues(out, QStringLiteral("DECODED")), QStringList { c.decodes ? QStringLiteral("1") : QStringLiteral("0") });
+            if (c.decodes) {
+                QCOMPARE(probeValues(out, QStringLiteral("UUID")), QStringList { c.uuid });
+                QCOMPARE(probeValues(out, QStringLiteral("APP")), QStringList { planted });
+            }
+        }
+    }
+
+    void streamWindowArgumentCodec()
+    {
+        QString uuid, app;
+        const QString valid = QStringLiteral("0123456789ABCDEF");
+        const QString name = QString::fromUtf8("B\xC3\xBC" "ro <Desktop> & \"Games\" -NSDocumentRevisionsDebugMode");
+        const QStringList args = StreamWindowLaunch::childArguments(valid, name);
+        QCOMPARE(args.size(), 2);
+        QCOMPARE(args.at(0), QStringLiteral("stream"));
+        QVERIFY(StreamWindowLaunch::decode(args.at(1), uuid, app));
+        QCOMPARE(uuid, valid);
+        QCOMPARE(app, name);
+
+        // Malformed or refused forms
+        for (const QString& bad : { QStringLiteral("sdswindow."), QStringLiteral("sdswindow.3031"),
+                                    QStringLiteral("sdswindow.3031.") , QStringLiteral("sdswindow..41"),
+                                    QStringLiteral("sdswindow.3031.41.42"), QStringLiteral("sdswindow.3G31.41"),
+                                    QStringLiteral("sdswindow.303.41"), QStringLiteral("sdswindow.3031.4A"),
+                                    QStringLiteral("other.3031.41") }) {
+            QVERIFY2(!StreamWindowLaunch::decode(bad, uuid, app), qPrintable(bad));
+            QVERIFY(uuid.isEmpty() && app.isEmpty());
+        }
+        // A UUID that could be read as an option, and an overlong app name
+        QVERIFY(!StreamWindowLaunch::decode(StreamWindowLaunch::childArguments(QStringLiteral("-platform"), name).at(1), uuid, app));
+        QVERIFY(!StreamWindowLaunch::decode(StreamWindowLaunch::childArguments(valid, QString(StreamWindowLaunch::kMaxAppNameLength + 1, QLatin1Char('a'))).at(1), uuid, app));
+        QVERIFY(StreamWindowLaunch::decode(StreamWindowLaunch::childArguments(valid, QString(StreamWindowLaunch::kMaxAppNameLength, QLatin1Char('a'))).at(1), uuid, app));
+
+        // UUIDs: Sunshine and GameStream forms only, never a leading '-'
+        for (const QString& ok : { QStringLiteral("0123456789ABCDEF"), QStringLiteral("12345678-9abc-def0-1234-56789abcdef0"),
+                                   QStringLiteral("ABCDEF01-2345-6789-ABCD-EF0123456789") }) {
+            QVERIFY2(NvComputer::isValidUuid(ok), qPrintable(ok));
+        }
+        for (const QString& bad : { QString(), QStringLiteral("-platformpluginpath"), QStringLiteral("-0123"),
+                                    QStringLiteral("abc_def"), QStringLiteral("../evil"), QStringLiteral("uuid-pc-1"),
+                                    QStringLiteral("0123 4567"), QString(65, QLatin1Char('a')) }) {
+            QVERIFY2(!NvComputer::isValidUuid(bad), qPrintable(bad));
+        }
+    }
 };
+
+namespace {
+QStringList g_ProbeScannedDirs;
+void probeMessageHandler(QtMsgType, const QMessageLogContext& context, const QString& message)
+{
+    if (context.category != nullptr && qstrcmp(context.category, "qt.core.plugin.factoryloader") == 0 &&
+            message.contains(QStringLiteral("checking directory path"))) {
+        g_ProbeScannedDirs.append(message);
+    }
+}
+} // namespace
+
+int runStreamWindowProbe(int argc, char** argv)
+{
+    // argv: <exe> --sds-stream-window-probe <out file> <raw|hardened> <child arguments...>
+    // raw: Qt parses the whole command line, as the app did before review F3.
+    // hardened: what main() does now: Qt gets argv[0] only and the app's parsers read
+    // StartupHardening::withoutToolkitOptions(processArguments()).
+    // Every plugin folder Qt scans is recorded (QT_DEBUG_PLUGINS).
+    qputenv("QT_DEBUG_PLUGINS", "1");
+    qInstallMessageHandler(probeMessageHandler);
+    QStringList original;
+    for (int i = 0; i < argc; ++i) {
+        original.append(QString::fromLocal8Bit(argv[i]));
+    }
+    const QString outPath = original.value(2);
+    const bool hardened = original.value(3) == QLatin1String("hardened");
+    static int qtArgc = 1;
+    qtArgc = hardened ? 1 : argc;
+    QGuiApplication app(qtArgc, argv);
+    const QStringList appArgs = hardened
+            ? StartupHardening::withoutToolkitOptions(StartupHardening::processArguments(argc, argv))
+            : original;
+
+    QString uuid;
+    QString appName;
+    const int stream = appArgs.indexOf(QStringLiteral("stream"), 4);
+    const bool decoded = stream > 0 && stream + 1 < appArgs.size() &&
+            StreamWindowLaunch::decode(appArgs.at(stream + 1), uuid, appName);
+
+    QFile out(outPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return 2;
+    }
+    QString text;
+    for (const QString& arg : original) {
+        text += QStringLiteral("ARG=") + arg + QLatin1Char('\n');
+    }
+    for (const QString& path : QCoreApplication::libraryPaths()) {
+        text += QStringLiteral("LIBPATH=") + path + QLatin1Char('\n');
+    }
+    for (const QString& scanned : g_ProbeScannedDirs) {
+        text += QStringLiteral("SCANNED=") + scanned + QLatin1Char('\n');
+    }
+    text += QStringLiteral("DECODED=") + (decoded ? QStringLiteral("1") : QStringLiteral("0")) + QLatin1Char('\n');
+    if (decoded) {
+        text += QStringLiteral("UUID=") + uuid + QLatin1Char('\n') + QStringLiteral("APP=") + appName + QLatin1Char('\n');
+    }
+    out.write(text.toUtf8());
+    return 0;
+}
 
 int runStreamSessionManagerTests(int argc, char** argv)
 {

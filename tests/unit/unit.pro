@@ -1,7 +1,7 @@
 # Unit tests for the secure-desktop-stream client hardening.
 # Built and run by tools/run-client-tests.sh in the secure-desktop-stream repository.
 
-QT += testlib network gui qml
+QT += testlib network gui qml quick quickcontrols2
 CONFIG += console c++17 testcase
 CONFIG -= app_bundle
 TEMPLATE = app
@@ -14,12 +14,18 @@ INCLUDEPATH += $$APP_DIR
 INCLUDEPATH += $$SOURCE_ROOT/moonlight-common-c/moonlight-common-c/src
 INCLUDEPATH += $$SOURCE_ROOT/qmdnsengine/qmdnsengine/src/include $$SOURCE_ROOT/qmdnsengine
 
+# Test-only seams in the app sources compiled into this binary (e.g. failing lossless
+# receive-buffer allocations); never defined for the app itself.
+DEFINES += SDS_LOSSLESS_TEST_HOOKS
+
 CONFIG += link_pkgconfig
 PKGCONFIG += openssl sdl2
 
 HEADERS += \
     tests.h \
     testcerts.h
+
+RESOURCES += unit_data.qrc
 
 SOURCES += \
     main.cpp \
@@ -31,6 +37,8 @@ SOURCES += \
     tst_sourcepolicy.cpp \
     tst_nvhttp.cpp \
     tst_preferences.cpp \
+    tst_qmlsafety.cpp \
+    tst_startuphardening.cpp \
     tst_streamsessionmanager.cpp \
     test_adaptiverefinement.cpp \
     test_connectionframestats.cpp \
@@ -43,17 +51,22 @@ SOURCES += \
     $$APP_DIR/backend/nvaddress.cpp \
     $$APP_DIR/backend/certpinning.cpp \
     $$APP_DIR/backend/lanpolicy.cpp \
+    $$APP_DIR/backend/wakeplan.cpp \
     $$APP_DIR/backend/identitymanager.cpp \
+    $$APP_DIR/gui/qmlnetworkpolicy.cpp \
     $$APP_DIR/backend/processmetrics.cpp \
     $$APP_DIR/backend/streamsessionmanager.cpp \
+    $$APP_DIR/backend/streamwindowlaunch.cpp \
     $$APP_DIR/settings/streamingpreferences.cpp \
     $$APP_DIR/path.cpp \
+    $$APP_DIR/startuphardening.cpp \
     $$APP_DIR/streaming/input/keymapping.cpp \
     $$APP_DIR/streaming/bandwidth.cpp \
     $$APP_DIR/streaming/video/adaptiverefinement.cpp \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.cpp \
     $$APP_DIR/streaming/video/lossless_client.cpp \
     $$APP_DIR/streaming/video/lossless_codec.cpp \
+    $$APP_DIR/streaming/video/lossless_cursor.cpp \
     $$APP_DIR/streaming/video/lossless_hash.cpp \
     $$APP_DIR/streaming/video/packed444.cpp
 
@@ -61,14 +74,17 @@ HEADERS += \
     $$APP_DIR/backend/boxartmanager.h \
     $$APP_DIR/backend/nvcomputer.h \
     $$APP_DIR/backend/nvhttp.h \
+    $$APP_DIR/gui/qmlnetworkpolicy.h \
     $$APP_DIR/backend/processmetrics.h \
     $$APP_DIR/backend/streamsessionmanager.h \
+    $$APP_DIR/backend/streamwindowlaunch.h \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
     $$APP_DIR/streaming/video/adaptiverefinement.h \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.h \
     $$APP_DIR/streaming/video/lossless_client.h \
     $$APP_DIR/streaming/video/lossless_codec.h \
+    $$APP_DIR/streaming/video/lossless_cursor.h \
     $$APP_DIR/streaming/video/lossless_hash.h \
     $$APP_DIR/streaming/video/packed444.h
 
@@ -106,5 +122,5 @@ win32:!winrt {
         test_d3d11_lossless.h \
         $$APP_DIR/streaming/video/lossless_d3d11_hlsl.h
     SOURCES += test_d3d11_lossless.cpp
-    LIBS += -ld3d11 -ld3dcompiler -ldxgi
+    LIBS += -ld3d11 -ld3dcompiler -ldxgi -lshell32
 }

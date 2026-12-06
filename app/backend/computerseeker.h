@@ -10,7 +10,10 @@ class ComputerSeeker : public QObject
 {
     Q_OBJECT
 public:
-    explicit ComputerSeeker(ComputerManager *manager, QString computerName, QObject *parent = nullptr);
+    // exactUuidOnly (stream windows): computerName is a UUID; only the saved host with exactly
+    // that UUID matches, nothing is added or looked up, and an unknown UUID fails at once.
+    explicit ComputerSeeker(ComputerManager *manager, QString computerName, QObject *parent = nullptr,
+                            bool exactUuidOnly = false);
 
     void start(int timeout);
 
@@ -30,5 +33,6 @@ private:
 private:
     ComputerManager *m_ComputerManager;
     QString m_ComputerName;
+    bool m_ExactUuidOnly;
     QTimer *m_TimeoutTimer;
 };

@@ -2,9 +2,10 @@
 #include "computermanager.h"
 #include <QTimer>
 
-ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, QObject *parent)
+ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, QObject *parent,
+                               bool exactUuidOnly)
     : QObject(parent), m_ComputerManager(manager), m_ComputerName(computerName),
-      m_TimeoutTimer(new QTimer(this))
+      m_ExactUuidOnly(exactUuidOnly), m_TimeoutTimer(new QTimer(this))
 {
     // If we know this computer, send a WOL packet to wake it up in case it is asleep.
     NvComputer* matchingComputer = findMatchingComputer();
@@ -21,6 +22,15 @@ ComputerSeeker::ComputerSeeker(ComputerManager *manager, QString computerName, Q
 
 void ComputerSeeker::start(int timeout)
 {
+    if (m_ExactUuidOnly && !findMatchingComputer()) {
+        // A stream window names a saved host by UUID: an unknown UUID fails at once, without
+        // a manual add, a name lookup or polling
+        QTimer::singleShot(0, this, [this]() {
+            emit errorTimeout();
+        });
+        return;
+    }
+
     m_TimeoutTimer->start(timeout);
 
     // If we don't know this computer by name, address, or UUID, try adding it
@@ -40,6 +50,8 @@ void ComputerSeeker::onComputerUpdated(NvComputer *computer)
     if (!m_TimeoutTimer->isActive()) {
         return;
     }
+    // Only the best match counts: a computer known under this UUID wins over one that merely
+    // carries it as its name (NvComputer::bestSeekMatch)
     if (matchComputer(computer) && isOnline(computer)) {
         m_ComputerManager->stopPollingAsync();
         m_TimeoutTimer->stop();
@@ -49,32 +61,12 @@ void ComputerSeeker::onComputerUpdated(NvComputer *computer)
 
 bool ComputerSeeker::matchComputer(NvComputer *computer) const
 {
-    QString value = m_ComputerName.toLower();
-
-    if (computer->name.toLower() == value || computer->uuid.toLower() == value) {
-        return true;
-    }
-
-    const auto uniqueAddresses = computer->uniqueAddresses();
-    for (const NvAddress& addr : uniqueAddresses) {
-        if (addr.address().toLower() == value || addr.toString().toLower() == value) {
-            return true;
-        }
-    }
-
-    return false;
+    return computer != nullptr && findMatchingComputer() == computer;
 }
 
 NvComputer* ComputerSeeker::findMatchingComputer() const
 {
-    const auto computers = m_ComputerManager->getComputers();
-    for (NvComputer* computer : computers) {
-        if (this->matchComputer(computer)) {
-            return computer;
-        }
-    }
-
-    return nullptr;
+    return NvComputer::bestSeekMatch(m_ComputerManager->getComputers(), m_ComputerName, m_ExactUuidOnly);
 }
 
 bool ComputerSeeker::isOnline(NvComputer *computer) const

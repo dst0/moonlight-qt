@@ -49,6 +49,8 @@ private:
     LosslessSdlRenderer m_Presenter;
     sds::lossless::cpu_decoder_t m_CpuDecoder;
     Overlay::OverlayManager* m_OverlayManager = nullptr;
+    int m_StreamWidth = 0;
+    int m_StreamHeight = 0;
     std::atomic<bool> m_OverlayDirty[Overlay::OverlayMax] {};
     bool m_SwapchainActive = false;
     bool m_GpuReady = false;

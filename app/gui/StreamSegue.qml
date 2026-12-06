@@ -260,6 +260,7 @@ Item {
         Label {
             id: stageLabel
             height: stageSpinner.height
+            textFormat: Text.PlainText
             text: stageText
             font.pointSize: 20
             verticalAlignment: Text.AlignVCenter

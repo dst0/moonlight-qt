@@ -9,6 +9,7 @@ GroupBox {
     label: Label {
         x: control.leftPadding
         width: control.availableWidth
+        textFormat: Text.PlainText
         text: control.title
         font.pointSize: control.font.pointSize
         font.weight: Font.DemiBold

@@ -3,6 +3,8 @@
 #include "backend/certpinning.h"
 #include "backend/identitymanager.h"
 #include "backend/lanpolicy.h"
+#include "backend/nvcomputer.h"
+#include "backend/streamwindowlaunch.h"
 #include "settings/streamingpreferences.h"
 
 #include <QCoreApplication>
@@ -237,6 +239,21 @@ bool StreamSessionManager::isHostMetricsRequestInFlightForTest(const QString& co
     return it != m_Streams.constEnd() && it->hostMetricsReply != nullptr;
 }
 
+QString StreamSessionManager::sanitizeChildErrorText(const QByteArray& stderrTail)
+{
+    const QString raw = QString::fromUtf8(stderrTail.right(kMaxStderrTailBytes));
+    QString text = NvComputer::sanitizeHostString(raw, static_cast<int>(kMaxStderrTailBytes));
+    if (text.size() > kMaxShownErrorChars) {
+        text = text.right(kMaxShownErrorChars);
+        // Never start with the second half of a surrogate pair (at() returns a QChar on every Qt; front() is a QCharRef before Qt 6)
+        if (!text.isEmpty() && text.at(0).isLowSurrogate()) {
+            text.remove(0, 1);
+        }
+        text = text.trimmed();
+    }
+    return text;
+}
+
 bool StreamSessionManager::parseClientGpuMetricsLine(const QByteArray& line, double& gpuPercent, qint64& vramBytes)
 {
     const QByteArray trimmed = line.trimmed();
@@ -313,6 +330,12 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
         return false;
     }
 
+    if (m_Streams.size() >= kMaxConcurrentStreams) {
+        emit streamLaunchFailed(displayName, tr("At most %1 stream windows can run at the same time.")
+                                                 .arg(kMaxConcurrentStreams));
+        return false;
+    }
+
     // Flush latest global and per-PC preferences to disk so the child process reads them.
     StreamingPreferences::get()->save();
 
@@ -349,8 +372,10 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
     const QString program = m_ExecutableOverride.isEmpty()
             ? QCoreApplication::applicationFilePath()
             : m_ExecutableOverride;
+    // The UUID and the app name come from the host: they reach the child only hex-encoded,
+    // never as arguments Qt or AppKit could read as options (StreamWindowLaunch)
     QStringList args = m_PrefixArgsOverride;
-    args << QStringLiteral("stream") << QStringLiteral("--") << trimmedUuid << trimmedApp;
+    args << StreamWindowLaunch::childArguments(trimmedUuid, trimmedApp);
 
     qInfo() << "Launching separate stream window for" << displayName << "(" << trimmedUuid << ") app:" << trimmedApp;
     process->start(program, args);
@@ -521,7 +546,7 @@ void StreamSessionManager::handleProcessFinished(const QString& computerUuid, QP
     if (process) {
         tail.append(process->readAllStandardError());
     }
-    const QString stderrText = QString::fromUtf8(tail).trimmed();
+    const QString stderrText = sanitizeChildErrorText(tail);
     cancelHostMetricsReply(*it);
     m_Streams.erase(it);
 
@@ -536,13 +561,9 @@ void StreamSessionManager::handleProcessFinished(const QString& computerUuid, QP
     emit streamMetricsChanged();
 
     if (!stopping && (exitStatus != QProcess::NormalExit || exitCode != 0)) {
-        QString detail = stderrText;
-        if (detail.length() > 300) {
-            detail = detail.right(300);
-        }
-        const QString msg = detail.isEmpty()
+        const QString msg = stderrText.isEmpty()
                 ? tr("Stream process exited unexpectedly (code %1).").arg(exitCode)
-                : detail;
+                : stderrText;
         emit streamLaunchFailed(displayName, msg);
     }
 }
