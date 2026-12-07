@@ -1,5 +1,6 @@
 import QtQuick 2.9
 import QtQuick.Controls 2.5
+import QtQuick.Controls.Material 2.2
 import QtQuick.Layouts 1.3
 
 Rectangle {
@@ -70,6 +71,7 @@ Rectangle {
 
         Label {
             Layout.fillWidth: true
+            textFormat: Text.PlainText
             text: banner.text
             color: banner.accentColor
             font.pointSize: 10
@@ -82,6 +84,7 @@ Rectangle {
             visible: banner.actionText.length > 0 || banner.secondaryActionText.length > 0
 
             Button {
+                id: actionButton
                 visible: banner.actionText.length > 0
                 text: banner.actionText
                 font.pointSize: 10
@@ -90,10 +93,21 @@ Rectangle {
                 bottomPadding: 3
                 leftPadding: 10
                 rightPadding: 10
+                // The banner shows any text it is given as plain text, never as markup
+                contentItem: Label {
+                    text: actionButton.text
+                    textFormat: Text.PlainText
+                    font: actionButton.font
+                    color: actionButton.enabled ? actionButton.Material.foreground : actionButton.Material.hintTextColor
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    elide: Text.ElideRight
+                }
                 onClicked: banner.actionTriggered()
             }
 
             Button {
+                id: secondaryActionButton
                 visible: banner.secondaryActionText.length > 0
                 text: banner.secondaryActionText
                 font.pointSize: 10
@@ -102,6 +116,16 @@ Rectangle {
                 bottomPadding: 3
                 leftPadding: 10
                 rightPadding: 10
+                // The banner shows any text it is given as plain text, never as markup
+                contentItem: Label {
+                    text: secondaryActionButton.text
+                    textFormat: Text.PlainText
+                    font: secondaryActionButton.font
+                    color: secondaryActionButton.enabled ? secondaryActionButton.Material.foreground : secondaryActionButton.Material.hintTextColor
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    elide: Text.ElideRight
+                }
                 onClicked: banner.secondaryActionTriggered()
             }
 

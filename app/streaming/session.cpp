@@ -687,37 +687,33 @@ void Session::clearStreamSecrets()
 
 void Session::requestSdsFilePicker()
 {
-    if (m_SdsFilePickerActive || m_Sds == nullptr || !m_Sds->requestFilePicker()) {
+    if (m_SdsFilePicker.isOpen() || m_Sds == nullptr || !m_Sds->requestFilePicker()) {
         return;
     }
 
     if (m_InputHandler != nullptr) {
         m_InputHandler->releaseInputForModalDialog();
     }
-    m_SdsFilePickerActive = true;
+    m_SdsFilePicker.open();
     emit sdsFilePickerRequested();
 }
 
 void Session::finishSdsFilePicker()
 {
-    m_SdsFilePickerActive = false;
+    m_SdsFilePicker.close();
 }
 
 void Session::sendFilesToHost(const QList<QUrl>& fileUrls)
 {
+    // Only files the user just picked in the dialog opened by the local key combo, once per
+    // opening (Sds::FilePickerGate)
     if (m_Sds == nullptr) {
         return;
     }
-
-    QStringList paths;
-    paths.reserve(fileUrls.size());
-    for (const QUrl& url : fileUrls) {
-        if (!url.isLocalFile()) {
-            return;
-        }
-        paths.append(url.toLocalFile());
+    const QStringList paths = m_SdsFilePicker.takeSelection(fileUrls);
+    if (!paths.isEmpty()) {
+        m_Sds->sendFiles(paths);
     }
-    m_Sds->sendFiles(paths);
 }
 
 bool Session::initialize(QQuickWindow* qtWindow)
@@ -2489,7 +2485,11 @@ void Session::exec()
 
     // secure-desktop-stream: clipboard sync and file transfer while the stream is up
     std::unique_ptr<SdsSession> sds = SdsSession::create(m_Computer, m_Preferences, m_OverlayManager,
-                                                         [this]() { return m_MouseEmulationRefCount > 0; });
+                                                         [this]() { return m_MouseEmulationRefCount > 0; },
+                                                         [this]() {
+                                                             return m_Window != nullptr &&
+                                                                    SDL_GetKeyboardFocus() == m_Window;
+                                                         });
     m_Sds = sds.get();
 
     // secure-desktop-stream: adaptive dirty-tile lossless refinement long-poll client
@@ -2574,7 +2574,7 @@ void Session::exec()
                 m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
             }
         }
-        if (m_SdsFilePickerActive) {
+        if (m_SdsFilePicker.isOpen()) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
         }
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
@@ -2587,7 +2587,7 @@ void Session::exec()
         // NB: This behavior was introduced in SDL 2.0.16, but had a few critical
         // issues that could cause indefinite timeouts, delayed joystick detection,
         // and other problems.
-        if (!SDL_WaitEventTimeout(&event, m_SdsFilePickerActive ? 10 : 1000)) {
+        if (!SDL_WaitEventTimeout(&event, m_SdsFilePicker.isOpen() ? 10 : 1000)) {
             continue;
         }
 #else
@@ -2606,11 +2606,11 @@ void Session::exec()
             continue;
         }
 #endif
-        if (m_SdsFilePickerActive && (event.type == SDL_DROPFILE || event.type == SDL_DROPTEXT)) {
+        if (m_SdsFilePicker.isOpen() && (event.type == SDL_DROPFILE || event.type == SDL_DROPTEXT)) {
             SDL_free(event.drop.file);
             continue;
         }
-        if (m_SdsFilePickerActive && isSdsFilePickerInputEvent(event.type)) {
+        if (m_SdsFilePicker.isOpen() && isSdsFilePickerInputEvent(event.type)) {
             continue;
         }
         switch (event.type) {
@@ -2949,6 +2949,10 @@ void Session::exec()
             break;
         case SDL_MOUSEMOTION:
             m_InputHandler->handleMouseMotionEvent(&event.motion);
+            if (auto* losslessDec = dynamic_cast<LosslessVideoDecoder*>(m_VideoDecoder)) {
+                // A host cursor image is shown only while it fits inside the window
+                losslessDec->notifyPointerMoved(event.motion.x, event.motion.y);
+            }
             break;
         case SDL_MOUSEWHEEL:
             m_InputHandler->handleMouseWheelEvent(&event.wheel);
@@ -3005,7 +3009,7 @@ DispatchDeferredCleanup:
         m_RefinementInbox->clear();
     }
     m_Sds = nullptr;
-    m_SdsFilePickerActive = false;
+    m_SdsFilePicker.close();
     sds.reset();
     // secure-desktop-stream: stop capturing before LiStopConnection() in the cleanup task
     if (m_Mic != nullptr) {

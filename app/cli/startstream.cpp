@@ -61,7 +61,7 @@ public:
                 m_State = StateSeekComputer;
                 m_ComputerManager = event.computerManager;
 
-                m_ComputerSeeker = new ComputerSeeker(m_ComputerManager, m_ComputerName, q);
+                m_ComputerSeeker = new ComputerSeeker(m_ComputerManager, m_ComputerName, q, m_ExactUuid);
                 q->connect(m_ComputerSeeker, &ComputerSeeker::computerFound,
                            q, &Launcher::onComputerFound);
                 q->connect(m_ComputerSeeker, &ComputerSeeker::errorTimeout,
@@ -130,7 +130,13 @@ public:
         case Event::Timedout:
             if (m_State == StateSeekComputer) {
                 m_State = StateFailure;
-                emit q->failed(QObject::tr("Failed to connect to %1").arg(m_ComputerName));
+                if (m_ExactUuid) {
+                    // A stream window whose host is not (or no longer) in the saved host list
+                    emit q->failed(QObject::tr("This PC is not in the saved host list. Close this window and start the stream again."));
+                }
+                else {
+                    emit q->failed(QObject::tr("Failed to connect to %1").arg(m_ComputerName));
+                }
             }
             if (m_State == StateSeekApp) {
                 m_State = StateFailure;
@@ -173,6 +179,7 @@ public:
     Launcher *q_ptr;
     QString m_ComputerName;
     QString m_AppName;
+    bool m_ExactUuid = false;
     StreamingPreferences *m_Preferences;
     ComputerManager *m_ComputerManager;
     ComputerSeeker *m_ComputerSeeker;
@@ -199,6 +206,12 @@ Launcher::Launcher(QString computer, QString app,
 
 Launcher::~Launcher()
 {
+}
+
+void Launcher::setStreamWindowLaunch(bool streamWindow)
+{
+    Q_D(Launcher);
+    d->m_ExactUuid = streamWindow;
 }
 
 void Launcher::execute(ComputerManager *manager)

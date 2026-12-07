@@ -24,6 +24,8 @@ public:
                       StreamingPreferences* preferences,
                       QObject *parent = nullptr);
     ~Launcher();
+    // A stream window of the main window (StreamWindowLaunch): `computer` is an exact UUID
+    void setStreamWindowLaunch(bool streamWindow);
     Q_INVOKABLE void execute(ComputerManager *manager);
     Q_INVOKABLE void quitRunningApp();
     Q_INVOKABLE bool isExecuted() const;

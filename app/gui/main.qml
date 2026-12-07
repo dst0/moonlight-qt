@@ -68,6 +68,19 @@ ApplicationWindow {
         }
     }
 
+    // Tool tips show host-provided names: render them as plain text, never as markup
+    Component {
+        id: plainToolTipTextComponent
+        Text {
+            property var tipControl: null
+            text: tipControl ? tipControl.text : ""
+            textFormat: Text.PlainText
+            font: tipControl ? tipControl.font : Qt.application.font
+            color: "#f0f6fc"
+            wrapMode: Text.Wrap
+        }
+    }
+
     function applyToolTipStyle(tip) {
         if (!tip) {
             return
@@ -77,6 +90,7 @@ ApplicationWindow {
         tip.padding = 10
         tip.horizontalPadding = 12
         tip.background = styledToolTipBgComponent.createObject(tip)
+        tip.contentItem = plainToolTipTextComponent.createObject(tip, { tipControl: tip })
     }
 
     // This function runs prior to creation of the initial StackView item
@@ -146,6 +160,7 @@ ApplicationWindow {
         id: tooltipTextLayoutHelper
         visible: false
         font: ToolTip.toolTip.font
+        textFormat: Text.PlainText
         text: ToolTip.toolTip.text
     }
 
@@ -318,6 +333,7 @@ ApplicationWindow {
             id: titleLabel
             visible: toolBar.width > 700
             anchors.fill: parent
+            textFormat: Text.PlainText
             text: stackView.currentItem ? stackView.currentItem.objectName : ""
             color: window.theme.textPrimary
             font.pointSize: 18
@@ -361,12 +377,14 @@ ApplicationWindow {
                 // We need this label to always be visible so it can occupy
                 // the remaining space in the RowLayout. To "hide" it, we
                 // just set the text to empty string.
+                textFormat: Text.PlainText
                 text: !titleLabel.visible && stackView.currentItem ? stackView.currentItem.objectName : ""
             }
 
             Label {
                 id: versionLabel
                 visible: stackView.currentItem instanceof SettingsView
+                textFormat: Text.PlainText
                 text: qsTr("Version %1").arg(SystemProperties.versionString)
                 color: window.theme.textSecondary
                 font.pointSize: 11
@@ -405,6 +423,7 @@ ApplicationWindow {
                 Label {
                     id: activeStreamsLabel
                     anchors.centerIn: parent
+                    textFormat: Text.PlainText
                     text: qsTr("%1 active stream(s)").arg(StreamSessionManager.activeStreamCount)
                     color: window.theme.accent
                     font.pointSize: 10
@@ -651,6 +670,7 @@ ApplicationWindow {
 
         ColumnLayout {
             Label {
+                textFormat: Text.PlainText
                 text: addPcDialog.label
                 font.bold: true
             }

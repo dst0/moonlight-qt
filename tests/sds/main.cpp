@@ -14,6 +14,7 @@ int runClipboardTests(int argc, char** argv);
 int runFileClipboardTests(int argc, char** argv);
 int runControllerTests(int argc, char** argv);
 int runSdsClientTests(int argc, char** argv);
+int runFilePickerTests(int argc, char** argv);
 
 int main(int argc, char** argv)
 {
@@ -36,6 +37,7 @@ int main(int argc, char** argv)
         { "fileclipboard", runFileClipboardTests },
         { "controller", runControllerTests },
         { "client", runSdsClientTests },
+        { "filepicker", runFilePickerTests },
     };
 
     int failed = 0;

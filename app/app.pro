@@ -150,7 +150,7 @@ unix:if(!macx|disable-prebuilts) {
     }
 }
 win32 {
-    LIBS += -llibssl -llibcrypto -lSDL2 -lSDL2_ttf -lavcodec -lavutil -lswscale -lopus -ldxgi -ld3d11 -ld3dcompiler -llibplacebo
+    LIBS += -llibssl -llibcrypto -lSDL2 -lSDL2_ttf -lavcodec -lavutil -lswscale -lopus -ldxgi -ld3d11 -ld3dcompiler -llibplacebo -lshell32
     CONFIG += ffmpeg libplacebo
 }
 macx {
@@ -181,9 +181,11 @@ SOURCES += \
     backend/computermanager.cpp \
     backend/processmetrics.cpp \
     backend/streamsessionmanager.cpp \
+    backend/streamwindowlaunch.cpp \
     backend/boxartmanager.cpp \
     backend/certpinning.cpp \
     backend/lanpolicy.cpp \
+    backend/wakeplan.cpp \
     cli/commandlineparser.cpp \
     cli/listapps.cpp \
     cli/quitstream.cpp \
@@ -201,6 +203,7 @@ SOURCES += \
     streaming/audio/renderers/sdlaud.cpp \
     gui/computermodel.cpp \
     gui/appmodel.cpp \
+    gui/qmlnetworkpolicy.cpp \
     streaming/bandwidth.cpp \
     streaming/streamutils.cpp \
     streaming/video/adaptiverefinement.cpp \
@@ -208,6 +211,7 @@ SOURCES += \
     streaming/video/clientgpumetrics.cpp \
     streaming/video/packed444.cpp \
     path.cpp \
+    startuphardening.cpp \
     settings/mappingmanager.cpp \
     gui/sdlgamepadkeynavigation.cpp \
     streaming/video/overlaymanager.cpp \
@@ -229,9 +233,11 @@ HEADERS += \
     backend/computermanager.h \
     backend/processmetrics.h \
     backend/streamsessionmanager.h \
+    backend/streamwindowlaunch.h \
     backend/boxartmanager.h \
     backend/certpinning.h \
     backend/lanpolicy.h \
+    backend/wakeplan.h \
     cli/commandlineparser.h \
     cli/listapps.h \
     cli/quitstream.h \
@@ -245,6 +251,7 @@ HEADERS += \
     streaming/audio/renderers/sdl.h \
     gui/computermodel.h \
     gui/appmodel.h \
+    gui/qmlnetworkpolicy.h \
     streaming/video/decoder.h \
     streaming/video/adaptiverefinement.h \
     streaming/video/adaptiverefinement_codec.h \
@@ -252,6 +259,7 @@ HEADERS += \
     streaming/bandwidth.h \
     streaming/streamutils.h \
     path.h \
+    startuphardening.h \
     settings/mappingmanager.h \
     gui/sdlgamepadkeynavigation.h \
     streaming/video/overlaymanager.h \
@@ -265,6 +273,7 @@ SOURCES += \
     streaming/sds/fileclipboard.cpp \
     streaming/sds/filesanitize.cpp \
     streaming/sds/sdscontroller.cpp \
+    streaming/sds/sdsfilepicker.cpp \
     streaming/sds/sdssession.cpp
 HEADERS += \
     backend/sdsclient.h \
@@ -273,6 +282,7 @@ HEADERS += \
     streaming/sds/fileclipboard.h \
     streaming/sds/filesanitize.h \
     streaming/sds/sdscontroller.h \
+    streaming/sds/sdsfilepicker.h \
     streaming/sds/sdssession.h \
     streaming/sds/sdstypes.h
 macx {
@@ -300,12 +310,14 @@ macx {
 SOURCES += \
     streaming/video/lossless_client.cpp \
     streaming/video/lossless_codec.cpp \
+    streaming/video/lossless_cursor.cpp \
     streaming/video/lossless_decoder.cpp \
     streaming/video/lossless_hash.cpp \
     streaming/video/lossless_sdl.cpp
 HEADERS += \
     streaming/video/lossless_client.h \
     streaming/video/lossless_codec.h \
+    streaming/video/lossless_cursor.h \
     streaming/video/lossless_decoder.h \
     streaming/video/lossless_hash.h \
     streaming/video/lossless_renderer.h \

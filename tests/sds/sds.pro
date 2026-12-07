@@ -24,6 +24,7 @@ SOURCES += \
     tst_fileclipboard.cpp \
     tst_controller.cpp \
     tst_sdsclient.cpp \
+    tst_filepicker.cpp \
     $$APP_DIR/backend/sdsclient.cpp \
     $$APP_DIR/backend/lanpolicy.cpp \
     $$APP_DIR/backend/certpinning.cpp \
@@ -31,6 +32,7 @@ SOURCES += \
     $$APP_DIR/streaming/sds/fileclipboard.cpp \
     $$APP_DIR/streaming/sds/filesanitize.cpp \
     $$APP_DIR/streaming/sds/sdscontroller.cpp \
+    $$APP_DIR/streaming/sds/sdsfilepicker.cpp \
     $$APP_DIR/streaming/bandwidth.cpp \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.cpp
 
@@ -42,6 +44,7 @@ HEADERS += \
     $$APP_DIR/streaming/sds/fileclipboard.h \
     $$APP_DIR/streaming/sds/filesanitize.h \
     $$APP_DIR/streaming/sds/sdscontroller.h \
+    $$APP_DIR/streaming/sds/sdsfilepicker.h \
     $$APP_DIR/streaming/sds/sdstypes.h \
     $$APP_DIR/streaming/bandwidth.h \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.h

@@ -1,5 +1,7 @@
 #include "commandlineparser.h"
 
+#include "backend/streamwindowlaunch.h"
+
 #include <QCommandLineParser>
 #include <QRegularExpression>
 
@@ -547,6 +549,16 @@ void StreamCommandLineParser::parse(const QStringList &args, StreamingPreference
     if (posArgs.length() < 2) {
         parser.showError("Host not provided");
     }
+
+    // A stream window started by the main window: host UUID and app in one encoded argument
+    if (StreamWindowLaunch::isEncoded(posArgs.at(1))) {
+        if (posArgs.length() != 2 || !StreamWindowLaunch::decode(posArgs.at(1), m_Host, m_AppName)) {
+            parser.showError("Invalid stream window arguments");
+        }
+        m_StreamWindowLaunch = true;
+        return;
+    }
+
     m_Host = parser.positionalArguments().at(1);
 
     if (posArgs.length() < 3) {
@@ -563,6 +575,11 @@ QString StreamCommandLineParser::getHost() const
 QString StreamCommandLineParser::getAppName() const
 {
     return m_AppName;
+}
+
+bool StreamCommandLineParser::isStreamWindowLaunch() const
+{
+    return m_StreamWindowLaunch;
 }
 
 ListCommandLineParser::ListCommandLineParser()

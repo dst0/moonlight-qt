@@ -96,6 +96,7 @@ CenteredGridView {
         Label {
             height: searchSpinner.height
             elide: Label.ElideRight
+            textFormat: Text.PlainText
             text: StreamingPreferences.enableMdns ? qsTr("Searching for compatible hosts on your local network...")
                                                   : qsTr("Automatic PC discovery is disabled. Add your PC manually.")
             font.pointSize: 20
@@ -218,6 +219,7 @@ CenteredGridView {
 
         Label {
             id: pcNameText
+            textFormat: Text.PlainText
             text: model.name
 
             anchors.top: pcIcon.bottom
@@ -279,6 +281,7 @@ CenteredGridView {
 
                     Label {
                         readonly property var m: pcCardDelegate.liveMetrics
+                        textFormat: Text.PlainText
                         text: m ? ("CPU " + pcCardDelegate.formatMetricPct(m.clientCpu)
                                    + " · GPU " + pcCardDelegate.formatMetricPct(m.clientGpu)
                                    + " · " + pcCardDelegate.formatMetricMem(m.clientRamBytes)
@@ -287,7 +290,7 @@ CenteredGridView {
                         color: window.theme.textPrimary
                         font.pointSize: 8.5
                         fontSizeMode: Text.HorizontalFit
-                        minimumPointSize: 6.5
+                        minimumPointSize: 6
                         Layout.fillWidth: true
                         elide: Text.ElideNone
                         horizontalAlignment: Text.AlignRight
@@ -310,6 +313,7 @@ CenteredGridView {
 
                     Label {
                         readonly property var m: pcCardDelegate.liveMetrics
+                        textFormat: Text.PlainText
                         text: m ? ("CPU " + pcCardDelegate.formatMetricPct(m.hostCpu)
                                    + " · GPU " + pcCardDelegate.formatMetricPct(m.hostGpu)
                                    + " · " + pcCardDelegate.formatMetricMem(m.hostRamBytes)
@@ -318,7 +322,7 @@ CenteredGridView {
                         color: window.theme.textPrimary
                         font.pointSize: 8.5
                         fontSizeMode: Text.HorizontalFit
-                        minimumPointSize: 6.5
+                        minimumPointSize: 6
                         Layout.fillWidth: true
                         elide: Text.ElideNone
                         horizontalAlignment: Text.AlignRight
@@ -975,6 +979,7 @@ CenteredGridView {
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
                 text: qsTr("%1 Settings").arg(pcSettingsDialog.pcName)
                 font.bold: true
                 font.pointSize: 14
@@ -1078,6 +1083,7 @@ CenteredGridView {
                                     id: adaptiveInfoTextHelper
                                     visible: false
                                     font: adaptiveInfoToolTip.font
+                                    textFormat: Text.PlainText
                                     text: adaptiveInfoToolTip.text
                                 }
 
@@ -1318,6 +1324,7 @@ CenteredGridView {
                                 Label {
                                     id: adaptiveToleranceBadgeLabel
                                     anchors.centerIn: parent
+                                    textFormat: Text.PlainText
                                     text: pcSettingsDialog.adaptiveRefinementTolerance + "%"
                                     font.bold: true
                                     font.pointSize: 10
@@ -1347,6 +1354,7 @@ CenteredGridView {
                             wrapMode: Text.WordWrap
                             font.pointSize: 10
                             color: window.theme.textSecondary
+                            textFormat: Text.PlainText
                             text: {
                                 var pct = pcSettingsDialog.adaptiveRefinementTolerance
                                 var thresh = StreamingPreferences.adaptiveRefinementThresholdFromPercent(pct)
@@ -1384,6 +1392,7 @@ CenteredGridView {
 
                             Label {
                                 Layout.fillWidth: true
+                                textFormat: Text.PlainText
                                 text: modelData.label
                                 wrapMode: Text.Wrap
                             }
@@ -1477,6 +1486,7 @@ CenteredGridView {
                                ? window.theme.infoText
                                : (!pcSettingsDialog.supportsHostEncoder || pcSettingsDialog.hostEncoderConfig === StreamingPreferences.HEC_HARDWARE_VULKAN
                                   ? window.theme.warningText : window.theme.infoText)
+                        textFormat: Text.PlainText
                         text: {
                             if (!pcSettingsDialog.capabilitiesKnown) {
                                 return qsTr("Host is offline; encoder capabilities will be verified on connect.")
@@ -1677,6 +1687,7 @@ CenteredGridView {
 
                             Label {
                                 Layout.fillWidth: true
+                                textFormat: Text.PlainText
                                 text: modelData.label
                                 wrapMode: Text.Wrap
 
@@ -1755,6 +1766,7 @@ CenteredGridView {
 
         ColumnLayout {
             Label {
+                textFormat: Text.PlainText
                 text: renamePcDialog.label
                 font.bold: true
             }

@@ -1,11 +1,15 @@
 #include "nvcomputer.h"
 #include "nvapp.h"
 #include "lanpolicy.h"
+#include "wakeplan.h"
 
 #include <QUdpSocket>
 #include <QNetworkInterface>
 #include <QNetworkProxy>
 #include <QXmlStreamReader>
+
+#include <algorithm>
+#include <atomic>
 
 #define SER_NAME "hostname"
 #define SER_UUID "uuid"
@@ -23,18 +27,81 @@
 #define SER_CUSTOMNAME "customname"
 #define SER_NVIDIASOFTWARE "nvidiasw"
 
+QString NvComputer::sanitizeHostName(const QString& name)
+{
+    return sanitizeHostString(name, kMaxHostNameLength);
+}
+
+bool NvComputer::isSafeHostToken(const QString& token)
+{
+    if (token.isEmpty() || token.size() > 32) {
+        return false;
+    }
+    for (const QChar c : token) {
+        const ushort u = c.unicode();
+        if (!((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '.' || u == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+QString NvComputer::sanitizeHostString(const QString& name, int maxLength)
+{
+    QString out;
+    out.reserve(std::min<qsizetype>(name.size(), maxLength));
+    bool pendingSpace = false;
+    for (qsizetype i = 0; i < name.size(); ++i) {
+        const QChar c = name.at(i);
+        if (c == QLatin1Char('<') || c == QLatin1Char('>') || c == QLatin1Char('&')) {
+            continue;
+        }
+        if (c.isSpace()) {
+            pendingSpace = !out.isEmpty();
+            continue;
+        }
+        char32_t cp = c.unicode();
+        qsizetype units = 1;
+        if (c.isHighSurrogate() && i + 1 < name.size() && name.at(i + 1).isLowSurrogate()) {
+            cp = QChar::surrogateToUcs4(c, name.at(i + 1));
+            units = 2;
+        }
+        else if (c.isSurrogate()) {
+            continue; // unpaired surrogate
+        }
+        const QChar::Category cat = QChar::category(cp);
+        if (cat == QChar::Other_Control || cat == QChar::Other_Format ||
+                cat == QChar::Separator_Line || cat == QChar::Separator_Paragraph ||
+                cat == QChar::Other_NotAssigned || cat == QChar::Other_PrivateUse) {
+            i += units - 1;
+            continue;
+        }
+        const qsizetype needed = (pendingSpace ? 1 : 0) + units;
+        if (out.size() + needed > maxLength) {
+            break;
+        }
+        if (pendingSpace) {
+            out.append(QLatin1Char(' '));
+            pendingSpace = false;
+        }
+        out.append(name.mid(i, units));
+        i += units - 1;
+    }
+    return out;
+}
+
 bool NvComputer::isValidUuid(const QString& uuid)
 {
+    // Sunshine reports a canonical 8-4-4-4-12 hex UUID, GameStream 16 hex digits: hex digits
+    // and dashes only, starting with a hex digit, so a UUID can never look like an option
+    // ("-platformpluginpath") or a path component.
     if (uuid.isEmpty() || uuid.size() > 64) {
         return false;
     }
-    for (const QChar c : uuid) {
-        const ushort u = c.unicode();
-        const bool ok = (u >= '0' && u <= '9') ||
-                        (u >= 'A' && u <= 'Z') ||
-                        (u >= 'a' && u <= 'z') ||
-                        u == '_' || u == '-';
-        if (!ok) {
+    for (int i = 0; i < uuid.size(); ++i) {
+        const ushort u = uuid.at(i).unicode();
+        const bool hex = (u >= '0' && u <= '9') || (u >= 'A' && u <= 'F') || (u >= 'a' && u <= 'f');
+        if (!hex && (i == 0 || u != '-')) {
             return false;
         }
     }
@@ -47,6 +114,13 @@ NvComputer::NvComputer(QSettings& settings)
     const QString rawUuid = settings.value(SER_UUID).toString();
     this->uuid = isValidUuid(rawUuid) ? rawUuid : QString();
     this->hasCustomName = settings.value(SER_CUSTOMNAME).toBool();
+    if (!this->hasCustomName) {
+        // A host-provided name persisted by an older version may still contain markup
+        this->name = sanitizeHostName(this->name);
+        if (this->name.isEmpty()) {
+            this->name = "UNKNOWN";
+        }
+    }
     this->macAddress = settings.value(SER_MAC).toByteArray();
     this->localAddress = NvAddress(settings.value(SER_LOCALADDR).toString(),
                                    settings.value(SER_LOCALPORT, QVariant(DEFAULT_HTTP_PORT)).toUInt());
@@ -164,7 +238,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     this->serverCert = http.serverCert();
 
     this->hasCustomName = false;
-    this->name = NvHTTP::getXmlString(serverInfo, "hostname");
+    this->name = sanitizeHostName(NvHTTP::getXmlString(serverInfo, "hostname"));
     if (this->name.isEmpty()) {
         this->name = "UNKNOWN";
     }
@@ -272,7 +346,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
         const QStringList encoders = NvHTTP::getXmlString(serverInfo, "sdsEncoders").split(',', Qt::SkipEmptyParts);
         for (const QString& enc : encoders) {
             QString e = enc.trimmed().toLower();
-            if (!e.isEmpty() && !this->sdsEncoders.contains(e)) {
+            if (isSafeHostToken(e) && !this->sdsEncoders.contains(e)) {
                 this->sdsEncoders.append(e);
             }
         }
@@ -280,7 +354,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
         const QStringList backends = NvHTTP::getXmlString(serverInfo, "sdsLosslessBackends").split(',', Qt::SkipEmptyParts);
         for (const QString& b : backends) {
             QString bn = b.trimmed().toLower();
-            if (!bn.isEmpty() && !this->sdsLosslessBackends.contains(bn)) {
+            if (isSafeHostToken(bn) && !this->sdsLosslessBackends.contains(bn)) {
                 this->sdsLosslessBackends.append(bn);
             }
         }
@@ -315,10 +389,11 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
                         this->sdsAdapters.last().id = xmlReader.readElementText().trimmed();
                     }
                     else if (xmlReader.name() == QStringLiteral("Name")) {
-                        this->sdsAdapters.last().name = xmlReader.readElementText().trimmed();
+                        // Shown in the GPU selection combo boxes
+                        this->sdsAdapters.last().name = sanitizeHostString(xmlReader.readElementText(), kMaxHostLabelLength);
                     }
                     else if (xmlReader.name() == QStringLiteral("PciSlot")) {
-                        this->sdsAdapters.last().pciSlot = xmlReader.readElementText().trimmed();
+                        this->sdsAdapters.last().pciSlot = sanitizeHostString(xmlReader.readElementText(), kMaxHostNameLength);
                     }
                     else if (xmlReader.name() == QStringLiteral("Default")) {
                         this->sdsAdapters.last().isDefault = (xmlReader.readElementText().trimmed().toInt() != 0);
@@ -334,9 +409,12 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
                 }
             }
         }
+        // The id is sent back to the host unchanged, so an adapter whose id would need
+        // sanitizing (markup, controls, overlong) is dropped instead.
         this->sdsAdapters.erase(std::remove_if(this->sdsAdapters.begin(), this->sdsAdapters.end(),
                                                [](const NvHostAdapter& adapter) {
-                                                   return adapter.id.isEmpty();
+                                                   return adapter.id.isEmpty() ||
+                                                          sanitizeHostString(adapter.id, 256) != adapter.id;
                                                }),
                                 this->sdsAdapters.end());
     }
@@ -395,104 +473,95 @@ bool NvComputer::wake() const
         47998, 47999, 48000, 48002, 48010, // Ports opened by GFE
     };
 
-    // Add the addresses that we know this host to be
-    // and broadcast addresses for this link just in
-    // case the host has timed out in ARP entries.
-    QMap<QString, quint16> addressMap;
+    // LAN only (WakePlan): the host's known private/link-local addresses that lie on a
+    // physical LAN interface, the directed broadcast of that subnet (in case the host timed out
+    // of ARP caches) and, for IPv6, ff02::1 on the interface where the host was seen. Never
+    // 255.255.255.255, VPN/tunnel/AWDL interfaces or other subnets the client is on.
+    QList<WakePlan::HostAddress> hostAddresses;
     QSet<quint16> basePortSet;
     const auto uniqueHostAddresses = uniqueAddresses();
     for (const NvAddress& addr : uniqueHostAddresses) {
-        addressMap.insert(addr.address(), addr.port());
-        basePortSet.insert(addr.port());
+        QHostAddress literal;
+        // Literals only: QHostInfo::fromName() could do a slow (and non-LAN) DNS lookup
+        if (literal.setAddress(addr.address())) {
+            hostAddresses.append({literal, addr.port()});
+            basePortSet.insert(addr.port());
+        }
     }
-    addressMap.insert("255.255.255.255", 0);
 
-    // Try to broadcast on all available NICs
-    const auto allInterfaces = QNetworkInterface::allInterfaces();
-    for (const QNetworkInterface& nic : allInterfaces) {
-        // Ensure the interface is up and skip the loopback adapter
-        if ((nic.flags() & QNetworkInterface::IsUp) == 0 ||
-                (nic.flags() & QNetworkInterface::IsLoopBack) != 0) {
+    const QList<WakePlan::Nic> nics = WakePlan::systemInterfaces();
+    const QList<WakePlan::Target> targets = WakePlan::planTargets(nics, hostAddresses);
+    if (targets.isEmpty()) {
+        qInfo().noquote() << "Not sending WoL packets to" << name << "- no known address on a local physical LAN";
+        // Explain why once per run (e.g. a Linux bridge/bond LAN, which is not used, or an
+        // unsupported platform, where Wake-on-LAN fails closed)
+        static std::atomic_bool explained {false};
+        if (!explained.exchange(true)) {
+            const QStringList lines = WakePlan::explainInterfaces(nics);
+            for (const QString& line : lines) {
+                qInfo().noquote() << "WoL interface" << line;
+            }
+        }
+    }
+
+    bool success = false;
+    for (const WakePlan::Target& target : targets) {
+        const QHostAddress& address = target.address;
+        // WakePlan only yields LAN targets; check again before sending
+        if (!LanPolicy::isPermittedWakeTarget(address) || address == QHostAddress(QHostAddress::Broadcast)) {
+            qInfo().noquote() << "Not sending WoL packet to non-LAN address" << address.toString();
             continue;
         }
 
-        QHostAddress allNodesMulticast("FF02::1");
-        const auto allInterfaceAddresses = nic.addressEntries();
-        for (const QNetworkAddressEntry& addr : allInterfaceAddresses) {
-            // Store the scope ID for this NIC if IPv6 is enabled
-            if (!addr.ip().scopeId().isEmpty()) {
-                allNodesMulticast.setScopeId(addr.ip().scopeId());
-            }
+        // Tie the socket to the planned interface: bound to that interface's own address and
+        // pinned with the OS option (IP_BOUND_IF / SO_BINDTODEVICE / IP_UNICAST_IF), so routing
+        // (e.g. a more specific VPN route) can never send it elsewhere. No bind, no packet.
+        QUdpSocket sock;
+        if (!sock.bind(target.localAddress, 0)) {
+            qWarning().noquote() << "Not sending WoL packets via" << address.toString() << "- cannot bind to"
+                                 << target.localAddress.toString() << "on" << target.nic << ":" << sock.errorString();
+            continue;
+        }
+        if (!WakePlan::bindToPlannedInterface(sock.socketDescriptor(), target)) {
+            qWarning().noquote() << "Not sending WoL packets via" << address.toString() << "- cannot bind the socket to"
+                                 << target.nic;
+            continue;
+        }
 
-            // Skip IPv6 which doesn't support broadcast
-            if (!addr.broadcast().isNull()) {
-                addressMap.insert(addr.broadcast().toString(), 0);
+        // Send to all static ports
+        for (quint16 port : STATIC_WOL_PORTS) {
+            if (sock.writeDatagram(wolPayload, address, port)) {
+                qInfo().nospace().noquote() << "Sent WoL packet to " << name << " via " << address.toString() << ":" << port
+                                            << " (" << target.nic << ")";
+                success = true;
+            }
+            else {
+                qWarning() << "Send failed:" << sock.error();
             }
         }
 
-        if (!allNodesMulticast.scopeId().isEmpty()) {
-            addressMap.insert(allNodesMulticast.toString(), 0);
-        }
-    }
-
-    // Try all unique address strings or host names
-    bool success = false;
-    for (auto i = addressMap.constBegin(); i != addressMap.constEnd(); i++) {
-        QHostAddress literalAddress;
-        QList<QHostAddress> addressList;
-
-        // If this is an IPv4/IPv6 literal, don't use QHostInfo::fromName() because that will
-        // try to perform a reverse DNS lookup that leads to delays sending WoL packets.
-        if (literalAddress.setAddress(i.key())) {
-            addressList.append(literalAddress);
+        QList<quint16> basePorts;
+        if (target.basePort != 0) {
+            // If we have a known base port for this address, use only that port
+            basePorts.append(target.basePort);
         }
         else {
-            continue;
+            // A broadcast/multicast target: try every known HTTP base port of this host
+            basePorts.append(basePortSet.values());
         }
 
-        // Try all IP addresses that this string resolves to
-        for (QHostAddress& address : addressList) {
-            // Only wake via private, link-local or LAN broadcast/multicast addresses
-            if (!LanPolicy::isPermittedWakeTarget(address)) {
-                qInfo().noquote() << "Not sending WoL packet to non-LAN address" << address.toString();
-                continue;
-            }
+        // Send to all dynamic ports using the HTTP port offset(s) for this address
+        for (quint16 basePort : basePorts) {
+            for (quint16 port : DYNAMIC_WOL_PORTS) {
+                port = (port - 47989) + basePort;
 
-            QUdpSocket sock;
-
-            // Send to all static ports
-            for (quint16 port : STATIC_WOL_PORTS) {
                 if (sock.writeDatagram(wolPayload, address, port)) {
-                    qInfo().nospace().noquote() << "Sent WoL packet to " << name << " via " << address.toString() << ":" << port;
+                    qInfo().nospace().noquote() << "Sent WoL packet to " << name << " via " << address.toString() << ":" << port
+                                                << " (" << target.nic << ")";
                     success = true;
                 }
                 else {
                     qWarning() << "Send failed:" << sock.error();
-                }
-            }
-
-            QList<quint16> basePorts;
-            if (i.value() != 0) {
-                // If we have a known base port for this address, use only that port
-                basePorts.append(i.value());
-            }
-            else {
-                // If this is a broadcast address without a known HTTP port, try all of them
-                basePorts.append(basePortSet.values());
-            }
-
-            // Send to all dynamic ports using the HTTP port offset(s) for this address
-            for (quint16 basePort : basePorts) {
-                for (quint16 port : DYNAMIC_WOL_PORTS) {
-                    port = (port - 47989) + basePort;
-
-                    if (sock.writeDatagram(wolPayload, address, port)) {
-                        qInfo().nospace().noquote() << "Sent WoL packet to " << name << " via " << address.toString() << ":" << port;
-                        success = true;
-                    }
-                    else {
-                        qWarning() << "Send failed:" << sock.error();
-                    }
                 }
             }
         }
@@ -629,6 +698,52 @@ bool NvComputer::updateAppList(QVector<NvApp> newAppList) {
     appList = newAppList;
     sortAppList();
     return true;
+}
+
+NvComputer::SeekMatch NvComputer::seekMatch(const QString& value) const
+{
+    const QString wanted = value.toLower();
+    if (wanted.isEmpty()) {
+        return SM_NONE;
+    }
+    bool nameMatch = false;
+    {
+        QReadLocker readLocker(&lock);
+        // Exact, case-sensitive: the host registry is keyed by the exact UUID, so a host
+        // reporting another host's UUID in a different case is a different host
+        if (!uuid.isEmpty() && uuid == value) {
+            return SM_UUID;
+        }
+        nameMatch = name.toLower() == wanted;
+    }
+    if (nameMatch) {
+        return SM_NAME_OR_ADDRESS;
+    }
+    const QVector<NvAddress> addresses = uniqueAddresses();
+    for (const NvAddress& addr : addresses) {
+        if (addr.address().toLower() == wanted || addr.toString().toLower() == wanted) {
+            return SM_NAME_OR_ADDRESS;
+        }
+    }
+    return SM_NONE;
+}
+
+NvComputer* NvComputer::bestSeekMatch(const QVector<NvComputer*>& computers, const QString& value, bool uuidOnly)
+{
+    NvComputer* fallback = nullptr;
+    for (NvComputer* computer : computers) {
+        if (computer == nullptr) {
+            continue;
+        }
+        const SeekMatch match = computer->seekMatch(value);
+        if (match == SM_UUID) {
+            return computer;
+        }
+        if (match == SM_NAME_OR_ADDRESS && fallback == nullptr && !uuidOnly) {
+            fallback = computer;
+        }
+    }
+    return fallback;
 }
 
 QVector<NvAddress> NvComputer::uniqueAddresses() const

@@ -1562,7 +1562,7 @@ bool D3D11VARenderer::setupRenderingResources()
 
     // We use a common vertex shader for all pixel shaders
     {
-        QByteArray vertexShaderBytecode = Path::readDataFile("d3d11_vertex.fxc");
+        QByteArray vertexShaderBytecode = Path::readBuiltinDataFile(QStringLiteral("d3d11_vertex.fxc"));
 
         ComPtr<ID3D11VertexShader> vertexShader;
         hr = m_RenderDevice->CreateVertexShader(vertexShaderBytecode.constData(), vertexShaderBytecode.length(), nullptr, &vertexShader);
@@ -1595,7 +1595,7 @@ bool D3D11VARenderer::setupRenderingResources()
     }
 
     {
-        QByteArray overlayPixelShaderBytecode = Path::readDataFile("d3d11_overlay_pixel.fxc");
+        QByteArray overlayPixelShaderBytecode = Path::readBuiltinDataFile(QStringLiteral("d3d11_overlay_pixel.fxc"));
 
         hr = m_RenderDevice->CreatePixelShader(overlayPixelShaderBytecode.constData(), overlayPixelShaderBytecode.length(), nullptr, &m_OverlayPixelShader);
         if (FAILED(hr)) {
@@ -1608,7 +1608,7 @@ bool D3D11VARenderer::setupRenderingResources()
 
     for (int i = 0; i < PixelShaders::_COUNT; i++)
     {
-        QByteArray videoPixelShaderBytecode = Path::readDataFile(k_VideoShaderNames[i]);
+        QByteArray videoPixelShaderBytecode = Path::readBuiltinDataFile(QString::fromLatin1(k_VideoShaderNames[i]));
 
         hr = m_RenderDevice->CreatePixelShader(videoPixelShaderBytecode.constData(), videoPixelShaderBytecode.length(), nullptr, &m_VideoPixelShaders[i]);
         if (FAILED(hr)) {

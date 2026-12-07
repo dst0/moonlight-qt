@@ -408,6 +408,80 @@ private slots:
         }
     }
 
+    void asyncRingAndPublishAcceptOnlyNegotiatedSize()
+    {
+        // Merge of the async Metal decode ring / off-main-thread render with security finding
+        // 2: through the real presentPacket() path, a frame of another size is refused before
+        // it reaches the ring (no ring buffer grows for it), only negotiated-size frames are
+        // published to the render thread, and decoding continues afterwards.
+        const int w = 64, h = 64;
+        std::vector<std::uint8_t> f1(static_cast<std::size_t>(w) * h * 4u, 0x30);
+        std::vector<std::uint8_t> f2 = f1;
+        for (int y = 8; y < 40; ++y) {
+            for (int x = 4; x < 50; ++x) {
+                std::uint8_t* px = f2.data() + (static_cast<std::size_t>(y) * w + x) * 4u;
+                px[0] = static_cast<std::uint8_t>(x * 5);
+                px[1] = static_cast<std::uint8_t>(y * 7);
+                px[2] = 0xC8;
+            }
+        }
+        const int bw = 1366, bh = 768;
+        std::vector<std::uint8_t> big(static_cast<std::size_t>(bw) * bh * 4u, 0x55);
+
+        sds::lossless::cpu_encoder_t enc(1);
+        std::vector<std::uint8_t> key, delta, wrongKey;
+        QVERIFY(enc.encode_frame(f1.data(), w * 4, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, key));
+        QVERIFY(enc.encode_frame(f2.data(), w * 4, w, h, 2, 0, sds::lossless::hash_algo_e::crc32c, false, delta));
+        sds::lossless::cpu_encoder_t encBig(1);
+        QVERIFY(encBig.encode_frame(big.data(), bw * 4, bw, bh, 3, 0, sds::lossless::hash_algo_e::crc32c, true, wrongKey));
+        QVERIFY(wrongKey.size() > std::max(key.size(), delta.size()));
+
+        for (bool gpu : {true, false}) {
+            LosslessMetalRenderer::HeadlessPresentResult res;
+            if (!LosslessMetalRenderer::runHeadlessPresentSelfTest(w, h, gpu, {&key, &wrongKey, &delta}, res)) {
+                QSKIP("Metal device not available on this runner");
+            }
+            QCOMPARE(res.accepted, (std::vector<bool>{true, false, true}));
+            QCOMPARE(res.asyncFaults, 0u);
+            QCOMPARE(res.rejectedPublishes, static_cast<std::uint64_t>(0));
+            QCOMPARE(res.publishedFrames, static_cast<std::uint64_t>(2));
+            QCOMPARE(res.publishedWidth, w);
+            QCOMPARE(res.publishedHeight, h);
+            QCOMPARE(res.publishedBgra.size(), f2.size());
+            assertRgb24Match(res.publishedBgra, w * 4, f2, w * 4, w, h);
+            if (gpu) {
+                QVERIFY(res.maxRingPacketBytes >= std::max(key.size(), delta.size()));
+                QVERIFY(res.maxRingPacketBytes < wrongKey.size());
+            } else {
+                QCOMPARE(res.maxRingPacketBytes, static_cast<std::size_t>(0));
+            }
+        }
+
+        // A stream negotiated at the other size refuses the small frames the same way
+        LosslessMetalRenderer::HeadlessPresentResult res;
+        QVERIFY(LosslessMetalRenderer::runHeadlessPresentSelfTest(bw, bh, true, {&key, &delta}, res));
+        QCOMPARE(res.accepted, (std::vector<bool>{false, false}));
+        QCOMPARE(res.publishedFrames, static_cast<std::uint64_t>(0));
+        QCOMPARE(res.maxRingPacketBytes, static_cast<std::size_t>(0));
+
+        // The inner checks on their own (presentPacket() bypassed): the decode ring refuses
+        // the wrong-size frame both under its own header and when told the negotiated size,
+        // without growing a ring buffer; publishFrame() refuses a wrong size and a short
+        // buffer and accepts only the negotiated size with a full buffer.
+        LosslessMetalRenderer::HeadlessInnerCheckResult inner;
+        QVERIFY(LosslessMetalRenderer::runHeadlessInnerChecksSelfTest(w, h, wrongKey, inner));
+        QVERIFY(!inner.ringAcceptedWrongSize);
+        QVERIFY(!inner.ringAcceptedMismatchedHeader);
+        QCOMPARE(inner.ringPacketBytes, static_cast<std::size_t>(0));
+        QVERIFY(!inner.publishedWrongSize);
+        QVERIFY(!inner.publishedShortBuffer);
+        QVERIFY(inner.publishedValid);
+        QCOMPARE(inner.rejectedPublishes, static_cast<std::uint64_t>(2));
+        QCOMPARE(inner.publishedFrames, static_cast<std::uint64_t>(1));
+        // The helper refuses a packet that already has the negotiated size
+        QVERIFY(!LosslessMetalRenderer::runHeadlessInnerChecksSelfTest(w, h, key, inner));
+    }
+
     void metalGpuComputeEncodeAndDecodeCrossParity()
     {
         auto gpuEnc = sds::lossless::make_gpu_encoder_backend();
@@ -1028,6 +1102,129 @@ private slots:
         std::vector<std::uint8_t> cpuOut(cpuDec.current_bgra(),
                                          cpuDec.current_bgra() + static_cast<std::size_t>(cpuDec.stride()) * h);
         assertRgb24Match(gpuOut, w * 4, cpuOut, cpuDec.stride(), w, h);
+    }
+
+    void ringRefusesCopyRectsOutsideTheFrame()
+    {
+        // Merge of main's CopyRect blit and incremental CRC with the negotiated-size rule: the
+        // copy-rect kernel has no frame bound of its own, so a copy rect that reaches outside
+        // the frame must be refused (by parse_frame_packet, which the ring and the CPU decoder
+        // both run) before any buffer is touched. A valid copy-rect frame afterwards still
+        // decodes bit-exact with a correct incremental CRC.
+        const int w = 96, h = 64, stride = w * 4;
+        const std::vector<std::uint8_t> f0 = makeRichDesktopBgra(w, h, 7);
+        sds::lossless::cpu_encoder_t enc(1);
+        std::vector<std::uint8_t> key;
+        QVERIFY(enc.encode_frame(f0.data(), stride, w, h, 1, 0, sds::lossless::hash_algo_e::crc32c, true, key));
+
+        // A delta packet with one copy rect and no dirty tiles, hashed as `next`
+        auto copyRectPacket = [&](std::uint64_t frameId, const sds::lossless::copy_rect_t& r,
+                                  const std::vector<std::uint8_t>& next) {
+            const int tilesX = (w + sds::lossless::TILE_SIZE - 1) / sds::lossless::TILE_SIZE;
+            const int tilesY = (h + sds::lossless::TILE_SIZE - 1) / sds::lossless::TILE_SIZE;
+            const std::size_t bitmapBytes = (static_cast<std::size_t>(tilesX) * tilesY + 7u) / 8u;
+            sds::lossless::frame_header_t hdr {};
+            hdr.version = sds::lossless::PROTOCOL_VERSION;
+            hdr.frame_id = frameId;
+            hdr.width = static_cast<std::uint16_t>(w);
+            hdr.height = static_cast<std::uint16_t>(h);
+            hdr.tile_size = sds::lossless::TILE_SIZE;
+            hdr.hash_algo = sds::lossless::hash_algo_e::crc32c;
+            hdr.copy_rect_count = 1;
+            hdr.dirty_tile_count = 0;
+            hdr.payload_len = static_cast<std::uint32_t>(sds::lossless::COPY_RECT_WIRE_SIZE + bitmapBytes);
+            hdr.frame_hash = sds::lossless::compute_frame_hash_bgra(
+                sds::lossless::hash_algo_e::crc32c, next.data(), stride, w, h);
+            std::vector<std::uint8_t> pkt(sds::lossless::HEADER_SIZE + hdr.payload_len, 0u);
+            sds::lossless::write_frame_header(pkt.data(), hdr);
+            std::uint8_t* p = pkt.data() + sds::lossless::HEADER_SIZE;
+            const std::uint16_t fields[6] = { r.src_x, r.src_y, r.dst_x, r.dst_y, r.w, r.h };
+            for (int i = 0; i < 6; ++i) {
+                p[i * 2] = static_cast<std::uint8_t>(fields[i] & 0xFFu);
+                p[i * 2 + 1] = static_cast<std::uint8_t>(fields[i] >> 8);
+            }
+            return pkt;
+        };
+
+        const sds::lossless::copy_rect_t good {0, 0, 16, 8, 32, 24};
+        QVERIFY(sds::lossless::validate_copy_rect(good, w, h));
+        std::vector<std::uint8_t> f1(f0.size());
+        sds::lossless::apply_copy_rects_bgra(f0.data(), stride, f1.data(), stride, w, h, {good});
+        QVERIFY(f1 != f0);
+
+        const std::vector<sds::lossless::copy_rect_t> bad {
+            {0, 0, static_cast<std::uint16_t>(w - 8), 0, 16, 8},  // destination past the right edge
+            {0, static_cast<std::uint16_t>(h - 4), 0, 0, 8, 8},   // source past the bottom edge
+            {0, 0, 0, static_cast<std::uint16_t>(h - 1), 8, 2},   // destination past the bottom edge
+            {0, 0, 0, 0, 0xFFFFu, 1},                             // wider than any frame
+        };
+        std::vector<std::vector<std::uint8_t>> badPkts;
+        for (const auto& r : bad) {
+            QVERIFY(!sds::lossless::validate_copy_rect(r, w, h));
+            badPkts.push_back(copyRectPacket(2, r, f0));
+            sds::lossless::parsed_frame_t parsed;
+            QVERIFY(!sds::lossless::parse_frame_packet(badPkts.back().data(), badPkts.back().size(), parsed));
+        }
+        const std::vector<std::uint8_t> goodPkt = copyRectPacket(3, good, f1);
+
+        std::vector<const std::vector<std::uint8_t>*> sequence { &key };
+        std::vector<bool> expected { true };
+        for (const auto& p : badPkts) {
+            sequence.push_back(&p);
+            expected.push_back(false);
+        }
+        sequence.push_back(&goodPkt);
+        expected.push_back(true);
+
+        for (bool gpu : {true, false}) {
+            LosslessMetalRenderer::HeadlessPresentResult res;
+            if (!LosslessMetalRenderer::runHeadlessPresentSelfTest(w, h, gpu, sequence, res)) {
+                QSKIP("Metal device not available on this runner");
+            }
+            QCOMPARE(res.accepted, expected);
+            QCOMPARE(res.asyncFaults, 0u);
+            QCOMPARE(res.rejectedPublishes, static_cast<std::uint64_t>(0));
+            QCOMPARE(res.publishedFrames, static_cast<std::uint64_t>(2));
+            QCOMPARE(res.publishedWidth, w);
+            QCOMPARE(res.publishedHeight, h);
+            QCOMPARE(res.publishedBgra.size(), f1.size());
+            assertRgb24Match(res.publishedBgra, stride, f1, stride, w, h);
+            if (gpu) {
+                // Only the accepted packets reached the ring
+                QVERIFY(res.maxRingPacketBytes >= std::max(key.size(), goodPkt.size()));
+            }
+        }
+
+        // The GPU decode ring on its own: the copy-rect frame after the keyframe matches the
+        // CPU reference and its CRC
+        std::vector<std::uint8_t> gpuOut;
+        int outW = 0, outH = 0;
+        std::vector<std::uint32_t> gpuCrcs;
+        QVERIFY(LosslessMetalRenderer::runHeadlessGpuDecodeSelfTest({&key, &goodPkt}, gpuOut, outW, outH, gpuCrcs));
+        QCOMPARE(outW, w);
+        QCOMPARE(outH, h);
+        assertRgb24Match(gpuOut, stride, f1, stride, w, h);
+        QCOMPARE(gpuCrcs.size(), static_cast<std::size_t>(2));
+        sds::lossless::frame_header_t goodHdr {};
+        QVERIFY(sds::lossless::parse_frame_header(goodPkt.data(), goodPkt.size(), goodHdr));
+        const std::uint32_t goodCrc = static_cast<std::uint32_t>(goodHdr.frame_hash[0]) |
+                                      (static_cast<std::uint32_t>(goodHdr.frame_hash[1]) << 8) |
+                                      (static_cast<std::uint32_t>(goodHdr.frame_hash[2]) << 16) |
+                                      (static_cast<std::uint32_t>(goodHdr.frame_hash[3]) << 24);
+        QCOMPARE(gpuCrcs[1], goodCrc);
+
+        // The CPU decoder refuses the same packets and keeps its reference
+        sds::lossless::cpu_decoder_t dec(1);
+        dec.set_expected_size(w, h);
+        QVERIFY(dec.decode_frame(key.data(), key.size(), true, nullptr, nullptr));
+        for (const auto& p : badPkts) {
+            QVERIFY(!dec.decode_frame(p.data(), p.size(), true, nullptr, nullptr));
+        }
+        sds::lossless::decode_stats_t stats {};
+        QVERIFY(dec.decode_frame(goodPkt.data(), goodPkt.size(), true, nullptr, &stats));
+        QVERIFY(stats.hash_matched);
+        std::vector<std::uint8_t> cpuOut(dec.current_bgra(), dec.current_bgra() + static_cast<std::size_t>(dec.stride()) * h);
+        assertRgb24Match(cpuOut, dec.stride(), f1, stride, w, h);
     }
 };
 

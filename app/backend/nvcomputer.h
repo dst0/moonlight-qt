@@ -63,8 +63,28 @@ public:
 
     explicit NvComputer(QSettings& settings);
 
+    // Hex digits and dashes, starting with a hex digit, at most 64 characters
     static bool
     isValidUuid(const QString& uuid);
+
+    // Host names come from the host (serverinfo) and are shown in the UI. Removes markup
+    // characters ('<', '>', '&'), control and invisible format characters (including bidi
+    // overrides), collapses whitespace and caps the length at kMaxHostNameLength.
+    static QString
+    sanitizeHostName(const QString& name);
+
+    // The same rules for any other host-supplied string that reaches the UI (GPU adapter
+    // names, app names), with its own length cap.
+    static QString
+    sanitizeHostString(const QString& value, int maxLength);
+
+    // Host feature/encoder tokens: lower-case [a-z0-9_.-], 1..32 characters; anything else
+    // is dropped.
+    static bool
+    isSafeHostToken(const QString& token);
+
+    static constexpr int kMaxHostNameLength = 64;
+    static constexpr int kMaxHostLabelLength = 128;
 
     void
     setRemoteAddress(QHostAddress);
@@ -87,6 +107,25 @@ public:
 
     QVector<NvAddress>
     uniqueAddresses() const;
+
+    // How a host name, address or UUID given on the command line identifies this computer
+    // (SM_UUID: the exact UUID, case-sensitive; names and addresses ignore case)
+    enum SeekMatch
+    {
+        SM_NONE,
+        SM_NAME_OR_ADDRESS,
+        SM_UUID,
+    };
+
+    SeekMatch
+    seekMatch(const QString& value) const;
+
+    // The computer `value` identifies: an exact (case-sensitive) UUID match wins over a name or
+    // address match, so a host cannot take over another host's stream window by naming itself
+    // after that host's UUID. Otherwise the first name or address match, or nullptr. With
+    // uuidOnly (stream windows) only an exact UUID match counts.
+    static NvComputer*
+    bestSeekMatch(const QVector<NvComputer*>& computers, const QString& value, bool uuidOnly = false);
 
     void
     serialize(QSettings& settings, bool serializeApps) const;

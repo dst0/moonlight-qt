@@ -182,6 +182,11 @@ public:
     QVector<NvApp>
     getAppList();
 
+    // Parses an <applist> response; app names are sanitized for display.
+    static
+    QVector<NvApp>
+    parseAppList(const QString& appxml);
+
     QImage
     getBoxArt(int appId);
 

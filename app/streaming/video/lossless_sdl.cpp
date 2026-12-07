@@ -41,6 +41,7 @@ bool LosslessSdlRenderer::initialize(SDL_Window* window,
     m_StreamWidth = width;
     m_StreamHeight = height;
     m_OverlayManager = overlayManager;
+    m_Decoder.set_expected_size(width, height);
 
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
@@ -100,6 +101,11 @@ bool LosslessSdlRenderer::presentPacket(const std::uint8_t* packet,
                                         std::uint64_t& outDecodeUs,
                                         std::uint64_t& outHashUs)
 {
+    if (!matchesStreamSize(hdr, m_StreamWidth, m_StreamHeight)) {
+        outHashOk = false;
+        return false;
+    }
+
     QElapsedTimer timer;
     timer.start();
 
