@@ -36,6 +36,7 @@ SOURCES += \
     tst_lanpolicy.cpp \
     tst_sourcepolicy.cpp \
     tst_nvhttp.cpp \
+    tst_updatemanager.cpp \
     tst_preferences.cpp \
     tst_qmlsafety.cpp \
     tst_startuphardening.cpp \
@@ -46,6 +47,7 @@ SOURCES += \
     test_packed444.cpp \
     $$APP_DIR/backend/boxartmanager.cpp \
     $$APP_DIR/backend/nvcomputer.cpp \
+    $$APP_DIR/backend/updatemanager.cpp \
     $$APP_DIR/backend/nvapp.cpp \
     $$APP_DIR/backend/nvhttp.cpp \
     $$APP_DIR/backend/nvaddress.cpp \
@@ -73,6 +75,7 @@ SOURCES += \
 HEADERS += \
     $$APP_DIR/backend/boxartmanager.h \
     $$APP_DIR/backend/nvcomputer.h \
+    $$APP_DIR/backend/updatemanager.h \
     $$APP_DIR/backend/nvhttp.h \
     $$APP_DIR/gui/qmlnetworkpolicy.h \
     $$APP_DIR/backend/processmetrics.h \
