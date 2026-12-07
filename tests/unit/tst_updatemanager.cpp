@@ -37,8 +37,8 @@ private slots:
     {
         QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("host-a")));
         QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("user@192.168.10.16")));
-        QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("host:22")));
-        QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("user@host-a:22")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("host:22")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("user@host-a:22")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("-oProxyCommand=sh")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("user@-oProxyCommand=sh")));
