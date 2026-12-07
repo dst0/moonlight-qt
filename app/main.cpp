@@ -21,10 +21,16 @@
 #include <QTemporaryFile>
 #include <QRegularExpression>
 #include <QTimer>
+#include <QWindow>
+
+#include <mutex>
+#include <thread>
 
 #ifdef Q_OS_UNIX
 #include <sys/socket.h>
 #include <signal.h>
+#include <unistd.h>
+#include <cerrno>
 #endif
 
 // Don't let SDL hook our main function, since Qt is already
@@ -62,6 +68,7 @@
 #include "backend/streamsessionmanager.h"
 #include "backend/systemproperties.h"
 #include "backend/updatemanager.h"
+#include "backend/windowactivation.h"
 #include "streaming/session.h"
 #include "settings/streamingpreferences.h"
 #include "gui/sdlgamepadkeynavigation.h"
@@ -101,6 +108,128 @@ static QFile* s_LoggerFile;
 #ifdef HAVE_DRM_MASTER_HOOKS
 extern "C" bool g_DisableDrmHooks;
 #endif
+
+static std::mutex g_ControlPipeMutex;
+static bool g_ControlPipeShutdown = false;
+
+static void handleControlFocusCommand()
+{
+    std::lock_guard<std::mutex> lock(g_ControlPipeMutex);
+    if (g_ControlPipeShutdown) {
+        return;
+    }
+
+    if (Session::requestFocus()) {
+        return;
+    }
+
+    if (QCoreApplication* app = QCoreApplication::instance()) {
+        QMetaObject::invokeMethod(app, []() {
+            {
+                std::lock_guard<std::mutex> guard(g_ControlPipeMutex);
+                if (g_ControlPipeShutdown) {
+                    return;
+                }
+            }
+
+            if (Session::requestFocus()) {
+                return;
+            }
+
+            for (QWindow* win : QGuiApplication::topLevelWindows()) {
+                if (win == nullptr) {
+                    continue;
+                }
+#if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
+                const bool isMinimized = (win->windowStates() & Qt::WindowMinimized) != 0;
+#else
+                const bool isMinimized = (win->windowState() == Qt::WindowMinimized);
+#endif
+                if (!win->isVisible() && !isMinimized) {
+                    continue;
+                }
+
+                if (isMinimized) {
+                    win->showNormal();
+                }
+                win->show();
+                win->raise();
+                win->requestActivate();
+                WindowActivation::activateCurrentApp();
+                Session::clearPendingFocus();
+                break;
+            }
+        }, Qt::QueuedConnection);
+    }
+}
+
+static void controlPipeReaderThread()
+{
+    constexpr size_t kMaxLineBytes = 256;
+    QByteArray lineBuf;
+    bool discardingOversized = false;
+
+    auto processChunk = [&](const char* data, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            const char ch = data[i];
+            if (ch == '\n') {
+                if (discardingOversized) {
+                    discardingOversized = false;
+                    lineBuf.clear();
+                }
+                else {
+                    const QByteArray trimmed = lineBuf.trimmed();
+                    lineBuf.clear();
+                    if (trimmed == "FOCUS") {
+                        handleControlFocusCommand();
+                    }
+                }
+            }
+            else if (!discardingOversized) {
+                if (static_cast<size_t>(lineBuf.size()) >= kMaxLineBytes) {
+                    lineBuf.clear();
+                    discardingOversized = true;
+                }
+                else {
+                    lineBuf.append(ch);
+                }
+            }
+        }
+    };
+
+#if defined(Q_OS_UNIX)
+    char buf[256];
+    for (;;) {
+        const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
+        if (n > 0) {
+            processChunk(buf, static_cast<size_t>(n));
+        }
+        else if (n == 0) {
+            break;
+        }
+        else {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+    }
+#elif defined(Q_OS_WIN32)
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (IS_UNSPECIFIED_HANDLE(hIn)) {
+        return;
+    }
+    char buf[256];
+    DWORD bytesRead = 0;
+    for (;;) {
+        const BOOL ok = ReadFile(hIn, buf, static_cast<DWORD>(sizeof(buf)), &bytesRead, nullptr);
+        if (!ok || bytesRead == 0) {
+            break;
+        }
+        processChunk(buf, static_cast<size_t>(bytesRead));
+    }
+#endif
+}
 
 class LoggerTask : public QRunnable
 {
@@ -1103,6 +1232,7 @@ int main(int argc, char *argv[])
     QmlNetworkPolicy::install(engine);
     engine.addImageProvider(QStringLiteral("tinted"), new TintedImageProvider());
     QString initialView;
+    QString initialTargetPc;
     bool hasGUI = true;
 
     switch (commandLineParserResult) {
@@ -1117,6 +1247,10 @@ int main(int argc, char *argv[])
             streamParser.parse(appArguments, preferences);
             QString host    = streamParser.getHost();
             QString appName = streamParser.getAppName();
+            initialTargetPc = NvComputer::sanitizeHostName(qEnvironmentVariable("MOONLIGHT_COMPUTER_NAME"));
+            if (initialTargetPc.isEmpty() && !streamParser.isStreamWindowLaunch()) {
+                initialTargetPc = NvComputer::sanitizeHostName(host);
+            }
             auto launcher   = new CliStartStream::Launcher(host, appName, preferences, &app);
             launcher->setStreamWindowLaunch(streamParser.isStreamWindowLaunch());
             engine.rootContext()->setContextProperty("launcher", launcher);
@@ -1127,6 +1261,10 @@ int main(int argc, char *argv[])
             initialView = "qrc:/gui/CliQuitStreamSegue.qml";
             QuitCommandLineParser quitParser;
             quitParser.parse(appArguments);
+            initialTargetPc = NvComputer::sanitizeHostName(qEnvironmentVariable("MOONLIGHT_COMPUTER_NAME"));
+            if (initialTargetPc.isEmpty()) {
+                initialTargetPc = NvComputer::sanitizeHostName(quitParser.getHost());
+            }
             auto launcher = new CliQuitStream::Launcher(quitParser.getHost(), &app);
             engine.rootContext()->setContextProperty("launcher", launcher);
             break;
@@ -1136,6 +1274,10 @@ int main(int argc, char *argv[])
             initialView = "qrc:/gui/CliPair.qml";
             PairCommandLineParser pairParser;
             pairParser.parse(appArguments);
+            initialTargetPc = NvComputer::sanitizeHostName(qEnvironmentVariable("MOONLIGHT_COMPUTER_NAME"));
+            if (initialTargetPc.isEmpty()) {
+                initialTargetPc = NvComputer::sanitizeHostName(pairParser.getHost());
+            }
             auto launcher = new CliPair::Launcher(pairParser.getHost(), pairParser.getPredefinedPin(), &app);
             engine.rootContext()->setContextProperty("launcher", launcher);
             break;
@@ -1152,8 +1294,11 @@ int main(int argc, char *argv[])
     }
 
     if (hasGUI) {
+        const bool isGuiLaunch = (commandLineParserResult == GlobalCommandLineParser::NormalStartRequested);
         engine.rootContext()->setContextProperty("initialView", initialView);
-        engine.rootContext()->setContextProperty("isGuiLaunch", commandLineParserResult == GlobalCommandLineParser::NormalStartRequested);
+        engine.rootContext()->setContextProperty("isGuiLaunch", isGuiLaunch);
+        engine.rootContext()->setContextProperty("initialWindowTitle",
+                                                 isGuiLaunch ? QString() : WindowActivation::formatPcWindowTitle(initialTargetPc));
 
         // Load the main.qml file
         engine.load(QUrl(QStringLiteral("qrc:/gui/main.qml")));
@@ -1187,7 +1332,18 @@ int main(int argc, char *argv[])
         }
     }
 
+    if (hasGUI &&
+        commandLineParserResult == GlobalCommandLineParser::StreamRequested &&
+        qEnvironmentVariableIntValue("MOONLIGHT_CONTROL_PIPE") == 1) {
+        std::thread(controlPipeReaderThread).detach();
+    }
+
     int err = app.exec();
+
+    {
+        std::lock_guard<std::mutex> lock(g_ControlPipeMutex);
+        g_ControlPipeShutdown = true;
+    }
 
     // Give worker tasks time to properly exit. Fixes PendingQuitTask
     // sometimes freezing and blocking process exit.

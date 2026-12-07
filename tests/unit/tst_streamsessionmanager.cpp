@@ -878,6 +878,146 @@ private slots:
             QVERIFY2(!NvComputer::isValidUuid(bad), qPrintable(bad));
         }
     }
+
+    void focusStreamSendsFocusCommandOverControlPipe()
+    {
+        StreamSessionManager manager;
+        QTemporaryDir markerDir;
+        QVERIFY(markerDir.isValid());
+
+        const QString uuid1 = QStringLiteral("11111111-1111-1111-1111-111111111111");
+        const QString uuid2 = QStringLiteral("22222222-2222-2222-2222-222222222222");
+        const QString token1 = StreamWindowLaunch::childArguments(uuid1, QStringLiteral("Desktop")).at(1);
+        const QString token2 = StreamWindowLaunch::childArguments(uuid2, QStringLiteral("Desktop")).at(1);
+
+        QVERIFY(!manager.focusStream(QString()));
+        QVERIFY(!manager.focusStream(QStringLiteral("unknown-uuid")));
+
+#ifdef Q_OS_WIN
+        const QString winScript = QStringLiteral(
+            "if ($env:MOONLIGHT_CONTROL_PIPE -ne '1') { exit 2 }; "
+            "$logPath = Join-Path '%1' ($args[1] + '.log'); "
+            "[System.IO.File]::WriteAllText((Join-Path '%1' ($args[1] + '.ready')), 'ok'); "
+            "while (($line = [Console]::In.ReadLine()) -ne $null) { "
+            "  if ($line -eq 'FOCUS') { [System.IO.File]::AppendAllText($logPath, \"FOCUS`n\") } "
+            "} #").arg(markerDir.path());
+        manager.setExecutableOverrideForTest(QStringLiteral("powershell.exe"),
+                                             {QStringLiteral("-NoProfile"),
+                                              QStringLiteral("-NonInteractive"),
+                                              QStringLiteral("-WindowStyle"),
+                                              QStringLiteral("Hidden"),
+                                              QStringLiteral("-Command"),
+                                              winScript});
+#else
+        manager.setExecutableOverrideForTest(
+            QStringLiteral("/bin/sh"),
+            {QStringLiteral("-c"),
+             QStringLiteral("test \"$MOONLIGHT_CONTROL_PIPE\" = \"1\" || exit 2; "
+                            "while IFS= read -r line; do "
+                            "  if [ \"$line\" = \"FOCUS\" ]; then printf 'FOCUS\\n' >> \"$0/$2.log\"; fi; "
+                            "done"),
+             markerDir.path()});
+#endif
+
+        QVERIFY(manager.launchStream(uuid1, QStringLiteral("Workstation 1"), QStringLiteral("Desktop")));
+        QVERIFY(manager.launchStream(uuid2, QStringLiteral("Workstation 2"), QStringLiteral("Desktop")));
+        QCOMPARE(manager.activeStreamCount(), 2);
+
+#ifdef Q_OS_WIN
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(markerDir.path() + QStringLiteral("/") + token1 + QStringLiteral(".ready")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(markerDir.path() + QStringLiteral("/") + token2 + QStringLiteral(".ready")), 10000);
+#endif
+
+        auto readLines = [&markerDir](const QString& token) -> QStringList {
+            QFile f(markerDir.path() + QStringLiteral("/") + token + QStringLiteral(".log"));
+            if (!f.open(QIODevice::ReadOnly)) {
+                return {};
+            }
+            return QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
+        };
+
+        QVERIFY(manager.focusStream(uuid2));
+        QTRY_COMPARE_WITH_TIMEOUT(readLines(token2).size(), 1, 5000);
+        QCOMPARE(readLines(token2).at(0), QStringLiteral("FOCUS"));
+        QVERIFY(!QFile::exists(markerDir.path() + QStringLiteral("/") + token1 + QStringLiteral(".log")));
+
+        QVERIFY(manager.focusStream(uuid1));
+        QTRY_COMPARE_WITH_TIMEOUT(readLines(token1).size(), 1, 5000);
+        QCOMPARE(readLines(token1).at(0), QStringLiteral("FOCUS"));
+
+        QVERIFY(manager.focusStream(uuid2));
+        QTRY_COMPARE_WITH_TIMEOUT(readLines(token2).size(), 2, 5000);
+
+        QVERIFY(manager.stopStream(uuid1));
+        QVERIFY(!manager.focusStream(uuid1));
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 1, 5000);
+        QVERIFY(!manager.focusStream(uuid1));
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+    }
+
+    void formatsPcWindowTitleAndPassesComputerNameToChild()
+    {
+        QCOMPARE(StreamSessionManager::formatWindowTitle(QString()), QString());
+        QCOMPARE(StreamSessionManager::formatWindowTitle(QStringLiteral("   ")), QString());
+#ifdef Q_OS_DARWIN
+        QCOMPARE(StreamSessionManager::formatWindowTitle(QStringLiteral("  PC2 Linux  ")),
+                 QStringLiteral("PC2 Linux"));
+#else
+        QCOMPARE(StreamSessionManager::formatWindowTitle(QStringLiteral("  PC2 Linux  ")),
+                 QStringLiteral("PC2 Linux - Moonlight"));
+#endif
+
+        StreamSessionManager manager;
+        QTemporaryDir outDir;
+        QVERIFY(outDir.isValid());
+
+        const QString uuid1 = QStringLiteral("33333333-3333-3333-3333-333333333333");
+        const QString uuid2 = QStringLiteral("44444444-4444-4444-4444-444444444444");
+        const QString token1 = StreamWindowLaunch::childArguments(uuid1, QStringLiteral("Desktop")).at(1);
+        const QString token2 = StreamWindowLaunch::childArguments(uuid2, QStringLiteral("Desktop")).at(1);
+
+#ifdef Q_OS_WIN
+        const QString winScript = QStringLiteral(
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$f = New-Object System.Windows.Forms.Form; "
+            "$f.ShowInTaskbar = $false; "
+            "$f.WindowState = 'Minimized'; "
+            "$f.add_Shown({ [System.IO.File]::WriteAllText((Join-Path '%1' ($args[1] + '.name')), $env:MOONLIGHT_COMPUTER_NAME) }); "
+            "[System.Windows.Forms.Application]::Run($f) #").arg(outDir.path());
+        manager.setExecutableOverrideForTest(QStringLiteral("powershell.exe"),
+                                             {QStringLiteral("-NoProfile"),
+                                              QStringLiteral("-NonInteractive"),
+                                              QStringLiteral("-WindowStyle"),
+                                              QStringLiteral("Hidden"),
+                                              QStringLiteral("-Command"),
+                                              winScript});
+#else
+        manager.setExecutableOverrideForTest(
+            QStringLiteral("/bin/sh"),
+            {QStringLiteral("-c"),
+             QStringLiteral("printf '%s' \"$MOONLIGHT_COMPUTER_NAME\" > \"$0/$2.name\"; exec sleep 30"),
+             outDir.path()});
+#endif
+
+        QVERIFY(manager.launchStream(uuid1, QStringLiteral("  Mini PC Linux  "), QStringLiteral("Desktop")));
+        QVERIFY(manager.launchStream(uuid2, QString(), QStringLiteral("Desktop")));
+
+        auto readFile = [&outDir](const QString& token) -> QString {
+            QFile f(outDir.path() + QStringLiteral("/") + token + QStringLiteral(".name"));
+            if (!f.open(QIODevice::ReadOnly)) {
+                return QString();
+            }
+            return QString::fromUtf8(f.readAll());
+        };
+
+        QTRY_COMPARE_WITH_TIMEOUT(readFile(token1), QStringLiteral("Mini PC Linux"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(readFile(token2), uuid2, 5000);
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+    }
 };
 
 namespace {

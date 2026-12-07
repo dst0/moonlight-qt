@@ -226,6 +226,9 @@ CenteredGridView {
         function launchOrResumeSelectedApp(quitExistingApp)
         {
             if (useSeparateWindow() && StreamSessionManager.isComputerStreaming(appModel.computerUuid())) {
+                if (model.running) {
+                    return StreamSessionManager.focusStream(appModel.computerUuid())
+                }
                 return StreamSessionManager.launchStream(appModel.computerUuid(), appModel.computerName(), model.name)
             }
 

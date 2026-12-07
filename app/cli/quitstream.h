@@ -25,6 +25,7 @@ public:
 
 signals:
     void searchingComputer();
+    void computerNameResolved(QString computerName);
     void quittingApp();
     void failed(QString text);
 

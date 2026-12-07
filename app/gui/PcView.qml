@@ -375,6 +375,11 @@ CenteredGridView {
                     enabled: false
                 }
                 NavigableMenuItem {
+                    text: qsTr("Show Stream Window")
+                    onTriggered: StreamSessionManager.focusStream(model.uuid)
+                    visible: pcCardDelegate.isStreamingLocally
+                }
+                NavigableMenuItem {
                     text: qsTr("Disconnect Stream")
                     onTriggered: StreamSessionManager.stopStream(model.uuid)
                     visible: pcCardDelegate.isStreamingLocally
@@ -479,6 +484,11 @@ CenteredGridView {
         }
 
         onClicked: {
+            if (pcCardDelegate.isStreamingLocally) {
+                StreamSessionManager.focusStream(model.uuid)
+                return
+            }
+
             if (model.online) {
                 if (!model.serverSupported) {
                     errorDialog.text = qsTr("The version of GeForce Experience on %1 is not supported by this build of Moonlight. You must update Moonlight to stream from %1.").arg(model.name)

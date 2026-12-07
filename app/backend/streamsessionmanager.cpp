@@ -5,6 +5,7 @@
 #include "backend/lanpolicy.h"
 #include "backend/nvcomputer.h"
 #include "backend/streamwindowlaunch.h"
+#include "backend/windowactivation.h"
 #include "settings/streamingpreferences.h"
 
 #include <QCoreApplication>
@@ -32,9 +33,11 @@ namespace {
 constexpr qsizetype kMaxStdoutLineBytes = 4096;
 constexpr qsizetype kMaxStderrTailBytes = 2048;
 constexpr qint64 kMaxHostMetricsBodyBytes = 16384;
+constexpr qint64 kMaxControlPipeBacklogBytes = 4096;
 constexpr int kMetricsPollIntervalMs = 2000;
 constexpr int kHostMetricsTimeoutMs = 3000;
 constexpr const char kClientGpuPrefix[] = "SDS_CLIENT_GPU ";
+constexpr const char kControlFocusCommand[] = "FOCUS\n";
 
 bool parseOptionalPercent(const QJsonValue& val, double& out)
 {
@@ -213,6 +216,11 @@ QVariantMap StreamSessionManager::streamMetrics(const QString& computerUuid) con
     return out;
 }
 
+QString StreamSessionManager::formatWindowTitle(const QString& computerName)
+{
+    return WindowActivation::formatPcWindowTitle(computerName);
+}
+
 void StreamSessionManager::setExecutableOverrideForTest(const QString& path, const QStringList& prefixArgs)
 {
     m_ExecutableOverride = path;
@@ -339,10 +347,17 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
     // Flush latest global and per-PC preferences to disk so the child process reads them.
     StreamingPreferences::get()->save();
 
+    QString sanitizedName = NvComputer::sanitizeHostName(computerName);
+    if (sanitizedName.isEmpty()) {
+        sanitizedName = trimmedUuid;
+    }
+
     auto* process = new QProcess(this);
     process->setWorkingDirectory(QDir::currentPath());
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("MOONLIGHT_METRICS_PIPE"), QStringLiteral("1"));
+    env.insert(QStringLiteral("MOONLIGHT_CONTROL_PIPE"), QStringLiteral("1"));
+    env.insert(QStringLiteral("MOONLIGHT_COMPUTER_NAME"), sanitizedName);
     process->setProcessEnvironment(env);
 
     ActiveStream entry;
@@ -402,6 +417,29 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
     emit activeStreamsChanged();
     emit streamMetricsChanged();
     return true;
+}
+
+bool StreamSessionManager::focusStream(const QString& computerUuid)
+{
+    const QString trimmedUuid = computerUuid.trimmed();
+    if (trimmedUuid.isEmpty()) {
+        return false;
+    }
+
+    auto it = m_Streams.find(trimmedUuid);
+    if (it == m_Streams.end() || it->stopping || !it->process || it->process->state() == QProcess::NotRunning) {
+        return false;
+    }
+
+    const bool osRaised = WindowActivation::prepareAndRaiseProcess(it->process->processId());
+
+    bool commandSent = false;
+    if (it->process->isWritable() && it->process->bytesToWrite() < kMaxControlPipeBacklogBytes) {
+        commandSent = it->process->write(kControlFocusCommand,
+                                         static_cast<qint64>(sizeof(kControlFocusCommand) - 1)) > 0;
+    }
+
+    return osRaised || commandSent;
 }
 
 bool StreamSessionManager::stopStream(const QString& computerUuid)

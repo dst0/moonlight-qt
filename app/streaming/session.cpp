@@ -3,6 +3,7 @@
 #include "backend/lanpolicy.h"
 #include "backend/sdsclient.h"
 #include "backend/sdslaunchparams.h"
+#include "backend/windowactivation.h"
 #include "settings/streamingpreferences.h"
 #include "streaming/streamutils.h"
 #include "streaming/sds/sdssession.h"
@@ -39,6 +40,9 @@
 #define SDL_CODE_GAMECONTROLLER_SET_MOTION_EVENT_STATE 103
 #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
 #define SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS 105
+#define SDL_CODE_FOCUS_WINDOW 106
+
+#include <mutex>
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
@@ -75,6 +79,14 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
 
 Session* Session::s_ActiveSession;
 QSemaphore Session::s_ActiveSessionSemaphore(1);
+
+namespace {
+
+std::mutex s_FocusMutex;
+Session* s_FocusSession = nullptr;
+bool s_FocusPending = false;
+
+} // namespace
 
 void Session::clStageStarting(int stage)
 {
@@ -683,6 +695,22 @@ void Session::clearStreamSecrets()
 {
     OPENSSL_cleanse(m_StreamConfig.remoteInputAesKey, sizeof(m_StreamConfig.remoteInputAesKey));
     OPENSSL_cleanse(m_StreamConfig.remoteInputAesIv, sizeof(m_StreamConfig.remoteInputAesIv));
+}
+
+QString Session::computerName() const
+{
+    if (m_Computer != nullptr) {
+        QReadLocker lock(&m_Computer->lock);
+        const QString trimmed = NvComputer::sanitizeHostName(m_Computer->name);
+        if (!trimmed.isEmpty()) {
+            return trimmed;
+        }
+        const QString addr = NvComputer::sanitizeHostName(m_Computer->activeAddress.address());
+        if (!addr.isEmpty()) {
+            return addr;
+        }
+    }
+    return NvComputer::sanitizeHostName(qEnvironmentVariable("MOONLIGHT_COMPUTER_NAME"));
 }
 
 void Session::requestSdsFilePicker()
@@ -2302,6 +2330,57 @@ void Session::interrupt()
     SDL_PushEvent(&event);
 }
 
+bool Session::requestFocus()
+{
+    std::lock_guard<std::mutex> lock(s_FocusMutex);
+    if (s_FocusSession != nullptr) {
+        SDL_Event ev = {};
+        ev.type = SDL_USEREVENT;
+        ev.user.code = SDL_CODE_FOCUS_WINDOW;
+        SDL_PushEvent(&ev);
+        return true;
+    }
+    s_FocusPending = true;
+    return false;
+}
+
+void Session::clearPendingFocus()
+{
+    std::lock_guard<std::mutex> lock(s_FocusMutex);
+    s_FocusPending = false;
+}
+
+void Session::focusWindowOnMainThread()
+{
+    if (m_Window == nullptr) {
+        return;
+    }
+
+    const Uint32 flags = SDL_GetWindowFlags(m_Window);
+    if (flags & SDL_WINDOW_MINIMIZED) {
+        SDL_RestoreWindow(m_Window);
+    }
+    if (flags & SDL_WINDOW_HIDDEN) {
+        SDL_ShowWindow(m_Window);
+    }
+    SDL_RaiseWindow(m_Window);
+    WindowActivation::raiseSdlWindow(m_Window);
+
+    if (m_SdsFilePicker.isOpen() && m_QtWindow != nullptr && m_QtWindow->isVisible()) {
+#if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
+        if (m_QtWindow->windowStates() & Qt::WindowMinimized) {
+            m_QtWindow->setWindowStates(m_QtWindow->windowStates() & ~Qt::WindowMinimized);
+        }
+#else
+        if (m_QtWindow->windowState() == Qt::WindowMinimized) {
+            m_QtWindow->showNormal();
+        }
+#endif
+        m_QtWindow->raise();
+        m_QtWindow->requestActivate();
+    }
+}
+
 void Session::exec()
 {
     // If the connection failed, clean up and abort the connection.
@@ -2363,13 +2442,11 @@ void Session::exec()
 #endif
     }
 
-    // We use only the computer name on macOS to match Apple conventions where the
-    // app name is featured in the menu bar and the document name is in the title bar.
-#ifdef Q_OS_DARWIN
-    std::string windowName = QString(m_Computer->name).toStdString();
-#else
-    std::string windowName = QString(m_Computer->name + " - Moonlight").toStdString();
-#endif
+    QString formattedWindowTitle = WindowActivation::formatPcWindowTitle(computerName());
+    if (formattedWindowTitle.isEmpty()) {
+        formattedWindowTitle = QStringLiteral("Moonlight");
+    }
+    const std::string windowName = formattedWindowTitle.toStdString();
 
     Uint32 windowFlags = defaultWindowFlags | StreamUtils::getPlatformWindowFlags();
 #if defined(Q_OS_LINUX) && SDL_VERSION_ATLEAST(2, 0, 6)
@@ -2438,6 +2515,21 @@ void Session::exec()
     // Enter full screen if requested
     if (m_IsFullScreen) {
         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+    }
+
+    SDL_SetWindowTitle(m_Window, windowName.c_str());
+
+    {
+        bool pendingFocus = false;
+        {
+            std::lock_guard<std::mutex> lock(s_FocusMutex);
+            s_FocusSession = this;
+            pendingFocus = s_FocusPending;
+            s_FocusPending = false;
+        }
+        if (pendingFocus) {
+            focusWindowOnMainThread();
+        }
     }
 
     bool needsFirstEnterCapture = false;
@@ -2670,6 +2762,9 @@ void Session::exec()
                 if (m_Mic != nullptr) {
                     m_Mic->onPermissionResult(event.user.data1 != nullptr);
                 }
+                break;
+            case SDL_CODE_FOCUS_WINDOW:
+                focusWindowOnMainThread();
                 break;
             default:
                 SDL_assert(false);
@@ -2913,6 +3008,9 @@ void Session::exec()
                     goto DispatchDeferredCleanup;
                 }
 
+                // Ensure the window title stays set if SDL recreated the window during decoder setup.
+                SDL_SetWindowTitle(m_Window, windowName.c_str());
+
                 // As of SDL 2.0.12, SDL_RecreateWindow() doesn't carry over mouse capture
                 // or mouse hiding state to the new window. By capturing after the decoder
                 // is set up, this ensures the window re-creation is already done.
@@ -3073,9 +3171,16 @@ DispatchDeferredCleanup:
 #endif
     }
 
+    {
+        std::lock_guard<std::mutex> lock(s_FocusMutex);
+        s_FocusSession = nullptr;
+        s_FocusPending = false;
+    }
+
     // This must be called after the decoder is deleted, because
     // the renderer may want to interact with the window
     SDL_DestroyWindow(m_Window);
+    m_Window = nullptr;
 
     if (iconSurface != nullptr) {
         SDL_FreeSurface(iconSurface);

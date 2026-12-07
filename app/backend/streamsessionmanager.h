@@ -49,9 +49,11 @@ public:
     Q_INVOKABLE void setComputerManager(QObject* computerManager);
     Q_INVOKABLE bool isComputerStreaming(const QString& computerUuid) const;
     Q_INVOKABLE bool launchStream(const QString& computerUuid, const QString& computerName, const QString& appName);
+    Q_INVOKABLE bool focusStream(const QString& computerUuid);
     Q_INVOKABLE bool stopStream(const QString& computerUuid);
     Q_INVOKABLE void stopAllStreams();
     Q_INVOKABLE QVariantMap streamMetrics(const QString& computerUuid) const;
+    Q_INVOKABLE static QString formatWindowTitle(const QString& computerName);
 
     void setExecutableOverrideForTest(const QString& path, const QStringList& prefixArgs = QStringList());
     void setHostMetricsTargetForTest(const QString& computerUuid, const HostMetricsTarget& target);
