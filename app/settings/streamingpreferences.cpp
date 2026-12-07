@@ -887,6 +887,7 @@ bool StreamingPreferences::clearHostOverrides(const QString& fingerprint)
     removeMapEntry(hostEncoderOverrides, [this]() { emit hostEncoderOverridesChanged(); });
     removeMapEntry(hostAdapterOverrides, [this]() { emit hostAdapterOverridesChanged(); });
     removeMapEntry(hostCaptureAdapterOverrides, [this]() { emit hostCaptureAdapterOverridesChanged(); });
+    removeMapEntry(hostDisplayBackendOverrides, [this]() { emit hostDisplayBackendOverridesChanged(); });
     removeMapEntry(hostAdaptiveRefinement, [this]() { emit hostAdaptiveRefinementChanged(); });
     removeMapEntry(hostAdaptiveRefinementTolerance, [this]() { emit hostAdaptiveRefinementToleranceChanged(); });
     removeMapEntry(hostMatchResolutionOverrides, [this]() { emit hostMatchResolutionOverridesChanged(); });
