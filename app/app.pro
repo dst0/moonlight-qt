@@ -182,6 +182,7 @@ SOURCES += \
     backend/processmetrics.cpp \
     backend/streamsessionmanager.cpp \
     backend/streamwindowlaunch.cpp \
+    backend/updatemanager.cpp \
     backend/boxartmanager.cpp \
     backend/certpinning.cpp \
     backend/lanpolicy.cpp \
@@ -234,6 +235,7 @@ HEADERS += \
     backend/processmetrics.h \
     backend/streamsessionmanager.h \
     backend/streamwindowlaunch.h \
+    backend/updatemanager.h \
     backend/boxartmanager.h \
     backend/certpinning.h \
     backend/lanpolicy.h \

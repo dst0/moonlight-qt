@@ -329,6 +329,8 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     this->sdsDefaultDisplayBackend.clear();
     this->sdsSoftwareCodecModeSupport = 0;
     this->sdsAdapters.clear();
+    this->sdsBuildCommit.clear();
+    this->sdsBuildVersion.clear();
     if (this->sdsVersion > 0) {
         const QStringList features = NvHTTP::getXmlString(serverInfo, "sdsFeatures").split(',', Qt::SkipEmptyParts);
         for (const QString& feature : features) {
@@ -372,6 +374,41 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
         }
 
         this->sdsSoftwareCodecModeSupport = NvHTTP::getXmlString(serverInfo, "sdsSoftwareCodecModeSupport").toInt();
+
+        const QString rawBuildCommit = NvHTTP::getXmlString(serverInfo, "sdsBuildCommit").trimmed().toLower();
+        auto isValidHexCommit = [](const QString& c) -> bool {
+            if (c.size() < 7 || c.size() > 64) {
+                return false;
+            }
+            for (const QChar ch : c) {
+                const ushort u = ch.unicode();
+                if (!((u >= '0' && u <= '9') || (u >= 'a' && u <= 'f'))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (isValidHexCommit(rawBuildCommit)) {
+            this->sdsBuildCommit = rawBuildCommit;
+        }
+
+        const QString rawBuildVersion = NvHTTP::getXmlString(serverInfo, "sdsBuildVersion").trimmed();
+        auto isValidVersionToken = [](const QString& v) -> bool {
+            if (v.isEmpty() || v.size() > 64) {
+                return false;
+            }
+            for (const QChar ch : v) {
+                const ushort u = ch.unicode();
+                if (!((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                      (u >= '0' && u <= '9') || u == '.' || u == '_' || u == '+' || u == '-')) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (isValidVersionToken(rawBuildVersion)) {
+            this->sdsBuildVersion = rawBuildVersion;
+        }
 
         QXmlStreamReader xmlReader(serverInfo);
         bool inAdapters = false;
@@ -847,6 +884,8 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(sdsAdapters);
     ASSIGN_IF_CHANGED(maxPackedWidth);
     ASSIGN_IF_CHANGED(maxPackedHeight);
+    ASSIGN_IF_CHANGED(sdsBuildCommit);
+    ASSIGN_IF_CHANGED(sdsBuildVersion);
     ASSIGN_IF_CHANGED_AND_NONNULL(serverCert);
     ASSIGN_IF_CHANGED_AND_NONEMPTY(displayModes);
 

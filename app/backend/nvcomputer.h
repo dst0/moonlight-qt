@@ -172,6 +172,8 @@ public:
     QVector<NvHostAdapter> sdsAdapters;
     int maxPackedWidth = 0;
     int maxPackedHeight = 0;
+    QString sdsBuildCommit;
+    QString sdsBuildVersion;
 
     bool hasSdsFeature(const QString& feature) const
     {

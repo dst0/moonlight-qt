@@ -7,6 +7,7 @@ import QtQuick.Controls.Material 2.2
 import ComputerManager 1.0
 import StreamingPreferences 1.0
 import StreamSessionManager 1.0
+import UpdateManager 1.0
 import SystemProperties 1.0
 import SdlGamepadKeyNavigation 1.0
 
@@ -123,6 +124,10 @@ ApplicationWindow {
         // Display any modal dialogs for configuration warnings
         if (isGuiLaunch) {
             StreamSessionManager.setComputerManager(ComputerManager)
+            UpdateManager.setComputerManager(ComputerManager)
+            if (isGuiLaunch && UpdateManager.installerAvailable) {
+                startupUpdateCheckTimer.start()
+            }
 
             if (SystemProperties.isWow64) {
                 wow64Dialog.open()
@@ -519,6 +524,38 @@ ApplicationWindow {
             }
 
             NavigableToolButton {
+                id: updatesButton
+                visible: isGuiLaunch
+
+                iconSource: "qrc:/res/updates.svg"
+
+                onClicked: fleetUpdateDialog.open()
+
+                Keys.onDownPressed: {
+                    stackView.currentItem.forceActiveFocus(Qt.TabFocus)
+                }
+
+                ToolTip.delay: 1000
+                ToolTip.timeout: 3000
+                ToolTip.visible: hovered
+                ToolTip.text: UpdateManager.updateAvailable
+                              ? qsTr("Updates available (Hosts / Client)")
+                              : qsTr("Fleet Updates")
+
+                Rectangle {
+                    visible: UpdateManager.updateAvailable && !UpdateManager.updating
+                    width: 8
+                    height: 8
+                    radius: 4
+                    anchors.top: parent.top
+                    anchors.right: parent.right
+                    anchors.topMargin: 8
+                    anchors.rightMargin: 8
+                    color: (typeof window !== "undefined" && window.theme) ? window.theme.accent : "#0969da"
+                }
+            }
+
+            NavigableToolButton {
                 id: settingsButton
 
                 iconSource:  "qrc:/res/settings.svg"
@@ -540,6 +577,27 @@ ApplicationWindow {
                 ToolTip.visible: hovered
                 ToolTip.text: qsTr("Global Settings") + (settingsShortcut.nativeText ? (" ("+settingsShortcut.nativeText+")") : "")
             }
+        }
+    }
+
+    Timer {
+        id: startupUpdateCheckTimer
+        interval: 900
+        repeat: false
+        onTriggered: UpdateManager.checkForUpdates()
+    }
+
+    FleetUpdateDialog {
+        id: fleetUpdateDialog
+        extraActiveStream: StreamSessionManager.activeStreamCount > 0
+    }
+
+    Connections {
+        target: UpdateManager
+        function onRestartingForClientUpdate() {
+            forceCloseConfirmed = true
+            StreamSessionManager.stopAllStreams()
+            Qt.quit()
         }
     }
 

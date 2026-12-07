@@ -238,6 +238,8 @@ public:
 
     Q_INVOKABLE QVariantMap sdsMetricsTarget(const QString& uuid);
 
+    Q_INVOKABLE QVariantList sdsFleetHosts() const;
+
     // computer is deleted inside this call
     void deleteHost(NvComputer* computer);
 
@@ -272,7 +274,7 @@ private:
 
     StreamingPreferences* m_Prefs;
     int m_PollingRef;
-    QReadWriteLock m_Lock;
+    mutable QReadWriteLock m_Lock;
     QMap<QString, NvComputer*> m_KnownHosts;
     QMap<QString, ComputerPollingEntry*> m_PollEntries;
     QHash<QString, NvComputer> m_LastSerializedHosts; // Protected by m_DelayedFlushMutex

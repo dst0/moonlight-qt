@@ -1,0 +1,163 @@
+#pragma once
+
+#include <QObject>
+#include <QPointer>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QString>
+#include <QStringList>
+#include <QVariantList>
+#include <QVariantMap>
+
+class ComputerManager;
+
+/**
+ * Coordinates one-click fleet updates of Linux Sunshine hosts and the macOS Moonlight
+ * client through the external `sds-installer` binary over hardened PQ-SSH/PQ-mTLS.
+ */
+class UpdateManager : public QObject
+{
+    Q_OBJECT
+
+    Q_PROPERTY(bool checking READ checking NOTIFY checkingChanged)
+    Q_PROPERTY(bool updating READ updating NOTIFY updatingChanged)
+    Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY stateChanged)
+    Q_PROPERTY(bool installerAvailable READ installerAvailable NOTIFY stateChanged)
+    Q_PROPERTY(QString installerPath READ installerPath NOTIFY stateChanged)
+    Q_PROPERTY(QString repoRoot READ repoRoot NOTIFY stateChanged)
+    Q_PROPERTY(QString buildHostSsh READ buildHostSsh NOTIFY stateChanged)
+    Q_PROPERTY(QString targetSunshineCommit READ targetSunshineCommit NOTIFY stateChanged)
+    Q_PROPERTY(QString targetSunshineCommitShort READ targetSunshineCommitShort NOTIFY stateChanged)
+    Q_PROPERTY(QString targetSunshineVersion READ targetSunshineVersion NOTIFY stateChanged)
+    Q_PROPERTY(QString targetSunshineSubject READ targetSunshineSubject NOTIFY stateChanged)
+    Q_PROPERTY(QString targetClientCommit READ targetClientCommit NOTIFY stateChanged)
+    Q_PROPERTY(QString targetClientCommitShort READ targetClientCommitShort NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList hosts READ hosts NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap clientStatus READ clientStatus NOTIFY stateChanged)
+    Q_PROPERTY(int overallProgress READ overallProgress NOTIFY stateChanged)
+    Q_PROPERTY(QString currentStage READ currentStage NOTIFY stateChanged)
+    Q_PROPERTY(QStringList logLines READ logLines NOTIFY logLinesChanged)
+    Q_PROPERTY(QString lastError READ lastError NOTIFY stateChanged)
+    Q_PROPERTY(bool hasRunningStream READ hasRunningStream NOTIFY stateChanged)
+    Q_PROPERTY(int outdatedHostCount READ outdatedHostCount NOTIFY stateChanged)
+
+public:
+    explicit UpdateManager(QObject* parent = nullptr);
+    ~UpdateManager() override;
+
+    Q_INVOKABLE void setComputerManager(QObject* computerManager);
+    Q_INVOKABLE void initialize(QObject* computerManager);
+
+    bool checking() const { return m_Checking; }
+    bool updating() const { return m_Updating; }
+    bool updateAvailable() const;
+    bool installerAvailable() const { return !m_InstallerPath.isEmpty(); }
+    QString installerPath() const { return m_InstallerPath; }
+    QString repoRoot() const { return m_RepoRoot; }
+    QString buildHostSsh() const { return m_BuildHostSsh; }
+    QString targetSunshineCommit() const { return m_TargetSunshineCommit; }
+    QString targetSunshineCommitShort() const { return m_TargetSunshineCommitShort; }
+    QString targetSunshineVersion() const { return m_TargetSunshineVersion; }
+    QString targetSunshineSubject() const { return m_TargetSunshineSubject; }
+    QString targetClientCommit() const { return m_TargetClientCommit; }
+    QString targetClientCommitShort() const { return m_TargetClientCommitShort; }
+    QVariantList hosts() const { return m_Hosts; }
+    QVariantMap clientStatus() const { return m_ClientStatus; }
+    int overallProgress() const { return m_OverallProgress; }
+    QString currentStage() const { return m_CurrentStage; }
+    QStringList logLines() const { return m_LogLines; }
+    QString lastError() const { return m_LastError; }
+    bool hasRunningStream() const;
+    int outdatedHostCount() const;
+
+    Q_INVOKABLE void checkForUpdates();
+    Q_INVOKABLE void startUpdate(bool includeHosts = true,
+                                 bool includeClient = true,
+                                 const QStringList& selectedKeys = QStringList(),
+                                 bool runHostTests = false);
+    Q_INVOKABLE void setHostSelected(const QString& key, bool selected);
+    Q_INVOKABLE void saveHostSshTarget(const QString& uuid,
+                                       const QString& hostIp,
+                                       const QString& sshTarget);
+    Q_INVOKABLE void cancelUpdate();
+    Q_INVOKABLE void clearLogs();
+
+    // Testability & path discovery helpers
+    void setInstallerPathOverride(const QString& path);
+    void setRepoRootOverride(const QString& path);
+    void setActiveStreamOverrideForTest(int count);
+
+    QByteArray buildHostSpecsJson(const QStringList& selectedKeys = QStringList()) const;
+    bool parseStatusReportJson(const QByteArray& jsonBytes);
+    bool processNdjsonLine(const QByteArray& line);
+
+    static QString resolveInstallerExecutable(const QString& overridePath,
+                                              const QString& repoRoot,
+                                              bool includeSystemLocations = true);
+    static QString resolveRepoRoot(const QString& overrideRoot,
+                                   const QString& startDir = QString());
+    static QProcessEnvironment buildCleanProcessEnvironment();
+    static bool isSafeSshTarget(const QString& target);
+    static bool isSafeCommitHex(const QString& commit);
+    static bool isSafeVersionToken(const QString& version);
+    static bool isSafeHostIpOrName(const QString& host);
+    static bool isSafeUuid(const QString& uuid);
+    static bool commitsMatch(const QString& a, const QString& b);
+    static QString shortCommit(const QString& commit);
+
+signals:
+    void checkingChanged();
+    void updatingChanged();
+    void stateChanged();
+    void logLinesChanged();
+    void updateCompleted(bool ok, const QString& summary);
+    void restartingForClientUpdate();
+
+private slots:
+    void onComputerStateChanged();
+    void onStatusProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
+    void onUpdateReadyReadStdout();
+    void onUpdateReadyReadStderr();
+    void onUpdateProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
+    void onSaveHostFinished(int exitCode, QProcess::ExitStatus exitStatus);
+
+private:
+    void refreshToolchainPaths();
+    void refreshKnownHostsFromComputerManager(bool preserveAuthoritativeCommits = false);
+    void appendLogLine(const QString& line);
+    int findHostIndexByKey(const QString& key) const;
+    static QString hostPrimaryKey(const QVariantMap& host);
+    static void stopProcessSafely(QProcess*& proc);
+
+    QPointer<QObject> m_ComputerManager;
+    QProcess* m_StatusProcess = nullptr;
+    QProcess* m_UpdateProcess = nullptr;
+    QProcess* m_SaveHostProcess = nullptr;
+
+    QString m_InstallerOverride;
+    QString m_RepoRootOverride;
+    QString m_InstallerPath;
+    QString m_RepoRoot;
+    QString m_BuildHostSsh;
+
+    QString m_TargetSunshineCommit;
+    QString m_TargetSunshineCommitShort;
+    QString m_TargetSunshineVersion;
+    QString m_TargetSunshineSubject;
+    QString m_TargetClientCommit;
+    QString m_TargetClientCommitShort;
+
+    QVariantList m_Hosts;
+    QVariantMap m_ClientStatus;
+    QByteArray m_StdoutBuffer;
+    QByteArray m_StatusStdoutBuffer;
+    QStringList m_LogLines;
+    QString m_CurrentStage;
+    QString m_LastError;
+
+    int m_OverallProgress = 0;
+    int m_ActiveStreamOverride = -1;
+    bool m_Checking = false;
+    bool m_Updating = false;
+    bool m_RestartEmitted = false;
+};
