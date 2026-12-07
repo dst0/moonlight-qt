@@ -37,8 +37,8 @@ private slots:
     {
         QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("mini-pc")));
         QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("dst@192.168.8.167")));
-        QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("host:22")));
-        QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("dst@mini-pc:22")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("host:22")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("dst@mini-pc:22")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("-oProxyCommand=sh")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("user@-oProxyCommand=sh")));

@@ -1,4 +1,5 @@
 #include "updatemanager.h"
+#include "startuphardening.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -17,6 +18,15 @@ namespace {
 
 constexpr int kMaxLogLines = 300;
 constexpr int kLaunchctlTimeoutMs = 1500;
+
+bool allowEnvOverrides()
+{
+#ifdef QT_TESTCASE_BUILDDIR
+    return true;
+#else
+    return !StartupHardening::runningFromMacBundle();
+#endif
+}
 
 bool isWorkspaceRootDir(const QDir& dir)
 {
@@ -200,11 +210,13 @@ QString UpdateManager::resolveRepoRoot(const QString& overrideRoot, const QStrin
         }
     }
 
-    const QString envRoot = qEnvironmentVariable("SDS_REPO_ROOT").trimmed();
-    if (!envRoot.isEmpty()) {
-        const QString found = climbToWorkspaceRoot(envRoot);
-        if (!found.isEmpty()) {
-            return found;
+    if (allowEnvOverrides()) {
+        const QString envRoot = qEnvironmentVariable("SDS_REPO_ROOT").trimmed();
+        if (!envRoot.isEmpty()) {
+            const QString found = climbToWorkspaceRoot(envRoot);
+            if (!found.isEmpty()) {
+                return found;
+            }
         }
     }
 
@@ -273,7 +285,7 @@ QString UpdateManager::resolveInstallerExecutable(const QString& overridePath,
         }
     }
 
-    if (includeSystemLocations) {
+    if (includeSystemLocations && allowEnvOverrides()) {
         const QString envBin = qEnvironmentVariable("SDS_INSTALLER_BIN").trimmed();
         if (isRunnable(envBin)) {
             return QFileInfo(envBin).absoluteFilePath();
@@ -385,28 +397,12 @@ bool UpdateManager::isSafeSshTarget(const QString& target)
             }
         }
     }
-    // Separate optional :port suffix from host/alias without allowing empty or leading '-' host
-    const qsizetype colonCount = hostPart.count(QLatin1Char(':'));
-    if (colonCount > 1) {
+    if (hostPart.isEmpty() || hostPart.contains(QLatin1Char(':')) ||
+        hostPart.startsWith(QLatin1Char('-')) || hostPart.startsWith(QLatin1Char('.')) ||
+        hostPart.endsWith(QLatin1Char('.')) || hostPart.contains(QStringLiteral(".."))) {
         return false;
     }
-    QString hostOnly = hostPart;
-    if (colonCount == 1) {
-        const qsizetype colonIdx = hostPart.indexOf(QLatin1Char(':'));
-        const QString portStr = hostPart.mid(colonIdx + 1);
-        hostOnly = hostPart.left(colonIdx);
-        bool okPort = false;
-        const int portNum = portStr.toInt(&okPort);
-        if (!okPort || portNum < 1 || portNum > 65535) {
-            return false;
-        }
-    }
-    if (hostOnly.isEmpty() || hostOnly.startsWith(QLatin1Char('-')) ||
-        hostOnly.startsWith(QLatin1Char('.')) || hostOnly.endsWith(QLatin1Char('.')) ||
-        hostOnly.contains(QStringLiteral(".."))) {
-        return false;
-    }
-    for (const QChar c : hostOnly) {
+    for (const QChar c : hostPart) {
         if (!isUserChar(c.unicode())) {
             return false;
         }

@@ -526,10 +526,7 @@ QVariantList ComputerManager::sdsFleetHosts() const
 {
     QVariantList result;
     QReadLocker cmLock(&m_Lock);
-    QVector<NvComputer*> hosts = QVector<NvComputer*>::fromList(m_KnownHosts.values());
-    std::stable_sort(hosts.begin(), hosts.end(), [](const NvComputer* a, const NvComputer* b) {
-        return a->name.toLower() < b->name.toLower();
-    });
+    const QList<NvComputer*> hosts = m_KnownHosts.values();
 
     for (NvComputer* pc : hosts) {
         if (!pc) {
@@ -572,6 +569,10 @@ QVariantList ComputerManager::sdsFleetHosts() const
         }
         result.append(item);
     }
+    std::stable_sort(result.begin(), result.end(), [](const QVariant& a, const QVariant& b) {
+        return a.toMap().value(QStringLiteral("name")).toString().toLower() <
+               b.toMap().value(QStringLiteral("name")).toString().toLower();
+    });
     return result;
 }
 
