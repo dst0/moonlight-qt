@@ -608,6 +608,10 @@ CenteredGridView {
         property int hostEncoderConfig: StreamingPreferences.HEC_AUTO
         property bool hasMultipleAdapters: false
         property bool hasHostCaptureAdapter: false
+        property bool hasHostDisplayBackend: false
+        property var displayBackends: []
+        property string defaultDisplayBackend: ""
+        property string selectedDisplayBackend: ""
         property var adapters: []
         property string selectedAdapterId: ""
         property string selectedCaptureAdapterId: ""
@@ -690,6 +694,10 @@ CenteredGridView {
             hostEncoderConfig = cfg.hostEncoderConfig !== undefined ? cfg.hostEncoderConfig : StreamingPreferences.HEC_AUTO
             hasMultipleAdapters = !!cfg.hasMultipleAdapters
             hasHostCaptureAdapter = !!cfg.hasHostCaptureAdapter
+            hasHostDisplayBackend = !!cfg.hasHostDisplayBackend
+            displayBackends = cfg.displayBackends || []
+            defaultDisplayBackend = cfg.defaultDisplayBackend || ""
+            selectedDisplayBackend = cfg.selectedDisplayBackend || ""
 
             var nextAdapters = cfg.adapters || []
             selectedAdapterId = resolveSelectedAdapterId(nextAdapters, cfg.selectedAdapterId)
@@ -711,6 +719,7 @@ CenteredGridView {
             openGeneration += 1
             syncHostEncoderIndex()
             syncAdapterCombos()
+            syncDisplayBackendCombo()
             open()
         }
 
@@ -754,6 +763,28 @@ CenteredGridView {
             }
             pcCaptureAdapterComboBox.currentIndex = capIdx
             pcCaptureAdapterComboBox.recalculateWidth()
+        }
+
+        function syncDisplayBackendCombo() {
+            pcDisplayBackendListModel.clear()
+            var defLabel = qsTr("Default")
+            if (defaultDisplayBackend === "wayland") {
+                defLabel = qsTr("Default (Wayland)")
+            } else if (defaultDisplayBackend === "x11") {
+                defLabel = qsTr("Default (X11)")
+            }
+            pcDisplayBackendListModel.append({ "text": defLabel, "backendId": "" })
+            var idx = 0
+            for (var i = 0; i < displayBackends.length; i++) {
+                var b = displayBackends[i]
+                var label = (b === "wayland") ? "Wayland" : (b === "x11" ? "X11" : b)
+                pcDisplayBackendListModel.append({ "text": label, "backendId": b })
+                if (b === selectedDisplayBackend) {
+                    idx = i + 1
+                }
+            }
+            pcDisplayBackendComboBox.currentIndex = idx
+            pcDisplayBackendComboBox.recalculateWidth()
         }
 
         function enumGlobalLabel(key) {
@@ -933,6 +964,9 @@ CenteredGridView {
                     if (hasHostCaptureAdapter) {
                         payload["selectedCaptureAdapterId"] = selectedCaptureAdapterId
                     }
+                }
+                if (hasHostDisplayBackend && displayBackends.length > 1) {
+                    payload["selectedDisplayBackend"] = selectedDisplayBackend
                 }
                 computerModel.setPcSettings(pcIndex, pcFingerprint, payload)
             }
@@ -1471,6 +1505,41 @@ CenteredGridView {
                             }
                             return ""
                         }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        visible: pcSettingsDialog.hasHostDisplayBackend && pcSettingsDialog.displayBackends.length > 1
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Display Backend (Linux)")
+                            wrapMode: Text.Wrap
+                        }
+
+                        AutoResizingComboBox {
+                            id: pcDisplayBackendComboBox
+                            maximumWidth: 400
+                            textRole: "text"
+                            model: ListModel {
+                                id: pcDisplayBackendListModel
+                            }
+                            onActivated: {
+                                if (currentIndex >= 0 && currentIndex < pcDisplayBackendListModel.count) {
+                                    pcSettingsDialog.selectedDisplayBackend = pcDisplayBackendListModel.get(currentIndex).backendId
+                                }
+                            }
+                        }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        font.pointSize: 10
+                        color: window.theme.infoText
+                        visible: pcSettingsDialog.hasHostDisplayBackend && pcSettingsDialog.displayBackends.length > 1
+                        text: qsTr("Takes effect on the next stream launch. Wayland and X11 run as separate desktop sessions (shared audio and Inbox/Outbox); drag-and-drop falls back to Inbox on Wayland.")
                     }
 
                     RowLayout {

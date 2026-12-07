@@ -2000,6 +2000,8 @@ bool Session::startConnectionAsync()
     bool hasHostEncoder = false;
     bool hasHostCaptureAdapter = false;
     bool hasHostResolution = false;
+    bool hasHostDisplayBackend = false;
+    QStringList sdsDisplayBackends;
     QVector<NvDisplayMode> displayModes;
     QVector<NvHostAdapter> sdsAdapters;
     NvAddress activeAddress;
@@ -2012,6 +2014,10 @@ bool Session::startConnectionAsync()
         hasHostEncoder = !isNvidiaServerSoftware && m_Computer->hasSdsFeature(QStringLiteral("host_encoder"));
         hasHostCaptureAdapter = !isNvidiaServerSoftware && m_Computer->hasSdsFeature(QStringLiteral("host_capture_adapter"));
         hasHostResolution = !isNvidiaServerSoftware && m_Computer->hasSdsFeature(QStringLiteral("host_resolution"));
+        hasHostDisplayBackend = !isNvidiaServerSoftware &&
+                                m_Computer->hasSdsFeature(QStringLiteral("host_display_backend")) &&
+                                !m_Computer->sdsDisplayBackends.isEmpty();
+        sdsDisplayBackends = m_Computer->sdsDisplayBackends;
         displayModes = m_Computer->displayModes;
         sdsAdapters = m_Computer->sdsAdapters;
         activeAddress = m_Computer->activeAddress;
@@ -2064,6 +2070,9 @@ bool Session::startConnectionAsync()
     const QString selectedCaptureAdapterId = fingerprint.isEmpty()
             ? QString()
             : m_Preferences->hostCaptureAdapterOverride(fingerprint);
+    const QString selectedDisplayBackend = fingerprint.isEmpty()
+            ? QString()
+            : m_Preferences->hostDisplayBackendOverride(fingerprint);
     const bool hevcRequested = (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_H265) != 0;
     const QString extraQueryParams = SdsLaunch::buildLaunchExtraQueryParams(
                 isNvidiaServerSoftware,
@@ -2076,7 +2085,10 @@ bool Session::startConnectionAsync()
                 m_Preferences->matchHostResolutionForHost(fingerprint),
                 m_Preferences->effectiveRevertHostResolutionForHost(fingerprint),
                 hasHostCaptureAdapter,
-                selectedCaptureAdapterId);
+                selectedCaptureAdapterId,
+                hasHostDisplayBackend,
+                sdsDisplayBackends,
+                selectedDisplayBackend);
 
     QString rtspSessionUrl;
 

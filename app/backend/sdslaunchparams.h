@@ -87,7 +87,10 @@ inline QString buildLaunchExtraQueryParams(bool isNvidiaServerSoftware,
                                            bool matchHostResolution,
                                            bool revertHostResolution,
                                            bool hasHostCaptureAdapter = false,
-                                           const QString& selectedCaptureAdapterId = QString())
+                                           const QString& selectedCaptureAdapterId = QString(),
+                                           bool hasHostDisplayBackend = false,
+                                           const QStringList& sdsDisplayBackends = QStringList(),
+                                           const QString& selectedDisplayBackend = QString())
 {
     if (isNvidiaServerSoftware) {
         return QString();
@@ -105,6 +108,11 @@ inline QString buildLaunchExtraQueryParams(bool isNvidiaServerSoftware,
 
     if (hasHostCaptureAdapter && !selectedCaptureAdapterId.isEmpty() && isKnownHostAdapter(adapters, selectedCaptureAdapterId)) {
         extra += QStringLiteral("&sdsCaptureAdapter=") + QString::fromUtf8(QUrl::toPercentEncoding(selectedCaptureAdapterId));
+    }
+
+    if (hasHostDisplayBackend && !selectedDisplayBackend.isEmpty() &&
+            sdsDisplayBackends.contains(selectedDisplayBackend)) {
+        extra += QStringLiteral("&sdsDisplayBackend=") + QString::fromUtf8(QUrl::toPercentEncoding(selectedDisplayBackend));
     }
 
     if (hasHostEncoder) {

@@ -253,6 +253,7 @@ public:
     Q_PROPERTY(QVariantMap hostEncoderOverrides MEMBER hostEncoderOverrides NOTIFY hostEncoderOverridesChanged)
     Q_PROPERTY(QVariantMap hostAdapterOverrides MEMBER hostAdapterOverrides NOTIFY hostAdapterOverridesChanged)
     Q_PROPERTY(QVariantMap hostCaptureAdapterOverrides MEMBER hostCaptureAdapterOverrides NOTIFY hostCaptureAdapterOverridesChanged)
+    Q_PROPERTY(QVariantMap hostDisplayBackendOverrides MEMBER hostDisplayBackendOverrides NOTIFY hostDisplayBackendOverridesChanged)
     Q_PROPERTY(QVariantMap hostAdaptiveRefinement MEMBER hostAdaptiveRefinement NOTIFY hostAdaptiveRefinementChanged)
     Q_PROPERTY(QVariantMap hostAdaptiveRefinementTolerance MEMBER hostAdaptiveRefinementTolerance NOTIFY hostAdaptiveRefinementToleranceChanged)
     Q_PROPERTY(QVariantMap hostMatchResolutionOverrides MEMBER hostMatchResolutionOverrides NOTIFY hostMatchResolutionOverridesChanged)
@@ -283,6 +284,8 @@ public:
     Q_INVOKABLE void setHostAdapterOverride(const QString& fingerprint, const QString& adapterId);
     Q_INVOKABLE QString hostCaptureAdapterOverride(const QString& fingerprint) const;
     Q_INVOKABLE void setHostCaptureAdapterOverride(const QString& fingerprint, const QString& adapterId);
+    Q_INVOKABLE QString hostDisplayBackendOverride(const QString& fingerprint) const;
+    Q_INVOKABLE void setHostDisplayBackendOverride(const QString& fingerprint, const QString& backend);
     Q_INVOKABLE bool adaptiveRefinementForHost(const QString& fingerprint) const;
     Q_INVOKABLE void setAdaptiveRefinementForHost(const QString& fingerprint, bool enabled);
     Q_INVOKABLE int adaptiveRefinementToleranceForHost(const QString& fingerprint) const;
@@ -448,6 +451,7 @@ public:
     QVariantMap hostEncoderOverrides;
     QVariantMap hostAdapterOverrides;
     QVariantMap hostCaptureAdapterOverrides;
+    QVariantMap hostDisplayBackendOverrides;
     QVariantMap hostAdaptiveRefinement;
     QVariantMap hostAdaptiveRefinementTolerance;
     QVariantMap hostMatchResolutionOverrides;
@@ -523,6 +527,7 @@ signals:
     void hostEncoderOverridesChanged();
     void hostAdapterOverridesChanged();
     void hostCaptureAdapterOverridesChanged();
+    void hostDisplayBackendOverridesChanged();
     void hostAdaptiveRefinementChanged();
     void hostAdaptiveRefinementToleranceChanged();
     void hostMatchResolutionOverridesChanged();

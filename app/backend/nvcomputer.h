@@ -166,6 +166,8 @@ public:
     QStringList sdsFeatures;
     QStringList sdsEncoders;
     QStringList sdsLosslessBackends;
+    QStringList sdsDisplayBackends;
+    QString sdsDefaultDisplayBackend;
     int sdsSoftwareCodecModeSupport = 0;
     QVector<NvHostAdapter> sdsAdapters;
     int maxPackedWidth = 0;
