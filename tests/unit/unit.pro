@@ -81,8 +81,10 @@ HEADERS += \
     $$APP_DIR/backend/processmetrics.h \
     $$APP_DIR/backend/streamsessionmanager.h \
     $$APP_DIR/backend/streamwindowlaunch.h \
+    $$APP_DIR/backend/windowactivation.h \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
+    $$APP_DIR/streaming/sessionquitfilter.h \
     $$APP_DIR/streaming/video/adaptiverefinement.h \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.h \
     $$APP_DIR/streaming/video/lossless_client.h \
@@ -109,11 +111,14 @@ macx {
         test_metal_refinement.mm \
         test_metal_ycocgr.mm \
         $$APP_DIR/backend/keychain_mac.cpp \
+        $$APP_DIR/backend/windowactivation_mac.mm \
         $$APP_DIR/streaming/streamutils.cpp \
         $$APP_DIR/streaming/video/clientgpumetrics.cpp \
         $$APP_DIR/streaming/video/lossless_metal.mm \
         $$APP_DIR/streaming/video/overlaymanager.cpp
     LIBS += -framework Security -framework CoreFoundation -framework Metal -framework Foundation -framework Cocoa -framework QuartzCore -framework CoreGraphics
+} else {
+    SOURCES += $$APP_DIR/backend/windowactivation.cpp
 }
 linux:!android {
     HEADERS += test_vulkan_lossless.h
@@ -121,9 +126,17 @@ linux:!android {
     LIBS += -ldl
 }
 win32:!winrt {
+    contains(QT_ARCH, x86_64) {
+        exists($$SOURCE_ROOT/libs/windows/lib/x64): LIBS += -L$$SOURCE_ROOT/libs/windows/lib/x64
+        exists($$SOURCE_ROOT/libs/windows/include/x64/SDL2): INCLUDEPATH += $$SOURCE_ROOT/libs/windows/include/x64 $$SOURCE_ROOT/libs/windows/include/x64/SDL2
+    }
+    contains(QT_ARCH, arm64) {
+        exists($$SOURCE_ROOT/libs/windows/lib/arm64): LIBS += -L$$SOURCE_ROOT/libs/windows/lib/arm64
+        exists($$SOURCE_ROOT/libs/windows/include/arm64/SDL2): INCLUDEPATH += $$SOURCE_ROOT/libs/windows/include/arm64 $$SOURCE_ROOT/libs/windows/include/arm64/SDL2
+    }
     HEADERS += \
         test_d3d11_lossless.h \
         $$APP_DIR/streaming/video/lossless_d3d11_hlsl.h
     SOURCES += test_d3d11_lossless.cpp
-    LIBS += -ld3d11 -ld3dcompiler -ldxgi -lshell32
+    LIBS += -ld3d11 -ld3dcompiler -ldxgi -lshell32 -luser32 -lSDL2
 }
