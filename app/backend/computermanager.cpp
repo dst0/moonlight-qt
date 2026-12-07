@@ -491,24 +491,34 @@ QVariantMap ComputerManager::sdsMetricsTarget(const QString& uuid)
 {
     QVariantMap result;
     if (uuid.isEmpty()) {
+        result.insert(QStringLiteral("skipReason"), QStringLiteral("empty_uuid"));
         return result;
     }
 
     QReadLocker cmLock(&m_Lock);
     NvComputer* computer = m_KnownHosts.value(uuid, nullptr);
     if (!computer) {
+        result.insert(QStringLiteral("skipReason"), QStringLiteral("unknown_host"));
         return result;
     }
 
     QReadLocker pcLock(&computer->lock);
-    if (computer->pairState != NvComputer::PS_PAIRED ||
-        computer->state != NvComputer::CS_ONLINE ||
-        computer->serverCert.isNull()) {
+    if (computer->pairState != NvComputer::PS_PAIRED) {
+        result.insert(QStringLiteral("skipReason"), QStringLiteral("not_paired"));
+        return result;
+    }
+    if (computer->state != NvComputer::CS_ONLINE) {
+        result.insert(QStringLiteral("skipReason"), QStringLiteral("offline"));
+        return result;
+    }
+    if (computer->serverCert.isNull()) {
+        result.insert(QStringLiteral("skipReason"), QStringLiteral("missing_server_cert"));
         return result;
     }
 
     const QString host = computer->activeAddress.address();
     if (host.isEmpty()) {
+        result.insert(QStringLiteral("skipReason"), QStringLiteral("empty_address"));
         return result;
     }
 

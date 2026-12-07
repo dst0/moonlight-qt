@@ -164,8 +164,11 @@ macx {
 
     # The client private key is stored in the macOS Keychain
     LIBS += -framework Security -framework CoreFoundation
-    SOURCES += backend/keychain_mac.cpp
+    SOURCES += backend/keychain_mac.cpp \
+               backend/windowactivation_mac.mm
     HEADERS += backend/keychain_mac.h
+} else {
+    SOURCES += backend/windowactivation.cpp
 }
 
 SOURCES += \
@@ -234,6 +237,7 @@ HEADERS += \
     backend/processmetrics.h \
     backend/streamsessionmanager.h \
     backend/streamwindowlaunch.h \
+    backend/windowactivation.h \
     backend/boxartmanager.h \
     backend/certpinning.h \
     backend/lanpolicy.h \
@@ -247,6 +251,7 @@ HEADERS += \
     streaming/input/keymapping.h \
     streaming/pendingoverlays.h \
     streaming/session.h \
+    streaming/sessionquitfilter.h \
     streaming/audio/renderers/renderer.h \
     streaming/audio/renderers/sdl.h \
     gui/computermodel.h \

@@ -5,6 +5,7 @@
 #include "backend/lanpolicy.h"
 #include "backend/nvcomputer.h"
 #include "backend/streamwindowlaunch.h"
+#include "backend/windowactivation.h"
 #include "settings/streamingpreferences.h"
 
 #include <QCoreApplication>
@@ -32,9 +33,10 @@ namespace {
 constexpr qsizetype kMaxStdoutLineBytes = 4096;
 constexpr qsizetype kMaxStderrTailBytes = 2048;
 constexpr qint64 kMaxHostMetricsBodyBytes = 16384;
+constexpr qint64 kMaxControlPipeBacklogBytes = 4096;
 constexpr int kMetricsPollIntervalMs = 2000;
-constexpr int kHostMetricsTimeoutMs = 3000;
 constexpr const char kClientGpuPrefix[] = "SDS_CLIENT_GPU ";
+constexpr const char kControlFocusCommand[] = "FOCUS\n";
 
 bool parseOptionalPercent(const QJsonValue& val, double& out)
 {
@@ -103,6 +105,7 @@ StreamSessionManager::~StreamSessionManager()
             continue;
         }
         cancelHostMetricsReply(*it);
+        cancelStopKillTimer(*it);
         QProcess* proc = it->process;
         m_Streams.erase(it);
         if (!proc) {
@@ -128,6 +131,17 @@ int StreamSessionManager::activeStreamCount() const
 QStringList StreamSessionManager::activeComputerUuids() const
 {
     return m_Streams.keys();
+}
+
+QStringList StreamSessionManager::stoppingComputerUuids() const
+{
+    QStringList uuids;
+    for (auto it = m_Streams.cbegin(); it != m_Streams.cend(); ++it) {
+        if (it->stopping) {
+            uuids.append(it.key());
+        }
+    }
+    return uuids;
 }
 
 int StreamSessionManager::metricsRevision() const
@@ -181,13 +195,25 @@ void StreamSessionManager::setComputerManager(QObject* computerManager)
 
 bool StreamSessionManager::isComputerStreaming(const QString& computerUuid) const
 {
-    return !computerUuid.isEmpty() && m_Streams.contains(computerUuid);
+    const QString trimmed = computerUuid.trimmed();
+    return !trimmed.isEmpty() && m_Streams.contains(trimmed);
+}
+
+bool StreamSessionManager::isComputerStopping(const QString& computerUuid) const
+{
+    const QString trimmed = computerUuid.trimmed();
+    if (trimmed.isEmpty()) {
+        return false;
+    }
+    const auto it = m_Streams.constFind(trimmed);
+    return it != m_Streams.constEnd() && it->stopping;
 }
 
 QVariantMap StreamSessionManager::streamMetrics(const QString& computerUuid) const
 {
     QVariantMap out;
-    auto it = m_Streams.constFind(computerUuid);
+    const QString trimmed = computerUuid.trimmed();
+    auto it = trimmed.isEmpty() ? m_Streams.constEnd() : m_Streams.constFind(trimmed);
     if (it == m_Streams.constEnd()) {
         out.insert(QStringLiteral("clientCpu"), -1.0);
         out.insert(QStringLiteral("clientGpu"), -1.0);
@@ -226,6 +252,33 @@ void StreamSessionManager::setHostMetricsTargetForTest(const QString& computerUu
     } else {
         m_TestHostTargets.insert(computerUuid, target);
     }
+}
+
+void StreamSessionManager::setStopKillEscalationMsForTest(int ms)
+{
+    m_StopKillEscalationMs = std::clamp(ms, 50, 300000);
+}
+
+void StreamSessionManager::setForceKillGraceMsForTest(int ms)
+{
+    m_ForceKillGraceMs = std::clamp(ms, 0, 60000);
+}
+
+void StreamSessionManager::setMetricsPollIntervalMsForTest(int ms)
+{
+    if (m_MetricsTimer) {
+        m_MetricsTimer->setInterval(std::clamp(ms, 50, 300000));
+    }
+}
+
+void StreamSessionManager::setHostMetricsTimeoutMsForTest(int ms)
+{
+    m_HostMetricsTimeoutMs = std::clamp(ms, 50, 300000);
+}
+
+void StreamSessionManager::setHostMetricsWatchdogMsForTest(int ms)
+{
+    m_HostMetricsWatchdogMs = std::clamp(ms, 50, 300000);
 }
 
 void StreamSessionManager::pollMetricsNowForTest()
@@ -343,6 +396,7 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
     process->setWorkingDirectory(QDir::currentPath());
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("MOONLIGHT_METRICS_PIPE"), QStringLiteral("1"));
+    env.insert(QStringLiteral("MOONLIGHT_CONTROL_PIPE"), QStringLiteral("1"));
     process->setProcessEnvironment(env);
 
     ActiveStream entry;
@@ -404,28 +458,112 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
     return true;
 }
 
-bool StreamSessionManager::stopStream(const QString& computerUuid)
+void StreamSessionManager::cancelStopKillTimer(ActiveStream& stream)
 {
-    auto it = m_Streams.find(computerUuid);
+    if (stream.stopKillTimer) {
+        QTimer* timer = stream.stopKillTimer;
+        stream.stopKillTimer = nullptr;
+        timer->stop();
+        timer->disconnect(this);
+        timer->deleteLater();
+    }
+}
+
+bool StreamSessionManager::focusStream(const QString& computerUuid)
+{
+    const QString trimmedUuid = computerUuid.trimmed();
+    if (trimmedUuid.isEmpty()) {
+        return false;
+    }
+
+    auto it = m_Streams.find(trimmedUuid);
+    if (it == m_Streams.end() || it->stopping || !it->process || it->process->state() == QProcess::NotRunning) {
+        return false;
+    }
+
+    const bool osRaised = WindowActivation::prepareAndRaiseProcess(it->process->processId());
+
+    bool commandSent = false;
+    if (it->process->isWritable() && it->process->bytesToWrite() < kMaxControlPipeBacklogBytes) {
+        constexpr qint64 kCmdLen = static_cast<qint64>(sizeof(kControlFocusCommand) - 1);
+        commandSent = (it->process->write(kControlFocusCommand, kCmdLen) == kCmdLen);
+    }
+
+    return osRaised || commandSent;
+}
+
+void StreamSessionManager::stopStreamInternal(ActiveStream& stream, bool force)
+{
+    if (!stream.process || stream.process->state() == QProcess::NotRunning) {
+        const bool wasStopping = stream.stopping;
+        stream.stopping = true;
+        cancelHostMetricsReply(stream);
+        cancelStopKillTimer(stream);
+        if (!wasStopping) {
+            emit streamStoppingChanged();
+        }
+        return;
+    }
+
+    if (stream.stopping) {
+        if (!force && stream.stoppingStarted.isValid() && stream.stoppingStarted.elapsed() < m_ForceKillGraceMs) {
+            qInfo() << "Ignoring rapid duplicate stop for" << stream.computerName << "(" << stream.computerUuid << ") during graceful shutdown";
+            return;
+        }
+        cancelStopKillTimer(stream);
+        qWarning() << "Force-killing stream window for" << stream.computerName << "(" << stream.computerUuid << ")";
+        stream.process->kill();
+        return;
+    }
+
+    stream.stopping = true;
+    stream.stoppingStarted.start();
+    cancelHostMetricsReply(stream);
+    cancelStopKillTimer(stream);
+    qInfo() << "Stopping stream window for" << stream.computerName << "(" << stream.computerUuid << ")";
+    emit streamStoppingChanged();
+    stream.process->terminate();
+
+    auto* timer = new QTimer(this);
+    timer->setSingleShot(true);
+    const QString uuid = stream.computerUuid;
+    const QPointer<QProcess> proc(stream.process);
+    connect(timer, &QTimer::timeout, this, [this, uuid, proc, timer]() {
+        timer->deleteLater();
+        const auto it = m_Streams.find(uuid);
+        if (it != m_Streams.end() && it->stopKillTimer == timer) {
+            it->stopKillTimer = nullptr;
+        }
+        if (proc && proc->state() != QProcess::NotRunning) {
+            qWarning() << "Stream window for"
+                       << (it != m_Streams.end() ? it->computerName : uuid)
+                       << "did not exit after terminate(); killing process";
+            proc->kill();
+        }
+    });
+    stream.stopKillTimer = timer;
+    timer->start(m_StopKillEscalationMs);
+}
+
+bool StreamSessionManager::stopStream(const QString& computerUuid, bool force)
+{
+    const QString trimmedUuid = computerUuid.trimmed();
+    auto it = m_Streams.find(trimmedUuid);
     if (it == m_Streams.end()) {
         return false;
     }
 
-    it->stopping = true;
-    cancelHostMetricsReply(*it);
-    if (it->process && it->process->state() != QProcess::NotRunning) {
-        it->process->terminate();
-    }
+    stopStreamInternal(*it, force);
     return true;
 }
 
 void StreamSessionManager::stopAllStreams()
 {
-    for (auto it = m_Streams.begin(); it != m_Streams.end(); ++it) {
-        it->stopping = true;
-        cancelHostMetricsReply(*it);
-        if (it->process && it->process->state() != QProcess::NotRunning) {
-            it->process->terminate();
+    const QStringList uuids = m_Streams.keys();
+    for (const QString& uuid : uuids) {
+        auto it = m_Streams.find(uuid);
+        if (it != m_Streams.end()) {
+            stopStreamInternal(*it);
         }
     }
 }
@@ -516,6 +654,7 @@ void StreamSessionManager::handleProcessError(const QString& computerUuid, QProc
     const bool stopping = it->stopping;
     const QString errorText = process ? process->errorString() : tr("Failed to start stream process.");
     cancelHostMetricsReply(*it);
+    cancelStopKillTimer(*it);
     m_Streams.erase(it);
 
     if (process) {
@@ -526,6 +665,9 @@ void StreamSessionManager::handleProcessError(const QString& computerUuid, QProc
     updateMetricsTimerState();
     ++m_MetricsRevision;
     emit activeStreamsChanged();
+    if (stopping) {
+        emit streamStoppingChanged();
+    }
     emit streamMetricsChanged();
 
     if (!stopping) {
@@ -548,6 +690,7 @@ void StreamSessionManager::handleProcessFinished(const QString& computerUuid, QP
     }
     const QString stderrText = sanitizeChildErrorText(tail);
     cancelHostMetricsReply(*it);
+    cancelStopKillTimer(*it);
     m_Streams.erase(it);
 
     if (process) {
@@ -558,6 +701,9 @@ void StreamSessionManager::handleProcessFinished(const QString& computerUuid, QP
     updateMetricsTimerState();
     ++m_MetricsRevision;
     emit activeStreamsChanged();
+    if (stopping) {
+        emit streamStoppingChanged();
+    }
     emit streamMetricsChanged();
 
     if (!stopping && (exitStatus != QProcess::NormalExit || exitCode != 0)) {
@@ -586,6 +732,7 @@ void StreamSessionManager::updateMetricsTimerState()
 
 void StreamSessionManager::cancelHostMetricsReply(ActiveStream& stream)
 {
+    stream.hostMetricsReplyStarted.invalidate();
     if (stream.hostMetricsReply) {
         QNetworkReply* reply = stream.hostMetricsReply;
         stream.hostMetricsReply = nullptr;
@@ -603,6 +750,7 @@ StreamSessionManager::HostMetricsTarget StreamSessionManager::resolveHostMetrics
 
     HostMetricsTarget target;
     if (!m_ComputerManagerObj) {
+        target.skipReason = QStringLiteral("no_computer_manager");
         return target;
     }
 
@@ -612,10 +760,17 @@ StreamSessionManager::HostMetricsTarget StreamSessionManager::resolveHostMetrics
                                    Qt::DirectConnection,
                                    Q_RETURN_ARG(QVariantMap, info),
                                    Q_ARG(QString, computerUuid))) {
+        target.skipReason = QStringLiteral("invoke_failed");
         return target;
     }
 
     target.host = info.value(QStringLiteral("host")).toString();
+    if (target.host.isEmpty()) {
+        target.skipReason = info.value(QStringLiteral("skipReason")).toString();
+        if (target.skipReason.isEmpty()) {
+            target.skipReason = QStringLiteral("empty_host");
+        }
+    }
     const int port = info.value(QStringLiteral("httpsPort")).toInt();
     if (port > 0 && port <= 65535) {
         target.httpsPort = static_cast<quint16>(port);
@@ -667,8 +822,29 @@ void StreamSessionManager::pollAllStreamMetrics()
                 }
             }
         }
+        bool watchdogCounted = false;
+        if (!it->stopping && !it->hostMetricsUnsupported &&
+            it->hostMetricsReply && it->hostMetricsReplyStarted.isValid() &&
+            it->hostMetricsReplyStarted.elapsed() >= m_HostMetricsWatchdogMs) {
+            const QString stallKey = QStringLiteral("stalled");
+            if (it->hostMetricsLastErrorKey != stallKey) {
+                it->hostMetricsLastErrorKey = stallKey;
+                qWarning() << "Host metrics request stalled for" << it->computerName << "(" << uuid << "); aborting and retrying";
+            }
+            cancelHostMetricsReply(*it);
+            ++it->hostMetricsConsecutiveFailures;
+            watchdogCounted = true;
+            if (it->hostMetricsConsecutiveFailures >= 3 && it->hasHostMetrics) {
+                it->hasHostMetrics = false;
+                it->hostCpuPercent = -1.0;
+                it->hostGpuPercent = -1.0;
+                it->hostRamBytes = -1;
+                it->hostVramBytes = -1;
+                localUpdated = true;
+            }
+        }
         if (!it->stopping && !it->hostMetricsUnsupported && !it->hostMetricsReply) {
-            pollHostMetricsForStream(uuid);
+            pollHostMetricsForStream(uuid, watchdogCounted);
         }
     }
 
@@ -678,7 +854,7 @@ void StreamSessionManager::pollAllStreamMetrics()
     }
 }
 
-void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid)
+void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid, bool watchdogCountedThisTick)
 {
     auto it = m_Streams.find(computerUuid);
     if (it == m_Streams.end() || !m_Nam) {
@@ -687,22 +863,48 @@ void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid)
 
     const HostMetricsTarget target = resolveHostMetricsTarget(computerUuid);
     QHostAddress parsedHost;
-    if (target.host.isEmpty() ||
-        !parsedHost.setAddress(target.host) ||
-        !LanPolicy::isPermittedConnectionTarget(parsedHost) ||
-        target.httpsPort == 0 ||
-        target.serverCert.isNull() ||
-        target.clientCert.isNull() ||
-        target.clientKey.isNull()) {
-        return;
+    QUrl url;
+    QString skipReason;
+    if (target.host.isEmpty()) {
+        skipReason = target.skipReason.isEmpty() ? QStringLiteral("empty_host") : target.skipReason;
+    } else if (!parsedHost.setAddress(target.host)) {
+        skipReason = QStringLiteral("invalid_host_address");
+    } else if (!LanPolicy::isPermittedConnectionTarget(parsedHost)) {
+        skipReason = QStringLiteral("lan_policy_blocked");
+    } else if (target.httpsPort == 0) {
+        skipReason = QStringLiteral("invalid_https_port");
+    } else if (target.serverCert.isNull()) {
+        skipReason = QStringLiteral("missing_server_cert");
+    } else if (target.clientCert.isNull() || target.clientKey.isNull()) {
+        skipReason = QStringLiteral("missing_client_identity");
+    } else {
+        url.setScheme(QStringLiteral("https"));
+        url.setHost(parsedHost.toString());
+        url.setPort(target.httpsPort);
+        url.setPath(QStringLiteral("/sds/v1/metrics"));
+        if (!url.isValid()) {
+            skipReason = QStringLiteral("invalid_url");
+        }
     }
 
-    QUrl url;
-    url.setScheme(QStringLiteral("https"));
-    url.setHost(parsedHost.toString());
-    url.setPort(target.httpsPort);
-    url.setPath(QStringLiteral("/sds/v1/metrics"));
-    if (!url.isValid()) {
+    if (!skipReason.isEmpty()) {
+        const QString skipKey = QStringLiteral("skip:") + skipReason;
+        if (it->hostMetricsLastErrorKey != skipKey) {
+            it->hostMetricsLastErrorKey = skipKey;
+            qWarning() << "Skipping host metrics poll for" << it->computerName << "reason:" << skipReason;
+        }
+        if (!watchdogCountedThisTick) {
+            ++it->hostMetricsConsecutiveFailures;
+            if (it->hostMetricsConsecutiveFailures >= 3 && it->hasHostMetrics) {
+                it->hasHostMetrics = false;
+                it->hostCpuPercent = -1.0;
+                it->hostGpuPercent = -1.0;
+                it->hostRamBytes = -1;
+                it->hostVramBytes = -1;
+                ++m_MetricsRevision;
+                emit streamMetricsChanged();
+            }
+        }
         return;
     }
 
@@ -723,18 +925,23 @@ void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid)
     request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
     request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    request.setTransferTimeout(kHostMetricsTimeoutMs);
+    request.setTransferTimeout(m_HostMetricsTimeoutMs);
+    const int fallbackAbortMs = m_HostMetricsTimeoutMs + 1000;
+#else
+    const int fallbackAbortMs = m_HostMetricsTimeoutMs;
 #endif
 
     QNetworkReply* reply = m_Nam->get(request);
-#if QT_VERSION < QT_VERSION_CHECK(5, 15, 0)
-    QTimer::singleShot(kHostMetricsTimeoutMs, reply, [reply]() {
-        reply->abort();
+    const QPointer<QNetworkReply> guardedReply(reply);
+    QTimer::singleShot(fallbackAbortMs, reply, [guardedReply]() {
+        if (guardedReply && guardedReply->isRunning()) {
+            guardedReply->abort();
+        }
     });
-#endif
     reply->setReadBufferSize(kMaxHostMetricsBodyBytes + 1);
     CertPinning::enforce(reply, target.serverCert);
     it->hostMetricsReply = reply;
+    it->hostMetricsReplyStarted.start();
 
     connect(reply, &QNetworkReply::downloadProgress, this, [reply](qint64 bytesReceived, qint64 bytesTotal) {
         if (bytesReceived > kMaxHostMetricsBodyBytes || bytesTotal > kMaxHostMetricsBodyBytes) {
@@ -756,6 +963,7 @@ void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid)
             return;
         }
         streamIt->hostMetricsReply = nullptr;
+        streamIt->hostMetricsReplyStarted.invalidate();
 
         auto clearStaleHostMetrics = [this, &streamIt]() {
             if (streamIt->hasHostMetrics) {
@@ -766,6 +974,13 @@ void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid)
                 streamIt->hostVramBytes = -1;
                 ++m_MetricsRevision;
                 emit streamMetricsChanged();
+            }
+        };
+
+        auto logFailureOnce = [&streamIt](const QString& key, const QString& detail, bool alwaysLog = false) {
+            if (alwaysLog || streamIt->hostMetricsLastErrorKey != key) {
+                streamIt->hostMetricsLastErrorKey = key;
+                qWarning().noquote() << detail;
             }
         };
 
@@ -780,19 +995,42 @@ void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid)
         reply->deleteLater();
 
         if (rejected || hasRedirect || (httpStatus >= 300 && httpStatus < 400)) {
+            const QString key = rejected
+                    ? QStringLiteral("rejected")
+                    : QStringLiteral("redirect:") + QString::number(httpStatus);
+            logFailureOnce(key,
+                           QStringLiteral("Host metrics request rejected for %1 status: %2 err: %3")
+                               .arg(streamIt->computerName)
+                               .arg(httpStatus)
+                               .arg(static_cast<int>(netErr)),
+                           rejected);
             clearStaleHostMetrics();
             return;
         }
         if (httpStatus == 404) {
+            logFailureOnce(QStringLiteral("http:404"),
+                           QStringLiteral("Host metrics endpoint returned 404 for %1; disabling polling")
+                               .arg(streamIt->computerName),
+                           true);
             streamIt->hostMetricsUnsupported = true;
             clearStaleHostMetrics();
             return;
         }
         if (httpStatus == 401 || httpStatus == 403 || httpStatus == 409) {
+            logFailureOnce(QStringLiteral("denied:") + QString::number(httpStatus),
+                           QStringLiteral("Host metrics request denied for %1 status: %2 err: %3")
+                               .arg(streamIt->computerName)
+                               .arg(httpStatus)
+                               .arg(static_cast<int>(netErr)));
             clearStaleHostMetrics();
             return;
         }
         if (oversize || payload.size() > kMaxHostMetricsBodyBytes || netErr != QNetworkReply::NoError || httpStatus != 200) {
+            logFailureOnce(QStringLiteral("failed:%1:%2").arg(httpStatus).arg(static_cast<int>(netErr)),
+                           QStringLiteral("Host metrics request failed for %1 status: %2 err: %3")
+                               .arg(streamIt->computerName)
+                               .arg(httpStatus)
+                               .arg(static_cast<int>(netErr)));
             if (httpStatus != 429) {
                 ++streamIt->hostMetricsConsecutiveFailures;
                 if (streamIt->hostMetricsConsecutiveFailures >= 3) {
@@ -807,9 +1045,20 @@ void StreamSessionManager::pollHostMetricsForStream(const QString& computerUuid)
         qint64 ram = -1;
         qint64 vram = -1;
         if (!parseHostMetricsJson(payload, cpu, gpu, ram, vram)) {
+            logFailureOnce(QStringLiteral("invalid_json"),
+                           QStringLiteral("Host metrics response invalid JSON for %1")
+                               .arg(streamIt->computerName));
+            ++streamIt->hostMetricsConsecutiveFailures;
+            if (streamIt->hostMetricsConsecutiveFailures >= 3) {
+                clearStaleHostMetrics();
+            }
             return;
         }
 
+        if (!streamIt->hostMetricsLastErrorKey.isEmpty()) {
+            qInfo() << "Host metrics recovered for" << streamIt->computerName;
+            streamIt->hostMetricsLastErrorKey.clear();
+        }
         streamIt->hostMetricsConsecutiveFailures = 0;
         streamIt->hostCpuPercent = cpu;
         streamIt->hostGpuPercent = gpu;

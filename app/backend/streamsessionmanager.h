@@ -2,6 +2,7 @@
 
 #include "backend/processmetrics.h"
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
 #include <QPointer>
@@ -25,6 +26,7 @@ class StreamSessionManager : public QObject
 
     Q_PROPERTY(int activeStreamCount READ activeStreamCount NOTIFY activeStreamsChanged)
     Q_PROPERTY(QStringList activeComputerUuids READ activeComputerUuids NOTIFY activeStreamsChanged)
+    Q_PROPERTY(QStringList stoppingComputerUuids READ stoppingComputerUuids NOTIFY streamStoppingChanged)
     Q_PROPERTY(int metricsRevision READ metricsRevision NOTIFY streamMetricsChanged)
     Q_PROPERTY(QVariantMap totalClientMetrics READ totalClientMetrics NOTIFY streamMetricsChanged)
 
@@ -36,6 +38,7 @@ public:
         QSslCertificate serverCert;
         QSslCertificate clientCert;
         QSslKey clientKey;
+        QString skipReason;
     };
 
     explicit StreamSessionManager(QObject* parent = nullptr);
@@ -43,18 +46,26 @@ public:
 
     int activeStreamCount() const;
     QStringList activeComputerUuids() const;
+    QStringList stoppingComputerUuids() const;
     int metricsRevision() const;
     QVariantMap totalClientMetrics() const;
 
     Q_INVOKABLE void setComputerManager(QObject* computerManager);
     Q_INVOKABLE bool isComputerStreaming(const QString& computerUuid) const;
+    Q_INVOKABLE bool isComputerStopping(const QString& computerUuid) const;
     Q_INVOKABLE bool launchStream(const QString& computerUuid, const QString& computerName, const QString& appName);
-    Q_INVOKABLE bool stopStream(const QString& computerUuid);
+    Q_INVOKABLE bool focusStream(const QString& computerUuid);
+    Q_INVOKABLE bool stopStream(const QString& computerUuid, bool force = false);
     Q_INVOKABLE void stopAllStreams();
     Q_INVOKABLE QVariantMap streamMetrics(const QString& computerUuid) const;
 
     void setExecutableOverrideForTest(const QString& path, const QStringList& prefixArgs = QStringList());
     void setHostMetricsTargetForTest(const QString& computerUuid, const HostMetricsTarget& target);
+    void setStopKillEscalationMsForTest(int ms);
+    void setForceKillGraceMsForTest(int ms);
+    void setMetricsPollIntervalMsForTest(int ms);
+    void setHostMetricsTimeoutMsForTest(int ms);
+    void setHostMetricsWatchdogMsForTest(int ms);
     void pollMetricsNowForTest();
     bool isHostMetricsRequestInFlightForTest(const QString& computerUuid) const;
 
@@ -78,6 +89,7 @@ public:
 
 signals:
     void activeStreamsChanged();
+    void streamStoppingChanged();
     void streamMetricsChanged();
     void streamAlreadyRunning(const QString& computerName);
     void streamLaunchFailed(const QString& computerName, const QString& errorMessage);
@@ -93,6 +105,8 @@ private:
         QByteArray stdoutLineBuffer;
         bool discardingOversizedStdoutLine = false;
         bool stopping = false;
+        QElapsedTimer stoppingStarted;
+        QPointer<QTimer> stopKillTimer;
 
         ProcessMetrics::SampleState localState;
         double clientCpuPercent = -1.0;
@@ -106,8 +120,10 @@ private:
         qint64 hostVramBytes = -1;
         bool hasHostMetrics = false;
         bool hostMetricsUnsupported = false;
+        QString hostMetricsLastErrorKey;
         int hostMetricsConsecutiveFailures = 0;
         QPointer<QNetworkReply> hostMetricsReply;
+        QElapsedTimer hostMetricsReplyStarted;
     };
 
     void handleProcessReadyReadStdOut(const QString& computerUuid, QProcess* process);
@@ -117,9 +133,11 @@ private:
 
     void updateMetricsTimerState();
     void pollAllStreamMetrics();
-    void pollHostMetricsForStream(const QString& computerUuid);
+    void pollHostMetricsForStream(const QString& computerUuid, bool watchdogCountedThisTick = false);
     HostMetricsTarget resolveHostMetricsTarget(const QString& computerUuid) const;
     void cancelHostMetricsReply(ActiveStream& stream);
+    void cancelStopKillTimer(ActiveStream& stream);
+    void stopStreamInternal(ActiveStream& stream, bool force = false);
 
     QHash<QString, ActiveStream> m_Streams;
     QHash<QString, HostMetricsTarget> m_TestHostTargets;
@@ -127,6 +145,10 @@ private:
     QNetworkAccessManager* m_Nam = nullptr;
     QTimer* m_MetricsTimer = nullptr;
     int m_MetricsRevision = 0;
+    int m_StopKillEscalationMs = 10000;
+    int m_ForceKillGraceMs = 1500;
+    int m_HostMetricsTimeoutMs = 3000;
+    int m_HostMetricsWatchdogMs = 5000;
 
     QString m_ExecutableOverride;
     QStringList m_PrefixArgsOverride;

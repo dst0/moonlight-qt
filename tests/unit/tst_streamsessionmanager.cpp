@@ -4,6 +4,7 @@
 #include "backend/processmetrics.h"
 #include "backend/streamsessionmanager.h"
 #include "backend/streamwindowlaunch.h"
+#include "streaming/sessionquitfilter.h"
 #include "startuphardening.h"
 #include "testcerts.h"
 #include "tests.h"
@@ -19,6 +20,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QCloseEvent>
 #include <QRegularExpression>
 #include <QSignalSpy>
 #include <QSslEllipticCurve>
@@ -27,6 +29,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QThread>
+#include <QWindow>
 
 #include <memory>
 
@@ -85,7 +88,10 @@ public:
     quint16 port() const { return m_Server.serverPort(); }
 
     bool listening = false;
+    int acceptedConnections = 0;
     int requestCount = 0;
+    int stallFirstRequests = 0;
+    bool keepAlive = false;
     QString lastRequestLine;
     bool clientCertMatched = false;
 
@@ -93,6 +99,7 @@ private slots:
     void acceptPending()
     {
         while (QTcpSocket* socket = m_Server.nextPendingConnection()) {
+            acceptedConnections++;
             auto* sslSock = qobject_cast<QSslSocket*>(socket);
             auto connBuf = std::make_shared<QByteArray>();
             connect(socket, &QTcpSocket::readyRead, this, [this, socket, sslSock, connBuf]() {
@@ -107,6 +114,9 @@ private slots:
                     }
                     connBuf->clear();
                     requestCount++;
+                    if (requestCount <= stallFirstRequests) {
+                        return;
+                    }
                     QByteArray statusText = QByteArrayLiteral("200 OK");
                     if (m_ResponseStatus == 404) {
                         statusText = QByteArrayLiteral("404 Not Found");
@@ -120,9 +130,12 @@ private slots:
                             "\r\nCache-Control: no-store" +
                             m_ExtraHeaders +
                             "\r\nContent-Length: " + QByteArray::number(m_ResponseBody.size()) +
-                            "\r\nConnection: close\r\n\r\n" + m_ResponseBody;
+                            (keepAlive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n") +
+                            m_ResponseBody;
                     socket->write(resp);
-                    socket->disconnectFromHost();
+                    if (!keepAlive) {
+                        socket->disconnectFromHost();
+                    }
                 }
             });
             connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
@@ -189,6 +202,19 @@ public:
 private:
     QTcpServer m_Server;
     QList<QTcpSocket*> m_Sockets;
+};
+
+class MockComputerManager : public QObject
+{
+    Q_OBJECT
+
+public:
+    QVariantMap nextTarget;
+
+    Q_INVOKABLE QVariantMap sdsMetricsTarget(const QString&)
+    {
+        return nextTarget;
+    }
 };
 
 // Lines "<key>=<value>" written by runStreamWindowProbe()
@@ -878,6 +904,416 @@ private slots:
             QVERIFY2(!NvComputer::isValidUuid(bad), qPrintable(bad));
         }
     }
+
+    void stalledHostMetricsReplyIsAbortedAndRecovers()
+    {
+        const TestCert hostA = TestCerts::makeSelfSigned("sds-host-stall");
+        const TestCert hostB = TestCerts::makeSelfSigned("sds-host-healthy");
+        const TestCert clientId = TestCerts::makeSelfSigned("sds-client-stall");
+        QVERIFY(!hostA.cert().isNull() && !hostB.cert().isNull() && !clientId.cert().isNull());
+
+        MetricsTlsServer serverA(
+            hostA,
+            clientId.cert(),
+            200,
+            R"({"cpu_percent":12.5,"gpu_percent":4.0,"ram_bytes":67108864,"vram_bytes":16777216})",
+            MetricsTlsServer::PqGroup);
+        serverA.stallFirstRequests = 1;
+        QVERIFY(serverA.listening);
+
+        MetricsTlsServer serverB(
+            hostB,
+            clientId.cert(),
+            200,
+            R"({"cpu_percent":44.0,"gpu_percent":9.5,"ram_bytes":134217728,"vram_bytes":33554432})",
+            MetricsTlsServer::PqGroup);
+        serverB.keepAlive = true;
+        QVERIFY(serverB.listening);
+
+        StreamSessionManager manager;
+        manager.setMetricsPollIntervalMsForTest(60000);
+        manager.setHostMetricsTimeoutMsForTest(60000);
+        manager.setHostMetricsWatchdogMsForTest(250);
+
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+        configureTestLaunchCommand(manager, QStringLiteral("exec sleep 30"), readyDir.path());
+
+        const QString uuidStall = QStringLiteral("uuid-watchdog-stall");
+        const QString uuidHealthy = QStringLiteral("uuid-watchdog-healthy");
+
+        auto makeTarget = [&clientId](quint16 port, const QSslCertificate& serverCert) {
+            StreamSessionManager::HostMetricsTarget t;
+            t.host = QStringLiteral("127.0.0.1");
+            t.httpsPort = port;
+            t.serverCert = serverCert;
+            t.clientCert = clientId.cert();
+            t.clientKey = clientId.key();
+            return t;
+        };
+        manager.setHostMetricsTargetForTest(uuidStall, makeTarget(serverA.port(), hostA.cert()));
+        manager.setHostMetricsTargetForTest(uuidHealthy, makeTarget(serverB.port(), hostB.cert()));
+
+        QVERIFY(manager.launchStream(uuidStall, QStringLiteral("Watchdog PC"), QStringLiteral("Desktop")));
+        QVERIFY(manager.launchStream(uuidHealthy, QStringLiteral("Healthy PC"), QStringLiteral("Desktop")));
+
+        // First poll: serverB finishes over one pooled connection; serverA stalls.
+        manager.pollMetricsNowForTest();
+        QTRY_COMPARE_WITH_TIMEOUT(serverA.requestCount, 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(manager.streamMetrics(uuidHealthy).value(QStringLiteral("hasHostMetrics")).toBool(), 5000);
+        QCOMPARE(serverB.requestCount, 1);
+        QCOMPARE(serverB.acceptedConnections, 1);
+        QVERIFY(manager.isHostMetricsRequestInFlightForTest(uuidStall));
+        QVERIFY(!manager.streamMetrics(uuidStall).value(QStringLiteral("hasHostMetrics")).toBool());
+
+        // Second poll past watchdog: serverA aborts and recovers; serverB reuses its pooled TLS socket.
+        QTest::qWait(350);
+        manager.pollMetricsNowForTest();
+
+        QTRY_VERIFY_WITH_TIMEOUT(!manager.isHostMetricsRequestInFlightForTest(uuidStall), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(manager.streamMetrics(uuidStall).value(QStringLiteral("hasHostMetrics")).toBool(), 5000);
+        QCOMPARE(manager.streamMetrics(uuidStall).value(QStringLiteral("hostCpu")).toDouble(), 12.5);
+        QCOMPARE(serverA.requestCount, 2);
+
+        QTRY_COMPARE_WITH_TIMEOUT(serverB.requestCount, 2, 5000);
+        QCOMPARE(serverB.acceptedConnections, 1);
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+    }
+
+    void hostMetricsLogsSkipReasonsAndClearsStaleMetrics()
+    {
+        static QStringList* capturedLogs = nullptr;
+        static QtMessageHandler prevHandler = nullptr;
+        QStringList logs;
+        struct HandlerGuard {
+            explicit HandlerGuard(QStringList* out)
+            {
+                capturedLogs = out;
+                prevHandler = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext& ctx, const QString& msg) {
+                    if (capturedLogs && (type == QtWarningMsg || type == QtInfoMsg)) {
+                        capturedLogs->append(msg);
+                    }
+                    if (prevHandler) {
+                        prevHandler(type, ctx, msg);
+                    }
+                });
+            }
+            ~HandlerGuard()
+            {
+                qInstallMessageHandler(prevHandler);
+                capturedLogs = nullptr;
+                prevHandler = nullptr;
+            }
+        } guard(&logs);
+
+        const TestCert host = TestCerts::makeSelfSigned("sds-host-skip");
+        const TestCert clientId = TestCerts::makeSelfSigned("sds-client-skip");
+        QVERIFY(!host.cert().isNull() && !clientId.cert().isNull());
+
+        MetricsTlsServer server(
+            host,
+            clientId.cert(),
+            200,
+            R"({"cpu_percent":21.0,"gpu_percent":7.0,"ram_bytes":33554432,"vram_bytes":8388608})",
+            MetricsTlsServer::PqGroup);
+        QVERIFY(server.listening);
+
+        StreamSessionManager manager;
+        manager.setMetricsPollIntervalMsForTest(60000);
+        MockComputerManager mockCm;
+        manager.setComputerManager(&mockCm);
+
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+        configureTestLaunchCommand(manager, QStringLiteral("exec sleep 30"), readyDir.path());
+
+        const QString uuid = QStringLiteral("uuid-skip-logs");
+        StreamSessionManager::HostMetricsTarget validTarget;
+        validTarget.host = QStringLiteral("127.0.0.1");
+        validTarget.httpsPort = server.port();
+        validTarget.serverCert = host.cert();
+        validTarget.clientCert = clientId.cert();
+        validTarget.clientKey = clientId.key();
+        manager.setHostMetricsTargetForTest(uuid, validTarget);
+
+        QVERIFY(manager.launchStream(uuid, QStringLiteral("SkipLog PC"), QStringLiteral("Desktop")));
+
+        // Seed valid host metrics
+        manager.pollMetricsNowForTest();
+        QTRY_VERIFY_WITH_TIMEOUT(manager.streamMetrics(uuid).value(QStringLiteral("hasHostMetrics")).toBool(), 5000);
+
+        // Remove test override so manager queries mockCm.sdsMetricsTarget()
+        StreamSessionManager::HostMetricsTarget emptyTarget;
+        manager.setHostMetricsTargetForTest(uuid, emptyTarget);
+        mockCm.nextTarget = QVariantMap{ { QStringLiteral("skipReason"), QStringLiteral("offline") } };
+        logs.clear();
+
+        // 3 consecutive skips with same reason: logged once, stale metrics cleared on 3rd skip
+        manager.pollMetricsNowForTest();
+        manager.pollMetricsNowForTest();
+        QVERIFY(manager.streamMetrics(uuid).value(QStringLiteral("hasHostMetrics")).toBool());
+        manager.pollMetricsNowForTest();
+        QVERIFY(!manager.streamMetrics(uuid).value(QStringLiteral("hasHostMetrics")).toBool());
+
+        int offlineWarnings = 0;
+        for (const QString& line : logs) {
+            if (line.contains(QStringLiteral("Skipping host metrics poll")) && line.contains(QStringLiteral("offline"))) {
+                offlineWarnings++;
+            }
+        }
+        QCOMPARE(offlineWarnings, 1);
+
+        // Transitioning to a new skip reason logs once for the new reason
+        mockCm.nextTarget = QVariantMap{ { QStringLiteral("skipReason"), QStringLiteral("not_paired") } };
+        manager.pollMetricsNowForTest();
+        int notPairedWarnings = 0;
+        for (const QString& line : logs) {
+            if (line.contains(QStringLiteral("Skipping host metrics poll")) && line.contains(QStringLiteral("not_paired"))) {
+                notPairedWarnings++;
+            }
+        }
+        QCOMPARE(notPairedWarnings, 1);
+
+        // Recovery logs once and restores hasHostMetrics
+        manager.setHostMetricsTargetForTest(uuid, validTarget);
+        manager.pollMetricsNowForTest();
+        QTRY_VERIFY_WITH_TIMEOUT(manager.streamMetrics(uuid).value(QStringLiteral("hasHostMetrics")).toBool(), 5000);
+        bool sawRecovered = false;
+        for (const QString& line : logs) {
+            if (line.contains(QStringLiteral("Host metrics recovered"))) {
+                sawRecovered = true;
+                break;
+            }
+        }
+        QVERIFY(sawRecovered);
+
+        // 3 consecutive invalid JSON replies also clear stale metrics
+        server.setResponse(200, QByteArrayLiteral("{not-json"));
+        for (int i = 0; i < 3; ++i) {
+            manager.pollMetricsNowForTest();
+            QTRY_VERIFY_WITH_TIMEOUT(!manager.isHostMetricsRequestInFlightForTest(uuid), 5000);
+        }
+        QVERIFY(!manager.streamMetrics(uuid).value(QStringLiteral("hasHostMetrics")).toBool());
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+    }
+
+    void stalledHostMetricsClearsStaleMetricsAfterThreeTimeouts()
+    {
+        const TestCert host = TestCerts::makeSelfSigned("sds-host-stall3");
+        const TestCert clientId = TestCerts::makeSelfSigned("sds-client-stall3");
+        QVERIFY(!host.cert().isNull() && !clientId.cert().isNull());
+
+        MetricsTlsServer server(
+            host,
+            clientId.cert(),
+            200,
+            R"({"cpu_percent":30.0,"gpu_percent":10.0,"ram_bytes":67108864,"vram_bytes":16777216})",
+            MetricsTlsServer::PqGroup);
+        QVERIFY(server.listening);
+
+        StreamSessionManager manager;
+        manager.setMetricsPollIntervalMsForTest(60000);
+        manager.setHostMetricsTimeoutMsForTest(60000);
+        manager.setHostMetricsWatchdogMsForTest(150);
+
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+        configureTestLaunchCommand(manager, QStringLiteral("exec sleep 30"), readyDir.path());
+
+        const QString uuid = QStringLiteral("uuid-watchdog-3stalls");
+        StreamSessionManager::HostMetricsTarget target;
+        target.host = QStringLiteral("127.0.0.1");
+        target.httpsPort = server.port();
+        target.serverCert = host.cert();
+        target.clientCert = clientId.cert();
+        target.clientKey = clientId.key();
+        manager.setHostMetricsTargetForTest(uuid, target);
+
+        QVERIFY(manager.launchStream(uuid, QStringLiteral("StallClear PC"), QStringLiteral("Desktop")));
+
+        // Seed valid host metrics first
+        manager.pollMetricsNowForTest();
+        QTRY_VERIFY_WITH_TIMEOUT(manager.streamMetrics(uuid).value(QStringLiteral("hasHostMetrics")).toBool(), 5000);
+
+        // Next 3 requests stall permanently
+        server.stallFirstRequests = 100;
+        for (int i = 0; i < 3; ++i) {
+            const int expectedReq = server.requestCount + 1;
+            manager.pollMetricsNowForTest();
+            QTRY_COMPARE_WITH_TIMEOUT(server.requestCount, expectedReq, 5000);
+            QTest::qWait(200);
+        }
+        // 3rd stall trips watchdog and clears stale host metrics
+        manager.pollMetricsNowForTest();
+        QVERIFY(!manager.streamMetrics(uuid).value(QStringLiteral("hasHostMetrics")).toBool());
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+    }
+
+    void sessionQuitFilterInterceptsQuitAndCloseEvents()
+    {
+        int triggerCount = 0;
+        {
+            QWindow dummyWindow;
+            SessionQuitFilter filter(QCoreApplication::instance(), &dummyWindow, [&triggerCount]() {
+                triggerCount++;
+            });
+
+            QEvent quitEv1(QEvent::Quit);
+            quitEv1.accept();
+            QCoreApplication::sendEvent(QCoreApplication::instance(), &quitEv1);
+            QCOMPARE(triggerCount, 1);
+            QVERIFY(!quitEv1.isAccepted());
+
+            // Second Quit event is ignored too, without re-triggering the callback
+            QEvent quitEv2(QEvent::Quit);
+            quitEv2.accept();
+            QCoreApplication::sendEvent(QCoreApplication::instance(), &quitEv2);
+            QCOMPARE(triggerCount, 1);
+            QVERIFY(!quitEv2.isAccepted());
+
+            // Unrelated events pass through untouched
+            QEvent userEv(QEvent::User);
+            userEv.accept();
+            QCoreApplication::sendEvent(QCoreApplication::instance(), &userEv);
+            QVERIFY(userEv.isAccepted());
+        }
+
+        // QCloseEvent on the QWindow triggers once and clears cleanly when destroyed
+        int closeCount = 0;
+        QWindow win;
+        {
+            SessionQuitFilter filter(QCoreApplication::instance(), &win, [&closeCount]() {
+                closeCount++;
+            });
+            QCloseEvent closeEv;
+            closeEv.accept();
+            QCoreApplication::sendEvent(&win, &closeEv);
+            QCOMPARE(closeCount, 1);
+            QVERIFY(!closeEv.isAccepted());
+        }
+
+        QCloseEvent afterDestroy;
+        afterDestroy.accept();
+        QCoreApplication::sendEvent(&win, &afterDestroy);
+        QCOMPARE(closeCount, 1);
+        QVERIFY(afterDestroy.isAccepted());
+    }
+
+#ifndef Q_OS_WIN
+    void stopStreamEscalatesToKillForTermIgnoringChild()
+    {
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+        StreamSessionManager manager;
+
+        // Part A: automatic timer escalation to SIGKILL after SIGTERM is demonstrably ignored
+        const QString readyA = readyDir.path() + QStringLiteral("/auto.ready");
+        const QString tmpA = readyDir.path() + QStringLiteral("/auto.tmp");
+        configureTestLaunchCommand(
+            manager,
+            QStringLiteral("trap '' TERM; printf ok > '%1' && mv '%1' '%2'; exec sleep 30").arg(tmpA, readyA));
+        manager.setStopKillEscalationMsForTest(900);
+
+        const QString uuidAuto = QStringLiteral("uuid-kill-auto");
+        QSignalSpy stoppingSpy(&manager, &StreamSessionManager::streamStoppingChanged);
+        QVERIFY(manager.launchStream(uuidAuto, QStringLiteral("TermIgnoreAuto"), QStringLiteral("Desktop")));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyA), 5000);
+
+        QVERIFY(manager.stopStream(uuidAuto));
+        QVERIFY(manager.isComputerStopping(uuidAuto));
+        QVERIFY(manager.stoppingComputerUuids().contains(uuidAuto));
+        QCOMPARE(stoppingSpy.count(), 1);
+
+        // Child ignores SIGTERM so it stays alive until escalation timer fires
+        QTest::qWait(150);
+        QCOMPARE(manager.activeStreamCount(), 1);
+
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+        QVERIFY(!manager.isComputerStopping(uuidAuto));
+        QVERIFY(!manager.stoppingComputerUuids().contains(uuidAuto));
+
+        // Part B: rapid duplicate stop within grace window is debounced; explicit force=true bypasses grace
+        const QString readyB = readyDir.path() + QStringLiteral("/second.ready");
+        const QString tmpB = readyDir.path() + QStringLiteral("/second.tmp");
+        configureTestLaunchCommand(
+            manager,
+            QStringLiteral("trap '' TERM; printf ok > '%1' && mv '%1' '%2'; exec sleep 30").arg(tmpB, readyB));
+        manager.setStopKillEscalationMsForTest(60000);
+        manager.setForceKillGraceMsForTest(1200);
+
+        const QString uuidSecond = QStringLiteral("uuid-kill-second");
+        QVERIFY(manager.launchStream(uuidSecond, QStringLiteral("TermIgnoreSecond"), QStringLiteral("Desktop")));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyB), 5000);
+
+        QVERIFY(manager.stopStream(uuidSecond));
+        QTest::qWait(50);
+        // Within grace window: must NOT SIGKILL
+        QVERIFY(manager.stopStream(uuidSecond));
+        QTest::qWait(150);
+        QCOMPARE(manager.activeStreamCount(), 1);
+
+        // Explicit user confirmation (force=true) force-kills immediately even inside grace window
+        QVERIFY(manager.stopStream(uuidSecond, true));
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 3000);
+
+        // Part C: second stopStream(uuid, false) after grace window expires force-kills
+        const QString readyC = readyDir.path() + QStringLiteral("/third.ready");
+        const QString tmpC = readyDir.path() + QStringLiteral("/third.tmp");
+        configureTestLaunchCommand(
+            manager,
+            QStringLiteral("trap '' TERM; printf ok > '%1' && mv '%1' '%2'; exec sleep 30").arg(tmpC, readyC));
+        manager.setForceKillGraceMsForTest(250);
+
+        const QString uuidThird = QStringLiteral("uuid-kill-third");
+        QVERIFY(manager.launchStream(uuidThird, QStringLiteral("TermIgnoreThird"), QStringLiteral("Desktop")));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyC), 5000);
+
+        QVERIFY(manager.stopStream(uuidThird));
+        QTest::qWait(350);
+        QVERIFY(manager.stopStream(uuidThird));
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 3000);
+    }
+
+    void focusStreamWritesControlCommandAndRejectsStoppingOrUnknown()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString outFile = dir.path() + QStringLiteral("/focus.out");
+        const QString tmpFile = dir.path() + QStringLiteral("/focus.tmp");
+
+        StreamSessionManager manager;
+        manager.setStopKillEscalationMsForTest(200);
+        configureTestLaunchCommand(
+            manager,
+            QStringLiteral("trap '' TERM; IFS= read -r line; printf '%s' \"$line\" > '%1' && mv '%1' '%2'; exec sleep 30")
+                .arg(tmpFile, outFile));
+
+        QVERIFY(!manager.focusStream(QString()));
+        QVERIFY(!manager.focusStream(QStringLiteral("unknown-uuid")));
+
+        const QString uuid = QStringLiteral("uuid-focus-pipe");
+        QVERIFY(manager.launchStream(uuid, QStringLiteral("Focus PC"), QStringLiteral("Desktop")));
+        QVERIFY(manager.focusStream(uuid));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(outFile), 5000);
+
+        QFile f(outFile);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArrayLiteral("FOCUS"));
+
+        // While stopping, focusStream must reject
+        QVERIFY(manager.stopStream(uuid));
+        QVERIFY(manager.isComputerStopping(uuid));
+        QVERIFY(!manager.focusStream(uuid));
+
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+    }
+#endif
 };
 
 namespace {
