@@ -58,8 +58,12 @@ void TestSanitizer::table_data()
     QTest::newRow("reserved superscript") << (QStringLiteral("COM") + QChar(0x00B9)) << (QStringLiteral("_COM") + QChar(0x00B9));
     QTest::newRow("reserved with space") << QStringLiteral("Aux .h") << QStringLiteral("_Aux .h");
     QTest::newRow("reserved CONIN$") << QStringLiteral("CONIN$") << QStringLiteral("_CONIN$");
+    QTest::newRow("reserved conin$.txt") << QStringLiteral("conin$.txt") << QStringLiteral("_conin$.txt");
     QTest::newRow("reserved conout$.txt") << QStringLiteral("conout$.txt") << QStringLiteral("_conout$.txt");
+    QTest::newRow("reserved CONOUT$") << QStringLiteral("CONOUT$") << QStringLiteral("_CONOUT$");
+    QTest::newRow("reserved conout$ .log") << QStringLiteral("conout$ .log") << QStringLiteral("_conout$ .log");
     QTest::newRow("reserved CLOCK$ with space") << QStringLiteral("CLOCK$ .log") << QStringLiteral("_CLOCK$ .log");
+    QTest::newRow("not reserved CONIN$X") << QStringLiteral("CONIN$X") << QStringLiteral("CONIN$X");
     QTest::newRow("not reserved CONIN") << QStringLiteral("CONIN.txt") << QStringLiteral("CONIN.txt");
     QTest::newRow("not reserved COM10") << QStringLiteral("COM10") << QStringLiteral("COM10");
     QTest::newRow("not reserved CONSOLE") << QStringLiteral("CONSOLE.txt") << QStringLiteral("CONSOLE.txt");
@@ -148,6 +152,7 @@ void TestSanitizer::overlong()
     for (const QString& reserved : {
              QStringLiteral("CON") + QString(195, QLatin1Char(' ')) + QStringLiteral("x.txt"),
              QStringLiteral("CON") + QString(197, QLatin1Char(' ')) + QStringLiteral("a"),
+             QStringLiteral("CONIN$") + QString(195, QLatin1Char(' ')) + QStringLiteral("x.txt"),
              QStringLiteral("lpt1") + QString(194, QLatin1Char(' ')) + QStringLiteral("z.log"),
              QStringLiteral("aux") + QString(200, QLatin1Char('.')) + QStringLiteral("c"),
          }) {

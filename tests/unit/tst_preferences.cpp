@@ -62,6 +62,7 @@ private slots:
         QVERIFY(!prefs->effectiveRevertHostResolution());
         QVERIFY(prefs->hostAdapterOverrides.isEmpty());
         QVERIFY(prefs->hostCaptureAdapterOverrides.isEmpty());
+        QVERIFY(prefs->hostDisplayBackendOverrides.isEmpty());
         QCOMPARE(StreamingPreferences::hostEncoderQueryValue(StreamingPreferences::HEC_AUTO), QStringLiteral("auto"));
         QCOMPARE(StreamingPreferences::hostEncoderQueryValue(StreamingPreferences::HEC_HARDWARE_VAAPI), QStringLiteral("vaapi"));
         QCOMPARE(StreamingPreferences::hostEncoderQueryValue(StreamingPreferences::HEC_HARDWARE_VULKAN), QStringLiteral("vulkan"));
@@ -96,6 +97,9 @@ private slots:
         prefs->setHostDisplayBackendOverride(QStringLiteral("fp_host_a"), QStringLiteral("invalid-backend"));
         QCOMPARE(displayBackendSpy.count(), 3);
         QCOMPARE(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_a")), QString());
+        prefs->setHostDisplayBackendOverride(QStringLiteral("fp_host_a"), QStringLiteral("wayland"));
+        QCOMPARE(displayBackendSpy.count(), 4);
+        QCOMPARE(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_a")), QStringLiteral("wayland"));
 
         prefs->hostEncoderConfig = StreamingPreferences::HEC_SOFTWARE;
         prefs->matchHostResolution = true;
@@ -114,6 +118,7 @@ private slots:
         QVERIFY(!prefs->revertHostResolution);
         QCOMPARE(prefs->hostAdapterOverride(QStringLiteral("fp_host_a")), QStringLiteral("/dev/dri/by-path/pci-0000:01:00.0-render"));
         QCOMPARE(prefs->hostCaptureAdapterOverride(QStringLiteral("fp_host_a")), QStringLiteral("/dev/dri/by-path/pci-0000:02:00.0-render"));
+        QCOMPARE(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_a")), QStringLiteral("wayland"));
 
         // Clear adapter override with whitespace -> removed cleanly
         prefs->setHostAdapterOverride(QStringLiteral("fp_host_a"), QStringLiteral("   "));
@@ -125,6 +130,10 @@ private slots:
         prefs->setHostCaptureAdapterOverride(QStringLiteral("fp_host_a"), QStringLiteral("   "));
         QCOMPARE(captureAdapterSpy.count(), 2);
         QVERIFY(prefs->hostCaptureAdapterOverride(QStringLiteral("fp_host_a")).isEmpty());
+
+        prefs->setHostDisplayBackendOverride(QStringLiteral("fp_host_a"), QString());
+        QCOMPARE(displayBackendSpy.count(), 5);
+        QVERIFY(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_a")).isEmpty());
 
         // Out-of-range host encoder enum in persisted settings clamps safely to HEC_AUTO
         {
@@ -233,6 +242,7 @@ private slots:
         prefs->setHostEncoderForHost(QStringLiteral("fp_host_a"), StreamingPreferences::HEC_SOFTWARE);
         prefs->setHostAdapterOverride(QStringLiteral("fp_host_a"), QStringLiteral("/dev/dri/renderD128"));
         prefs->setHostCaptureAdapterOverride(QStringLiteral("fp_host_a"), QStringLiteral("/dev/dri/renderD129"));
+        prefs->setHostDisplayBackendOverride(QStringLiteral("fp_host_a"), QStringLiteral("x11"));
         prefs->setAdaptiveRefinementForHost(QStringLiteral("fp_host_a"), true);
         prefs->setMatchHostResolutionOverride(QStringLiteral("fp_host_a"), 1);
         prefs->setRevertHostResolutionOverride(QStringLiteral("fp_host_a"), 1);
@@ -241,10 +251,13 @@ private slots:
         prefs->setPlayAudioOnHostOverride(QStringLiteral("fp_host_a"), 1);
 
         prefs->setHostEncoderForHost(QStringLiteral("fp_host_b"), StreamingPreferences::HEC_HARDWARE_VULKAN);
+        prefs->setHostDisplayBackendOverride(QStringLiteral("fp_host_b"), QStringLiteral("wayland"));
         prefs->setAdaptiveRefinementForHost(QStringLiteral("fp_host_b"), true);
         prefs->setMatchHostResolutionOverride(QStringLiteral("fp_host_b"), 1);
 
+        const int displayBackendSpyBeforeClear = displayBackendSpy.count();
         QVERIFY(prefs->clearHostOverrides(QStringLiteral("fp_host_a")));
+        QCOMPARE(displayBackendSpy.count(), displayBackendSpyBeforeClear + 1);
         QVERIFY(!prefs->clearHostOverrides(QStringLiteral("fp_host_a")));
         prefs->save();
         prefs->reload();
@@ -252,6 +265,7 @@ private slots:
         QCOMPARE(prefs->hostEncoderForHost(QStringLiteral("fp_host_a")), StreamingPreferences::HEC_AUTO);
         QVERIFY(prefs->hostAdapterOverride(QStringLiteral("fp_host_a")).isEmpty());
         QVERIFY(prefs->hostCaptureAdapterOverride(QStringLiteral("fp_host_a")).isEmpty());
+        QVERIFY(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_a")).isEmpty());
         QVERIFY(!prefs->adaptiveRefinementForHost(QStringLiteral("fp_host_a")));
         QCOMPARE(prefs->matchHostResolutionOverrideState(QStringLiteral("fp_host_a")), -1);
         QCOMPARE(prefs->revertHostResolutionOverrideState(QStringLiteral("fp_host_a")), -1);
@@ -260,8 +274,20 @@ private slots:
         QCOMPARE(prefs->playAudioOnHostOverrideState(QStringLiteral("fp_host_a")), -1);
 
         QCOMPARE(prefs->hostEncoderForHost(QStringLiteral("fp_host_b")), StreamingPreferences::HEC_HARDWARE_VULKAN);
+        QCOMPARE(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_b")), QStringLiteral("wayland"));
         QVERIFY(prefs->adaptiveRefinementForHost(QStringLiteral("fp_host_b")));
         QCOMPARE(prefs->matchHostResolutionOverrideState(QStringLiteral("fp_host_b")), 1);
+
+        // clearHostOverrides returns true when hostDisplayBackendOverrides is the sole override
+        prefs->setHostDisplayBackendOverride(QStringLiteral("fp_host_only"), QStringLiteral("wayland"));
+        const int displayBackendSpyBeforeOnly = displayBackendSpy.count();
+        QVERIFY(prefs->clearHostOverrides(QStringLiteral("fp_host_only")));
+        QCOMPARE(displayBackendSpy.count(), displayBackendSpyBeforeOnly + 1);
+        QVERIFY(!prefs->clearHostOverrides(QStringLiteral("fp_host_only")));
+        prefs->save();
+        prefs->reload();
+        QVERIFY(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_only")).isEmpty());
+        QCOMPARE(prefs->hostDisplayBackendOverride(QStringLiteral("fp_host_b")), QStringLiteral("wayland"));
 
         // Adaptive refinement tolerance defaults to 4%, clamps 0..10, persists per host, and clears with clearHostOverrides
         QSignalSpy toleranceSpy(prefs, &StreamingPreferences::hostAdaptiveRefinementToleranceChanged);

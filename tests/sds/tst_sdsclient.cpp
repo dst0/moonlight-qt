@@ -159,6 +159,9 @@ private slots:
     void lazyFetchNeedsFileHashAndFreeSpace();
     void inFlightTransfersShareTheFreeSpaceFloor();
     void unifiedDropsMultiFileAndFallback();
+    void dropQueueDrainsAfterLazyClipboardPull();
+    void sendBatchCompleteStaleIdDoesNotDestroyActiveBatch();
+    void sendBatchNextChunkRejectsInvalid200Offset();
     void tileRefinementLongPollOverPinnedMtls();
 
 private:
@@ -1619,6 +1622,307 @@ void TestSdsClient::unifiedDropsMultiFileAndFallback()
         return ev.type == ClientEvent::TransferFinished && ev.upload && ev.ok &&
                ev.message == QLatin1String("Saved note.txt to ~/Downloads/Moonlight");
     }));
+}
+
+void TestSdsClient::dropQueueDrainsAfterLazyClipboardPull()
+{
+    m_Host->config(obj({ { QStringLiteral("limits"), obj({ { QStringLiteral("chunk_max"), 1024 } }) },
+                         { QStringLiteral("drop_delivered"), QStringLiteral("xdnd") } }));
+    startClient(true, 2, true, true);
+    QVERIFY(waitReady());
+
+    const QString root = QFileInfo(m_Tmp->path()).canonicalFilePath();
+    const QString clipPath = root + QStringLiteral("/clip.bin");
+    const QString dropPath1 = root + QStringLiteral("/queued1.txt");
+    const QString dropPath2 = root + QStringLiteral("/queued2.txt");
+    const QString dropPathA = root + QStringLiteral("/activeA.bin");
+    const QString dropPathB = root + QStringLiteral("/queuedB.txt");
+    const QByteArray clipData = SdsTest::randomBytes(1500);
+    QVERIFY(writeFile(clipPath, clipData));
+    QVERIFY(writeFile(dropPath1, QByteArray("drop-after-ok")));
+    QVERIFY(writeFile(dropPath2, QByteArray("drop-after-fail")));
+    QVERIFY(writeFile(dropPathA, SdsTest::randomBytes(1500)));
+    QVERIFY(writeFile(dropPathB, QByteArray("drop-after-preempt")));
+
+    // 1. Queued drop drains after lazy clipboard pull completes
+    LazyClipboardOffer okOffer;
+    okOffer.offerId = QStringLiteral("c_lazy_drain");
+    okOffer.kind = QStringLiteral("files");
+    okOffer.entries.append({QStringLiteral("e0"), QStringLiteral("clip.bin"), clipData.size(), clipPath});
+    m_Sds->publishLazyClipboardOffer(okOffer);
+    QVERIFY(QTest::qWaitFor([this]() {
+        return !m_Host->state().value(QStringLiteral("client_offers")).toArray().isEmpty();
+    }, 5000));
+
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("delay") },
+                        { QStringLiteral("method"), QStringLiteral("POST") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/clipboard-offer/c_lazy_drain/complete") },
+                        { QStringLiteral("ms"), 250 },
+                        { QStringLiteral("count"), 1 } }));
+    m_Sds->fulfillLazyClipboardPull(okOffer);
+    m_Sds->sendDroppedFiles(0.3, 0.7, {dropPath1});
+
+    QVERIFY(QTest::qWaitFor([this]() {
+        return m_Host->state().value(QStringLiteral("completed_offers")).toObject().contains(QStringLiteral("c_lazy_drain"));
+    }, 5000));
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::TransferFinished && ev.upload && ev.ok &&
+               ev.name == QLatin1String("queued1.txt");
+    }));
+    QCOMPARE(m_Host->state().value(QStringLiteral("completed_drops")).toArray().size(), 1);
+
+    // 2. Queued drop drains after lazy clipboard pull fails
+    m_Events.clear();
+    LazyClipboardOffer failOffer;
+    failOffer.offerId = QStringLiteral("c_lazy_fail");
+    failOffer.kind = QStringLiteral("files");
+    failOffer.entries.append({QStringLiteral("e0"), QStringLiteral("clip.bin"), clipData.size(), clipPath});
+    m_Sds->publishLazyClipboardOffer(failOffer);
+    QVERIFY(QTest::qWaitFor([this]() {
+        const QJsonArray offers = m_Host->state().value(QStringLiteral("client_offers")).toArray();
+        for (const QJsonValue& v : offers) {
+            if (v.toString() == QLatin1String("c_lazy_fail")) {
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("delay") },
+                        { QStringLiteral("method"), QStringLiteral("PUT") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/clipboard-offer/c_lazy_fail/entries/") },
+                        { QStringLiteral("ms"), 250 },
+                        { QStringLiteral("count"), 1 } }));
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("status") },
+                        { QStringLiteral("method"), QStringLiteral("POST") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/clipboard-offer/c_lazy_fail/complete") },
+                        { QStringLiteral("status"), 500 },
+                        { QStringLiteral("count"), 1 } }));
+    m_Sds->fulfillLazyClipboardPull(failOffer);
+    m_Sds->sendDroppedFiles(0.4, 0.6, {dropPath2});
+
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::TransferFinished && ev.upload && ev.ok &&
+               ev.name == QLatin1String("queued2.txt");
+    }));
+    QCOMPARE(m_Host->state().value(QStringLiteral("completed_drops")).toArray().size(), 2);
+
+    // 3. Active non-clipboard drop superseded by lazy clipboard pull fails cleanly and drains subsequent queued drops
+    m_Events.clear();
+    LazyClipboardOffer preemptOffer;
+    preemptOffer.offerId = QStringLiteral("c_lazy_preempt");
+    preemptOffer.kind = QStringLiteral("files");
+    preemptOffer.entries.append({QStringLiteral("e0"), QStringLiteral("clip.bin"), clipData.size(), clipPath});
+    m_Sds->publishLazyClipboardOffer(preemptOffer);
+    QVERIFY(QTest::qWaitFor([this]() {
+        const QJsonArray offers = m_Host->state().value(QStringLiteral("client_offers")).toArray();
+        for (const QJsonValue& v : offers) {
+            if (v.toString() == QLatin1String("c_lazy_preempt")) {
+                return true;
+            }
+        }
+        return false;
+    }, 5000));
+
+    const int dropsBefore = requests(QStringLiteral("POST"), QStringLiteral("/sds/v1/drops")).size();
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("delay") },
+                        { QStringLiteral("method"), QStringLiteral("PUT") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/drops/") },
+                        { QStringLiteral("ms"), 350 },
+                        { QStringLiteral("count"), 1 } }));
+    m_Sds->sendDroppedFiles(0.1, 0.2, {dropPathA});
+    QVERIFY(QTest::qWaitFor([this, dropsBefore]() {
+        return requests(QStringLiteral("POST"), QStringLiteral("/sds/v1/drops")).size() > dropsBefore;
+    }, 5000));
+    m_Sds->sendDroppedFiles(0.8, 0.9, {dropPathB});
+    m_Sds->fulfillLazyClipboardPull(preemptOffer);
+
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::TransferFinished && ev.upload && !ev.ok &&
+               ev.name == QLatin1String("activeA.bin");
+    }));
+    QVERIFY(QTest::qWaitFor([this]() {
+        return m_Host->state().value(QStringLiteral("completed_offers")).toObject().contains(QStringLiteral("c_lazy_preempt"));
+    }, 5000));
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::TransferFinished && ev.upload && ev.ok &&
+               ev.name == QLatin1String("queuedB.txt");
+    }));
+    QCOMPARE(m_Host->state().value(QStringLiteral("completed_drops")).toArray().size(), 3);
+}
+
+void TestSdsClient::sendBatchCompleteStaleIdDoesNotDestroyActiveBatch()
+{
+    m_Host->config(obj({ { QStringLiteral("limits"), obj({ { QStringLiteral("chunk_max"), 1024 } }) },
+                         { QStringLiteral("drop_delivered"), QStringLiteral("xdnd") } }));
+    startClient(true, 2, true, true);
+    QVERIFY(waitReady());
+
+    const QString root = QFileInfo(m_Tmp->path()).canonicalFilePath();
+    const QString clipPath = root + QStringLiteral("/stale_clip.bin");
+    const QString dropPath = root + QStringLiteral("/survivor.txt");
+    const QByteArray clipData = SdsTest::randomBytes(512);
+    const QByteArray dropData("surviving-drop-payload");
+    QVERIFY(writeFile(clipPath, clipData));
+    QVERIFY(writeFile(dropPath, dropData));
+
+    LazyClipboardOffer staleOffer;
+    staleOffer.offerId = QStringLiteral("c_lazy_stale");
+    staleOffer.kind = QStringLiteral("files");
+    staleOffer.entries.append({QStringLiteral("e0"), QStringLiteral("stale_clip.bin"), clipData.size(), clipPath});
+    m_Sds->publishLazyClipboardOffer(staleOffer);
+    QVERIFY(QTest::qWaitFor([this]() {
+        return !m_Host->state().value(QStringLiteral("client_offers")).toArray().isEmpty();
+    }, 5000));
+
+    // Delay the first /complete response and delay the subsequent drop PUT so the drop
+    // is active in m_BatchUpload when the stale /complete reply arrives.
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("delay") },
+                        { QStringLiteral("method"), QStringLiteral("POST") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/clipboard-offer/c_lazy_stale/complete") },
+                        { QStringLiteral("ms"), 400 },
+                        { QStringLiteral("count"), 1 } }));
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("delay") },
+                        { QStringLiteral("method"), QStringLiteral("PUT") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/drops/") },
+                        { QStringLiteral("ms"), 400 },
+                        { QStringLiteral("count"), 1 } }));
+
+    m_Sds->fulfillLazyClipboardPull(staleOffer);
+    QVERIFY(QTest::qWaitFor([this]() {
+        return requests(QStringLiteral("POST"), QStringLiteral("/sds/v1/clipboard-offer/c_lazy_stale/complete")).size() == 1;
+    }, 5000));
+
+    // Queue drop, then cancel the stale clipboard offer so the drop becomes the active m_BatchUpload
+    // while c_lazy_stale/complete is still in flight.
+    m_Sds->sendDroppedFiles(0.5, 0.5, {dropPath});
+    m_Sds->cancelLazyClipboardOffer(QStringLiteral("c_lazy_stale"));
+    QVERIFY(QTest::qWaitFor([this]() {
+        return requests(QStringLiteral("POST"), QStringLiteral("/sds/v1/drops")).size() == 1;
+    }, 5000));
+
+    QVERIFY(m_Events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::TransferFinished && ev.upload && ev.ok &&
+               ev.name == QLatin1String("survivor.txt");
+    }));
+    const QJsonArray completedDrops = m_Host->state().value(QStringLiteral("completed_drops")).toArray();
+    QCOMPARE(completedDrops.size(), 1);
+    const QString gotB64 = completedDrops[0].toObject().value(QStringLiteral("files")).toArray()[0].toObject()
+            .value(QStringLiteral("data_b64")).toString();
+    QCOMPARE(QByteArray::fromBase64(gotB64.toLatin1()), dropData);
+}
+
+void TestSdsClient::sendBatchNextChunkRejectsInvalid200Offset()
+{
+    QSslServer server;
+    QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();
+    sslCfg.setLocalCertificate(m_ServerA.cert);
+    sslCfg.setPrivateKey(m_ServerA.key);
+    sslCfg.setCaCertificates({m_Client.cert});
+    sslCfg.setPeerVerifyMode(QSslSocket::VerifyPeer);
+    server.setSslConfiguration(sslCfg);
+    QObject::connect(&server, &QSslServer::sslErrors, &server, [&](QSslSocket* sock, const QList<QSslError>& errors) {
+        for (const QSslError& e : errors) {
+            if (e.error() == QSslError::SelfSignedCertificate || e.error() == QSslError::SelfSignedCertificateInChain) {
+                continue;
+            }
+            return;
+        }
+        sock->ignoreSslErrors();
+    });
+
+    bool sawDelete = false;
+    QObject::connect(&server, &QSslServer::pendingConnectionAvailable, &server, [&]() {
+        while (QTcpSocket* rawSock = server.nextPendingConnection()) {
+            QObject::connect(rawSock, &QTcpSocket::readyRead, rawSock, [&, rawSock]() {
+                if (rawSock->property("replied").toBool()) {
+                    return;
+                }
+                QByteArray buf = rawSock->property("req").toByteArray() + rawSock->readAll();
+                const int hdrEnd = buf.indexOf("\r\n\r\n");
+                if (hdrEnd < 0) {
+                    rawSock->setProperty("req", buf);
+                    return;
+                }
+                const QByteArray hdrBlock = buf.left(hdrEnd);
+                int contentLen = 0;
+                for (const QByteArray& line : hdrBlock.split('\n')) {
+                    if (line.toLower().startsWith("content-length:")) {
+                        contentLen = line.mid(15).trimmed().toInt();
+                    }
+                }
+                if (buf.size() < hdrEnd + 4 + contentLen) {
+                    rawSock->setProperty("req", buf);
+                    return;
+                }
+                rawSock->setProperty("replied", true);
+                const QByteArray firstLine = hdrBlock.left(hdrBlock.indexOf("\r\n"));
+                const QList<QByteArray> parts = firstLine.split(' ');
+                const QByteArray method = parts.value(0);
+                const QByteArray path = parts.value(1);
+
+                auto writeJson = [rawSock](int status, const char* reason, const QByteArray& json) {
+                    const QByteArray resp = QByteArrayLiteral("HTTP/1.1 ") + QByteArray::number(status) + " " + reason +
+                            "\r\nContent-Type: application/json\r\nContent-Length: " +
+                            QByteArray::number(json.size()) + "\r\nConnection: close\r\n\r\n" + json;
+                    rawSock->write(resp);
+                    rawSock->disconnectFromHost();
+                };
+
+                if (method == "GET" && path == "/sds/v1/capabilities") {
+                    writeJson(200, "OK", QByteArrayLiteral(
+                                  "{\"version\":1,\"features\":[\"files\",\"xdnd_drop\"],"
+                                  "\"permissions\":[\"file_upload\"],"
+                                  "\"limits\":{\"clipboard_text_max\":1048576,\"clipboard_image_max\":16777216,"
+                                  "\"file_max\":10485760,\"chunk_max\":1024,\"uploads_max_concurrent\":2},"
+                                  "\"stream_active\":true}"));
+                } else if (method == "GET" && path.startsWith("/sds/v1/events")) {
+                    writeJson(200, "OK", QByteArrayLiteral("{\"events\":[],\"last_id\":0}"));
+                } else if (method == "POST" && path == "/sds/v1/drops") {
+                    writeJson(201, "Created", QByteArrayLiteral("{\"id\":\"drop_bad\",\"chunk_max\":1024}"));
+                } else if (method == "PUT" && path.startsWith("/sds/v1/drops/drop_bad")) {
+                    writeJson(200, "OK", QByteArrayLiteral("{\"offset\":999999}"));
+                } else if (method == "DELETE" && path == "/sds/v1/drops/drop_bad") {
+                    sawDelete = true;
+                    writeJson(200, "OK", QByteArrayLiteral("{\"cancelled\":true}"));
+                } else {
+                    writeJson(404, "Not Found", QByteArrayLiteral("{\"error\":\"not_found\"}"));
+                }
+            });
+            QObject::connect(rawSock, &QTcpSocket::disconnected, rawSock, &QObject::deleteLater);
+        }
+    });
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+
+    const QString root = QFileInfo(m_Tmp->path()).canonicalFilePath();
+    const QString dropPath = root + QStringLiteral("/bad_offset.txt");
+    QVERIFY(writeFile(dropPath, QByteArray("hello-drop")));
+
+    EventCollector events;
+    SdsClient::Config cfg;
+    cfg.host = QStringLiteral("127.0.0.1");
+    cfg.httpsPort = server.serverPort();
+    cfg.serverCert = m_ServerA.cert;
+    cfg.clientCert = m_Client.cert;
+    cfg.clientKey = m_Client.key;
+    cfg.downloadDir = m_Downloads;
+    cfg.xdndDropEnabled = true;
+    cfg.longPollTimeoutSec = 1;
+    cfg.retryBaseMs = 100;
+    cfg.retryMaxMs = 400;
+
+    SdsClient client(cfg, &events);
+    client.start();
+    QVERIFY(events.waitFor(EventCollector::ofType(ClientEvent::Ready)));
+    client.sendDroppedFiles(0.5, 0.5, {dropPath});
+
+    QVERIFY(events.waitFor([](const ClientEvent& ev) {
+        return ev.type == ClientEvent::TransferFinished && ev.upload && !ev.ok &&
+               ev.name == QLatin1String("bad_offset.txt") &&
+               ev.message == QLatin1String("Unexpected response from the host");
+    }));
+    QVERIFY(QTest::qWaitFor([&sawDelete]() { return sawDelete; }, 3000));
+    client.stop();
 }
 
 void TestSdsClient::tileRefinementLongPollOverPinnedMtls()
