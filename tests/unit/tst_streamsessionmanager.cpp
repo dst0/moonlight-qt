@@ -243,10 +243,10 @@ private slots:
 
         // Launch two simultaneous streams for two different hosts
         QVERIFY(manager.launchStream(QStringLiteral("uuid-pc-1"), QStringLiteral("Workstation 1"), QStringLiteral("Desktop")));
-        QVERIFY(manager.launchStream(QStringLiteral("uuid-pc-2"), QStringLiteral("Workstation 2"), QStringLiteral("Desktop")));
+        QVERIFY(manager.launchStream(QStringLiteral("uuid-host-b"), QStringLiteral("Workstation 2"), QStringLiteral("Desktop")));
         QCOMPARE(manager.activeStreamCount(), 2);
         QVERIFY(manager.isComputerStreaming(QStringLiteral("uuid-pc-1")));
-        QVERIFY(manager.isComputerStreaming(QStringLiteral("uuid-pc-2")));
+        QVERIFY(manager.isComputerStreaming(QStringLiteral("uuid-host-b")));
         QCOMPARE(activeSpy.count(), 2);
 
         // Duplicate launch for an already-streaming host is rejected
@@ -257,14 +257,14 @@ private slots:
 #ifdef Q_OS_WIN
         // Wait until both WinForms message loops have created an HWND that responds to WM_CLOSE.
         QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyDir.path() + QStringLiteral("/uuid-pc-1.ready")), 10000);
-        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyDir.path() + QStringLiteral("/uuid-pc-2.ready")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyDir.path() + QStringLiteral("/uuid-host-b.ready")), 10000);
 #endif
 
         // Stop only the first stream; the second keeps running
         QVERIFY(manager.stopStream(QStringLiteral("uuid-pc-1")));
         QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 1, 5000);
         QVERIFY(!manager.isComputerStreaming(QStringLiteral("uuid-pc-1")));
-        QVERIFY(manager.isComputerStreaming(QStringLiteral("uuid-pc-2")));
+        QVERIFY(manager.isComputerStreaming(QStringLiteral("uuid-host-b")));
 
         // User-initiated stop must not report a launch failure
         QCOMPARE(failedSpy.count(), 1);
@@ -272,7 +272,7 @@ private slots:
         // Stop all remaining streams cleanly
         manager.stopAllStreams();
         QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
-        QVERIFY(!manager.isComputerStreaming(QStringLiteral("uuid-pc-2")));
+        QVERIFY(!manager.isComputerStreaming(QStringLiteral("uuid-host-b")));
         QCOMPARE(failedSpy.count(), 1);
     }
 

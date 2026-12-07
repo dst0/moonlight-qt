@@ -476,6 +476,55 @@ private slots:
         QVERIFY(!capturedRequests[7].contains(QStringLiteral("sdsTileRefinementThreshold")));
     }
 
+    void sdsBuildCommitAndVersionParsing()
+    {
+        NvHTTP http(NvAddress(QStringLiteral("192.168.10.16"), 47989), 47984, QSslCertificate(), false);
+        const QString serverInfo = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<hostname>host-a</hostname>"
+            "<uniqueid>01234567-89ab-cdef-0123-456789abcdef</uniqueid>"
+            "<mac>00:11:22:33:44:55</mac>"
+            "<PairStatus>1</PairStatus>"
+            "<sdsVersion>1</sdsVersion>"
+            "<sdsBuildCommit>49339115ABCDEF0123456789ABCDEF0123456789</sdsBuildCommit>"
+            "<sdsBuildVersion>2026.1207.100000</sdsBuildVersion>"
+            "</root>");
+        NvComputer pc(http, serverInfo);
+        QCOMPARE(pc.sdsBuildCommit, QStringLiteral("49339115abcdef0123456789abcdef0123456789"));
+        QCOMPARE(pc.sdsBuildVersion, QStringLiteral("2026.1207.100000"));
+
+        // Invalid commit/version values must be ignored instead of stored
+        const QString dirtyServerInfo = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<hostname>host-a</hostname>"
+            "<uniqueid>01234567-89ab-cdef-0123-456789abcdef</uniqueid>"
+            "<mac>00:11:22:33:44:55</mac>"
+            "<PairStatus>1</PairStatus>"
+            "<sdsVersion>1</sdsVersion>"
+            "<sdsBuildCommit>not-a-hex-sha</sdsBuildCommit>"
+            "<sdsBuildVersion>1.0;rm -rf /</sdsBuildVersion>"
+            "</root>");
+        NvComputer badPc(http, dirtyServerInfo);
+        QVERIFY(badPc.sdsBuildCommit.isEmpty());
+        QVERIFY(badPc.sdsBuildVersion.isEmpty());
+
+        // NvComputer::update propagates changed sdsBuildCommit and sdsBuildVersion
+        const QString updatedServerInfo = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<hostname>host-a</hostname>"
+            "<uniqueid>01234567-89ab-cdef-0123-456789abcdef</uniqueid>"
+            "<mac>00:11:22:33:44:55</mac>"
+            "<PairStatus>1</PairStatus>"
+            "<sdsVersion>1</sdsVersion>"
+            "<sdsBuildCommit>deadbeef00112233445566778899aabbccddeeff</sdsBuildCommit>"
+            "<sdsBuildVersion>2026.1207.220000</sdsBuildVersion>"
+            "</root>");
+        NvComputer nextPc(http, updatedServerInfo);
+        QVERIFY(pc.update(nextPc));
+        QCOMPARE(pc.sdsBuildCommit, QStringLiteral("deadbeef00112233445566778899aabbccddeeff"));
+        QCOMPARE(pc.sdsBuildVersion, QStringLiteral("2026.1207.220000"));
+    }
+
 private:
     void respond(QTcpServer& server, int& count, const QByteArray& response)
     {

@@ -61,6 +61,7 @@
 #include "backend/computermanager.h"
 #include "backend/streamsessionmanager.h"
 #include "backend/systemproperties.h"
+#include "backend/updatemanager.h"
 #include "streaming/session.h"
 #include "settings/streamingpreferences.h"
 #include "gui/sdlgamepadkeynavigation.h"
@@ -1029,6 +1030,11 @@ int main(int argc, char *argv[])
                                                    [](QQmlEngine*, QJSEngine*) -> QObject* {
                                                        return new StreamSessionManager();
                                                    });
+    qmlRegisterSingletonType<UpdateManager>("UpdateManager", 1, 0,
+                                            "UpdateManager",
+                                            [](QQmlEngine*, QJSEngine*) -> QObject* {
+                                                return new UpdateManager();
+                                            });
 
     // Create the identity manager on the main thread
     try {

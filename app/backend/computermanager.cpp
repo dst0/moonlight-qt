@@ -522,6 +522,60 @@ QVariantMap ComputerManager::sdsMetricsTarget(const QString& uuid)
     return result;
 }
 
+QVariantList ComputerManager::sdsFleetHosts() const
+{
+    QVariantList result;
+    QReadLocker cmLock(&m_Lock);
+    const QList<NvComputer*> hosts = m_KnownHosts.values();
+
+    for (NvComputer* pc : hosts) {
+        if (!pc) {
+            continue;
+        }
+        QReadLocker pcLock(&pc->lock);
+        if (pc->pairState != NvComputer::PS_PAIRED) {
+            continue;
+        }
+        QString ip = pc->activeAddress.address().trimmed();
+        if (ip.isEmpty()) {
+            ip = pc->localAddress.address().trimmed();
+        }
+        if (ip.isEmpty()) {
+            ip = pc->manualAddress.address().trimmed();
+        }
+        if (ip.isEmpty()) {
+            continue;
+        }
+
+        QVariantMap item;
+        item.insert(QStringLiteral("uuid"), pc->uuid);
+        item.insert(QStringLiteral("name"), pc->name);
+        item.insert(QStringLiteral("hostIp"), ip);
+        item.insert(QStringLiteral("httpsPort"),
+                    pc->activeHttpsPort != 0 ? static_cast<int>(pc->activeHttpsPort) : DEFAULT_HTTPS_PORT);
+        if (!pc->serverCert.isNull()) {
+            const QString sha = QString::fromLatin1(
+                QCryptographicHash::hash(pc->serverCert.toDer(), QCryptographicHash::Sha256).toHex());
+            item.insert(QStringLiteral("pinnedCertSha256"), sha);
+        }
+        item.insert(QStringLiteral("online"), pc->state == NvComputer::CS_ONLINE);
+        item.insert(QStringLiteral("paired"), true);
+        item.insert(QStringLiteral("streaming"), pc->state == NvComputer::CS_ONLINE && pc->currentGameId != 0);
+        if (!pc->sdsBuildCommit.isEmpty()) {
+            item.insert(QStringLiteral("currentCommit"), pc->sdsBuildCommit);
+        }
+        if (!pc->sdsBuildVersion.isEmpty()) {
+            item.insert(QStringLiteral("currentVersion"), pc->sdsBuildVersion);
+        }
+        result.append(item);
+    }
+    std::stable_sort(result.begin(), result.end(), [](const QVariant& a, const QVariant& b) {
+        return a.toMap().value(QStringLiteral("name")).toString().toLower() <
+               b.toMap().value(QStringLiteral("name")).toString().toLower();
+    });
+    return result;
+}
+
 class DeferredHostDeletionTask : public QRunnable
 {
 public:
