@@ -12,23 +12,292 @@
 
 #include "miccapture_format_mac.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <dispatch/dispatch.h>
+#include <memory>
 #include <mutex>
 
 namespace {
+
+struct CaptureState
+{
+    std::mutex lock;
+    std::atomic<bool> running{false};
+    std::atomic<bool> stopping{false};
+    std::atomic<uint64_t> restartGeneration{0};
+    bool echoCancellation = false;
+    MicCaptureSource::SampleCallback callback;
+    AVAudioEngine* engine = nil;
+    AVAudioConverter* converter = nil;
+    AVAudioFormat* outputFormat = nil;
+    id<NSObject> configObserver = nil;
+    id<NSObject> activity = nil;
+    bool tapInstalled = false;
+};
+
+void detachObserver(CaptureState& st)
+{
+    id<NSObject> obs = nil;
+    {
+        std::lock_guard<std::mutex> lock(st.lock);
+        obs = st.configObserver;
+        st.configObserver = nil;
+    }
+    if (obs != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:obs];
+        [obs release];
+    }
+}
+
+// Must be called with st.lock held. Preserves st.callback and st.activity.
+void tearDownEngineLocked(CaptureState& st)
+{
+    st.running.store(false);
+    if (st.engine != nil) {
+        if (st.tapInstalled) {
+            // Removing the tap waits for an in-flight tap block to finish
+            [st.engine.inputNode removeTapOnBus:0];
+            st.tapInstalled = false;
+        }
+        [st.engine stop];
+        [st.engine release];
+        st.engine = nil;
+    }
+    if (st.converter != nil) {
+        [st.converter release];
+        st.converter = nil;
+    }
+    if (st.outputFormat != nil) {
+        [st.outputFormat release];
+        st.outputFormat = nil;
+    }
+}
+
+// Runs on AVAudioEngine's tap thread (not the real-time IO thread)
+void convertAndDeliver(CaptureState& st, AVAudioPCMBuffer* buffer)
+{
+    if (!st.running.load() || buffer == nil || buffer.frameLength == 0 || buffer.format.sampleRate <= 0) {
+        return;
+    }
+
+    double ratio = st.outputFormat.sampleRate / buffer.format.sampleRate;
+    AVAudioFrameCount capacity = (AVAudioFrameCount)std::ceil(buffer.frameLength * ratio) + 64;
+    AVAudioPCMBuffer* converted = [[AVAudioPCMBuffer alloc] initWithPCMFormat:st.outputFormat frameCapacity:capacity];
+
+    __block BOOL consumed = NO;
+    NSError* error = nil;
+    AVAudioConverterOutputStatus status =
+        [st.converter convertToBuffer:converted
+                                error:&error
+                   withInputFromBlock:^AVAudioBuffer*(AVAudioPacketCount packetCount, AVAudioConverterInputStatus* inputStatus) {
+                       (void)packetCount;
+                       if (consumed) {
+                           *inputStatus = AVAudioConverterInputStatus_NoDataNow;
+                           return nil;
+                       }
+                       consumed = YES;
+                       *inputStatus = AVAudioConverterInputStatus_HaveData;
+                       return buffer;
+                   }];
+
+    if (status != AVAudioConverterOutputStatus_Error && converted.frameLength > 0 && st.callback) {
+        st.callback(converted.floatChannelData[0], (int)converted.frameLength);
+    }
+    [converted release];
+}
+
+void scheduleRestart(std::weak_ptr<CaptureState> weakSt, uint64_t expectedGen, int attempt, int delayMs);
+
+// Must be called with st->lock held inside an @autoreleasepool.
+bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceProcessing)
+{
+    if (st->stopping.load()) {
+        return false;
+    }
+
+    st->engine = [[AVAudioEngine alloc] init];
+    AVAudioInputNode* input = st->engine.inputNode;
+
+    const AVAudioChannelCount deviceChannels = [input inputFormatForBus:0].channelCount;
+    if (allowVoiceProcessing) {
+        NSError* error = nil;
+        if (![input setVoiceProcessingEnabled:YES error:&error]) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Microphone: voice processing unavailable: %s",
+                        error.localizedDescription.UTF8String);
+        }
+        else if (@available(macOS 14.0, *)) {
+            // Keep the stream audio (and everything else) at full volume while talking
+            AVAudioVoiceProcessingOtherAudioDuckingConfiguration ducking;
+            ducking.enableAdvancedDucking = NO;
+            ducking.duckingLevel = AVAudioVoiceProcessingOtherAudioDuckingLevelMin;
+            input.voiceProcessingOtherAudioDuckingConfiguration = ducking;
+        }
+    }
+
+    const bool voiceProcessingActive = input.voiceProcessingEnabled;
+
+    // Query the format after enabling voice processing, which can change it
+    AVAudioFormat* inputFormat = [input outputFormatForBus:0];
+    if (inputFormat.sampleRate <= 0 || inputFormat.channelCount == 0) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Microphone: no input device available");
+        tearDownEngineLocked(*st);
+        if (allowVoiceProcessing && voiceProcessingActive) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Microphone: voice-processed capture failed; falling back to raw capture");
+            return startEngineLocked(st, false);
+        }
+        return false;
+    }
+
+    st->outputFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+                                                        sampleRate:48000
+                                                          channels:1
+                                                       interleaved:NO];
+    st->converter = newMacMicConverter(inputFormat, st->outputFormat,
+                                       voiceProcessingActive, deviceChannels);
+    if (st->converter == nil) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Microphone: no converter from %.0f Hz / %u ch",
+                    inputFormat.sampleRate, (unsigned)inputFormat.channelCount);
+        tearDownEngineLocked(*st);
+        if (allowVoiceProcessing && voiceProcessingActive) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Microphone: voice-processed capture failed; falling back to raw capture");
+            return startEngineLocked(st, false);
+        }
+        return false;
+    }
+
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "Microphone: capturing %.0f Hz / %u ch, voice processing %s",
+                inputFormat.sampleRate, (unsigned)inputFormat.channelCount,
+                voiceProcessingActive ? "on" : "off");
+
+    // ~20 ms taps at the device rate; CoreAudio may choose a different size
+    AVAudioFrameCount bufferSize = (AVAudioFrameCount)(inputFormat.sampleRate / 50);
+    CaptureState* rawSt = st.get();
+    AVAudioNodeTapBlock tapBlock = ^(AVAudioPCMBuffer* buffer, AVAudioTime* when) {
+        (void)when;
+        convertAndDeliver(*rawSt, buffer);
+    };
+    if (@available(macOS 27.0, *)) {
+        NSError* tapError = nil;
+        if (![input installTapOnBus:0 bufferSize:bufferSize format:inputFormat error:&tapError block:tapBlock]) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Microphone: couldn't install the input tap: %s",
+                        tapError.localizedDescription.UTF8String);
+            tearDownEngineLocked(*st);
+            if (allowVoiceProcessing && voiceProcessingActive) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                            "Microphone: voice-processed capture failed; falling back to raw capture");
+                return startEngineLocked(st, false);
+            }
+            return false;
+        }
+    }
+    else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [input installTapOnBus:0 bufferSize:bufferSize format:inputFormat block:tapBlock];
+#pragma clang diagnostic pop
+    }
+    st->tapInstalled = true;
+
+    [st->engine prepare];
+    NSError* error = nil;
+    if (![st->engine startAndReturnError:&error]) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Microphone: AVAudioEngine failed to start: %s",
+                    error.localizedDescription.UTF8String);
+        tearDownEngineLocked(*st);
+        if (allowVoiceProcessing && voiceProcessingActive) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Microphone: voice-processed capture failed; falling back to raw capture");
+            return startEngineLocked(st, false);
+        }
+        return false;
+    }
+
+    std::weak_ptr<CaptureState> weakSt = st;
+    st->configObserver = [[[NSNotificationCenter defaultCenter]
+        addObserverForName:AVAudioEngineConfigurationChangeNotification
+                    object:st->engine
+                     queue:nil
+                usingBlock:^(NSNotification* note) {
+                    (void)note;
+                    auto s = weakSt.lock();
+                    if (!s || s->stopping.load()) {
+                        return;
+                    }
+                    const uint64_t gen = s->restartGeneration.fetch_add(1) + 1;
+                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                                "Microphone: audio configuration changed; scheduling capture restart");
+                    scheduleRestart(weakSt, gen, 0, 150);
+                }] retain];
+
+    st->running.store(true);
+    return true;
+}
+
+void scheduleRestart(std::weak_ptr<CaptureState> weakSt, uint64_t expectedGen, int attempt, int delayMs)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delayMs) * NSEC_PER_MSEC),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   ^{
+                       @autoreleasepool {
+                           auto s = weakSt.lock();
+                           if (!s || s->stopping.load() || s->restartGeneration.load() != expectedGen) {
+                               return;
+                           }
+
+                           id<NSObject> obs = nil;
+                           {
+                               std::lock_guard<std::mutex> lock(s->lock);
+                               if (s->stopping.load() || s->restartGeneration.load() != expectedGen) {
+                                   return;
+                               }
+                               obs = s->configObserver;
+                               s->configObserver = nil;
+                           }
+                           if (obs != nil) {
+                               [[NSNotificationCenter defaultCenter] removeObserver:obs];
+                               [obs release];
+                           }
+
+                           std::lock_guard<std::mutex> lock(s->lock);
+                           if (s->stopping.load() || s->restartGeneration.load() != expectedGen) {
+                               return;
+                           }
+
+                           tearDownEngineLocked(*s);
+
+                           if (startEngineLocked(s, s->echoCancellation)) {
+                               SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                                           "Microphone: capture restarted after audio configuration change");
+                               return;
+                           }
+
+                           if (attempt < 5 && !s->stopping.load() && s->restartGeneration.load() == expectedGen) {
+                               const int nextDelayMs = std::min(250 << attempt, 2000);
+                               scheduleRestart(weakSt, expectedGen, attempt + 1, nextDelayMs);
+                           }
+                           else {
+                               SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                                           "Microphone: could not restart capture after audio configuration change");
+                           }
+                       }
+                   });
+}
 
 class AVAudioEngineMicSource : public MicCaptureSource
 {
 public:
     explicit AVAudioEngineMicSource(bool echoCancellation)
-        : m_EchoCancellation(echoCancellation),
-          m_Engine(nil),
-          m_Converter(nil),
-          m_OutputFormat(nil),
-          m_TapInstalled(false),
-          m_Running(false)
+        : m_State(std::make_shared<CaptureState>())
     {
+        m_State->echoCancellation = echoCancellation;
     }
 
     ~AVAudioEngineMicSource() override
@@ -38,100 +307,48 @@ public:
 
     bool start(SampleCallback callback) override
     { @autoreleasepool {
-        std::lock_guard<std::mutex> lock(m_Lock);
-        if (m_Running) {
+        std::lock_guard<std::mutex> lock(m_State->lock);
+        if (m_State->running.load()) {
             return true;
         }
 
-        m_Callback = std::move(callback);
-        m_Engine = [[AVAudioEngine alloc] init];
-        AVAudioInputNode* input = m_Engine.inputNode;
+        m_State->stopping.store(false);
+        m_State->restartGeneration.fetch_add(1);
+        m_State->callback = std::move(callback);
 
-        const AVAudioChannelCount deviceChannels = [input inputFormatForBus:0].channelCount;
-        if (m_EchoCancellation) {
-            NSError* error = nil;
-            if (![input setVoiceProcessingEnabled:YES error:&error]) {
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                            "Microphone: voice processing unavailable: %s",
-                            error.localizedDescription.UTF8String);
-            }
-            else if (@available(macOS 14.0, *)) {
-                // Keep the stream audio (and everything else) at full volume while talking
-                AVAudioVoiceProcessingOtherAudioDuckingConfiguration ducking;
-                ducking.enableAdvancedDucking = NO;
-                ducking.duckingLevel = AVAudioVoiceProcessingOtherAudioDuckingLevelMin;
-                input.voiceProcessingOtherAudioDuckingConfiguration = ducking;
-            }
+        if (m_State->activity == nil) {
+            m_State->activity = [[[NSProcessInfo processInfo]
+                beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                                  reason:@"Microphone capture for streaming"] retain];
         }
 
-        // Query the format after enabling voice processing, which can change it
-        AVAudioFormat* inputFormat = [input outputFormatForBus:0];
-        if (inputFormat.sampleRate <= 0 || inputFormat.channelCount == 0) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Microphone: no input device available");
-            releaseObjects();
+        if (!startEngineLocked(m_State, m_State->echoCancellation)) {
+            if (m_State->activity != nil) {
+                [[NSProcessInfo processInfo] endActivity:m_State->activity];
+                [m_State->activity release];
+                m_State->activity = nil;
+            }
+            m_State->callback = nullptr;
             return false;
         }
 
-        m_OutputFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
-                                                          sampleRate:48000
-                                                            channels:1
-                                                         interleaved:NO];
-        m_Converter = newMacMicConverter(inputFormat, m_OutputFormat,
-                                         input.voiceProcessingEnabled, deviceChannels);
-        if (m_Converter == nil) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Microphone: no converter from %.0f Hz / %u ch",
-                        inputFormat.sampleRate, (unsigned)inputFormat.channelCount);
-            releaseObjects();
-            return false;
-        }
-
-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                    "Microphone: capturing %.0f Hz / %u ch, voice processing %s",
-                    inputFormat.sampleRate, (unsigned)inputFormat.channelCount,
-                    input.voiceProcessingEnabled ? "on" : "off");
-
-        // ~20 ms taps at the device rate; CoreAudio may choose a different size
-        AVAudioFrameCount bufferSize = (AVAudioFrameCount)(inputFormat.sampleRate / 50);
-        AVAudioNodeTapBlock tapBlock = ^(AVAudioPCMBuffer* buffer, AVAudioTime* when) {
-            (void)when;
-            convertAndDeliver(buffer);
-        };
-        if (@available(macOS 27.0, *)) {
-            NSError* tapError = nil;
-            if (![input installTapOnBus:0 bufferSize:bufferSize format:inputFormat error:&tapError block:tapBlock]) {
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                            "Microphone: couldn't install the input tap: %s",
-                            tapError.localizedDescription.UTF8String);
-                releaseObjects();
-                return false;
-            }
-        }
-        else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            [input installTapOnBus:0 bufferSize:bufferSize format:inputFormat block:tapBlock];
-#pragma clang diagnostic pop
-        }
-        m_TapInstalled = true;
-
-        [m_Engine prepare];
-        NSError* error = nil;
-        if (![m_Engine startAndReturnError:&error]) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "Microphone: AVAudioEngine failed to start: %s",
-                        error.localizedDescription.UTF8String);
-            releaseObjects();
-            return false;
-        }
-
-        m_Running = true;
         return true;
     }}
 
     void stop() override
     { @autoreleasepool {
-        std::lock_guard<std::mutex> lock(m_Lock);
-        releaseObjects();
+        m_State->stopping.store(true);
+        m_State->restartGeneration.fetch_add(1);
+        detachObserver(*m_State);
+
+        std::lock_guard<std::mutex> lock(m_State->lock);
+        tearDownEngineLocked(*m_State);
+        if (m_State->activity != nil) {
+            [[NSProcessInfo processInfo] endActivity:m_State->activity];
+            [m_State->activity release];
+            m_State->activity = nil;
+        }
+        m_State->callback = nullptr;
     }}
 
     const char* name() const override
@@ -140,72 +357,7 @@ public:
     }
 
 private:
-    // Must be called with m_Lock held
-    void releaseObjects()
-    {
-        m_Running = false;
-        if (m_Engine != nil) {
-            if (m_TapInstalled) {
-                // Removing the tap waits for an in-flight tap block to finish
-                [m_Engine.inputNode removeTapOnBus:0];
-                m_TapInstalled = false;
-            }
-            [m_Engine stop];
-            [m_Engine release];
-            m_Engine = nil;
-        }
-        if (m_Converter != nil) {
-            [m_Converter release];
-            m_Converter = nil;
-        }
-        if (m_OutputFormat != nil) {
-            [m_OutputFormat release];
-            m_OutputFormat = nil;
-        }
-        m_Callback = nullptr;
-    }
-
-    // Runs on AVAudioEngine's tap thread (not the real-time IO thread)
-    void convertAndDeliver(AVAudioPCMBuffer* buffer)
-    {
-        if (!m_Running || buffer == nil || buffer.frameLength == 0 || buffer.format.sampleRate <= 0) {
-            return;
-        }
-
-        double ratio = m_OutputFormat.sampleRate / buffer.format.sampleRate;
-        AVAudioFrameCount capacity = (AVAudioFrameCount)std::ceil(buffer.frameLength * ratio) + 64;
-        AVAudioPCMBuffer* converted = [[AVAudioPCMBuffer alloc] initWithPCMFormat:m_OutputFormat frameCapacity:capacity];
-
-        __block BOOL consumed = NO;
-        NSError* error = nil;
-        AVAudioConverterOutputStatus status =
-            [m_Converter convertToBuffer:converted
-                                   error:&error
-                      withInputFromBlock:^AVAudioBuffer*(AVAudioPacketCount packetCount, AVAudioConverterInputStatus* inputStatus) {
-                          (void)packetCount;
-                          if (consumed) {
-                              *inputStatus = AVAudioConverterInputStatus_NoDataNow;
-                              return nil;
-                          }
-                          consumed = YES;
-                          *inputStatus = AVAudioConverterInputStatus_HaveData;
-                          return buffer;
-                      }];
-
-        if (status != AVAudioConverterOutputStatus_Error && converted.frameLength > 0 && m_Callback) {
-            m_Callback(converted.floatChannelData[0], (int)converted.frameLength);
-        }
-        [converted release];
-    }
-
-    bool m_EchoCancellation;
-    std::mutex m_Lock;
-    SampleCallback m_Callback;
-    AVAudioEngine* m_Engine;
-    AVAudioConverter* m_Converter;
-    AVAudioFormat* m_OutputFormat;
-    bool m_TapInstalled;
-    std::atomic<bool> m_Running;
+    std::shared_ptr<CaptureState> m_State;
 };
 
 }

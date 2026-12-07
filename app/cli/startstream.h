@@ -32,6 +32,7 @@ public:
 
 signals:
     void searchingComputer();
+    void computerNameResolved(QString computerName);
     void searchingApp();
     void sessionCreated(QString appName, Session *session);
     void failed(QString text);

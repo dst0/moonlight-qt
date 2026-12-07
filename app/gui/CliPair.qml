@@ -39,6 +39,7 @@ Item {
             toolBar.visible = false
 
             launcher.searchingComputer.connect(onSearchingComputer)
+            launcher.computerNameResolved.connect(window.updateWindowTitleForPc)
             launcher.pairing.connect(onPairing)
             launcher.failed.connect(onFailed)
             launcher.success.connect(onSuccess)

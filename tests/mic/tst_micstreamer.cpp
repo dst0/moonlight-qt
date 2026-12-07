@@ -199,6 +199,76 @@ private slots:
         QTRY_COMPARE(sends.load(), 1 + MicStreamer::kMaxQueuedSamples / 960);
         streamer.stop();
     }
+
+    void simultaneousStreamersTransmitIdenticalAudio()
+    {
+        auto sourceA = std::make_unique<FakeCaptureSource>();
+        auto sourceB = std::make_unique<FakeCaptureSource>();
+        FakeCaptureSource* fakeA = sourceA.get();
+        FakeCaptureSource* fakeB = sourceB.get();
+        RecordingSender senderA;
+        RecordingSender senderB;
+
+        MicStreamer streamerA(std::move(sourceA), senderA.fn());
+        MicStreamer streamerB(std::move(sourceB), senderB.fn());
+
+        QVERIFY(streamerA.start());
+        QVERIFY(streamerB.start());
+
+        SineGenerator sine(440.0, 0.25);
+        for (int i = 0; i < 20; ++i) {
+            auto chunk = sine.next(MicOpusEncoder::kFrameSamples);
+            QVERIFY(fakeA->deliver(chunk.data(), static_cast<int>(chunk.size())));
+            QVERIFY(fakeB->deliver(chunk.data(), static_cast<int>(chunk.size())));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        QVERIFY(senderA.waitFor(20));
+        QVERIFY(senderB.waitFor(20));
+        QTRY_COMPARE(streamerA.framesSent(), static_cast<uint64_t>(20));
+        QTRY_COMPARE(streamerB.framesSent(), static_cast<uint64_t>(20));
+        QCOMPARE(streamerA.framesFailed(), static_cast<uint64_t>(0));
+        QCOMPARE(streamerB.framesFailed(), static_cast<uint64_t>(0));
+        QCOMPARE(streamerA.samplesDropped(), static_cast<uint64_t>(0));
+        QCOMPARE(streamerB.samplesDropped(), static_cast<uint64_t>(0));
+
+        StatefulOpusDecoder decA;
+        StatefulOpusDecoder decB;
+        {
+            std::lock_guard<std::mutex> lockA(senderA.lock);
+            std::lock_guard<std::mutex> lockB(senderB.lock);
+            QCOMPARE(senderA.frames.size(), static_cast<size_t>(20));
+            QCOMPARE(senderB.frames.size(), static_cast<size_t>(20));
+            for (size_t i = 0; i < 20; ++i) {
+                QCOMPARE(senderA.frames[i], senderB.frames[i]);
+                auto pcmA = decA.decode(senderA.frames[i].data(), static_cast<int>(senderA.frames[i].size()));
+                auto pcmB = decB.decode(senderB.frames[i].data(), static_cast<int>(senderB.frames[i].size()));
+                QCOMPARE(static_cast<int>(pcmA.size()), MicOpusEncoder::kFrameSamples);
+                QCOMPARE(static_cast<int>(pcmB.size()), MicOpusEncoder::kFrameSamples);
+                QVERIFY(rms(pcmA) > 0.10);
+                QVERIFY(rms(pcmB) > 0.10);
+            }
+        }
+
+        // Stopping stream A must not disrupt stream B
+        streamerA.stop();
+        QVERIFY(!streamerA.isRunning());
+        QVERIFY(streamerB.isRunning());
+
+        for (int i = 0; i < 5; ++i) {
+            auto chunk = sine.next(MicOpusEncoder::kFrameSamples);
+            QVERIFY(!fakeA->deliver(chunk.data(), static_cast<int>(chunk.size())));
+            QVERIFY(fakeB->deliver(chunk.data(), static_cast<int>(chunk.size())));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        QVERIFY(senderB.waitFor(25));
+        QTRY_COMPARE(streamerB.framesSent(), static_cast<uint64_t>(25));
+        QCOMPARE(senderA.size(), static_cast<size_t>(20));
+
+        streamerB.stop();
+        QVERIFY(!streamerB.isRunning());
+    }
 };
 
 MIC_REGISTER_TEST(TestMicStreamer);

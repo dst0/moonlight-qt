@@ -81,6 +81,7 @@ HEADERS += \
     $$APP_DIR/backend/processmetrics.h \
     $$APP_DIR/backend/streamsessionmanager.h \
     $$APP_DIR/backend/streamwindowlaunch.h \
+    $$APP_DIR/backend/windowactivation.h \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
     $$APP_DIR/streaming/video/adaptiverefinement.h \
@@ -109,11 +110,15 @@ macx {
         test_metal_refinement.mm \
         test_metal_ycocgr.mm \
         $$APP_DIR/backend/keychain_mac.cpp \
+        $$APP_DIR/backend/windowactivation_mac.mm \
         $$APP_DIR/streaming/streamutils.cpp \
         $$APP_DIR/streaming/video/clientgpumetrics.cpp \
         $$APP_DIR/streaming/video/lossless_metal.mm \
         $$APP_DIR/streaming/video/overlaymanager.cpp
     LIBS += -framework Security -framework CoreFoundation -framework Metal -framework Foundation -framework Cocoa -framework QuartzCore -framework CoreGraphics
+}
+!macx {
+    SOURCES += $$APP_DIR/backend/windowactivation.cpp
 }
 linux:!android {
     HEADERS += test_vulkan_lossless.h
@@ -125,5 +130,5 @@ win32:!winrt {
         test_d3d11_lossless.h \
         $$APP_DIR/streaming/video/lossless_d3d11_hlsl.h
     SOURCES += test_d3d11_lossless.cpp
-    LIBS += -ld3d11 -ld3dcompiler -ldxgi -lshell32
+    LIBS += -ld3d11 -ld3dcompiler -ldxgi -lshell32 -luser32
 }

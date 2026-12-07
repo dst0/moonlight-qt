@@ -120,6 +120,9 @@ public:
     Q_INVOKABLE void finishSdsFilePicker();
     void requestSdsFilePicker();
     Q_PROPERTY(QStringList launchWarnings MEMBER m_LaunchWarnings NOTIFY launchWarningsChanged);
+    Q_PROPERTY(QString computerName READ computerName CONSTANT)
+
+    QString computerName() const;
 
     static
     void getDecoderInfo(SDL_Window* window,
@@ -130,6 +133,9 @@ public:
     {
         return s_ActiveSession;
     }
+
+    static bool requestFocus();
+    static void clearPendingFocus();
 
     Overlay::OverlayManager& getOverlayManager()
     {
@@ -188,6 +194,8 @@ private:
                              int& width, int& height);
 
     void toggleFullscreen();
+
+    void focusWindowOnMainThread();
 
     void notifyMouseEmulationMode(bool enabled);
 
