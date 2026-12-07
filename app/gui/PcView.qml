@@ -115,6 +115,7 @@ CenteredGridView {
 
         property alias pcContextMenu : pcContextMenuLoader.item
         readonly property bool isStreamingLocally: model.uuid !== "" && StreamSessionManager.activeComputerUuids.indexOf(model.uuid) >= 0
+        readonly property bool isStoppingLocally: isStreamingLocally && StreamSessionManager.stoppingComputerUuids.indexOf(model.uuid) >= 0
         readonly property var liveMetrics: (isStreamingLocally && StreamSessionManager.metricsRevision >= 0)
                                            ? StreamSessionManager.streamMetrics(model.uuid)
                                            : null
@@ -155,8 +156,8 @@ CenteredGridView {
             anchors.margins: 14
             z: 2
             radius: 10
-            color: window.theme.successText
-            width: Math.min(localStreamBadgeLabel.implicitWidth + 14, pcCardDelegate.width - 28)
+            color: pcCardDelegate.isStoppingLocally ? window.theme.dangerText : window.theme.successText
+            width: Math.min(localStreamBadgeLabel.implicitWidth + 14, pcCardDelegate.width - 98)
             height: localStreamBadgeLabel.implicitHeight + 6
 
             Label {
@@ -164,7 +165,8 @@ CenteredGridView {
                 anchors.fill: parent
                 anchors.leftMargin: 7
                 anchors.rightMargin: 7
-                text: qsTr("Streaming")
+                text: pcCardDelegate.isStoppingLocally ? qsTr("Disconnecting...") : qsTr("Streaming")
+                textFormat: Text.PlainText
                 color: "#ffffff"
                 font.pointSize: 9
                 font.weight: Font.DemiBold
@@ -172,6 +174,50 @@ CenteredGridView {
                 verticalAlignment: Text.AlignVCenter
                 elide: Text.ElideRight
             }
+        }
+
+        ToolButton {
+            id: disconnectStreamButton
+            visible: pcCardDelegate.isStreamingLocally
+            anchors.verticalCenter: localStreamBadge.verticalCenter
+            anchors.left: localStreamBadge.right
+            anchors.leftMargin: 6
+            z: 2
+            width: 24
+            height: 24
+            padding: 0
+            focusPolicy: Qt.NoFocus
+
+            contentItem: Label {
+                text: "\u00D7"
+                textFormat: Text.PlainText
+                color: disconnectStreamButton.hovered ? "#ffffff" : window.theme.dangerText
+                font.pointSize: 12
+                font.weight: Font.Bold
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+            }
+
+            background: Rectangle {
+                radius: 12
+                color: disconnectStreamButton.hovered
+                       ? window.theme.dangerText
+                       : (window.theme.isDark ? "#2d333b" : "#f3f4f6")
+                border.width: 1
+                border.color: disconnectStreamButton.hovered ? window.theme.dangerText : window.theme.border
+            }
+
+            onClicked: {
+                disconnectStreamDialog.computerUuid = model.uuid
+                disconnectStreamDialog.computerName = model.name
+                disconnectStreamDialog.forceClose = pcCardDelegate.isStoppingLocally
+                disconnectStreamDialog.open()
+            }
+
+            ToolTip.delay: 400
+            ToolTip.timeout: 3000
+            ToolTip.visible: hovered
+            ToolTip.text: pcCardDelegate.isStoppingLocally ? qsTr("Force-close stream") : qsTr("Disconnect stream")
         }
 
         Image {
@@ -375,9 +421,24 @@ CenteredGridView {
                     enabled: false
                 }
                 NavigableMenuItem {
+                    text: qsTr("Show Stream Window")
+                    onTriggered: StreamSessionManager.focusStream(model.uuid)
+                    visible: pcCardDelegate.isStreamingLocally && !pcCardDelegate.isStoppingLocally
+                }
+                NavigableMenuItem {
                     text: qsTr("Disconnect Stream")
                     onTriggered: StreamSessionManager.stopStream(model.uuid)
-                    visible: pcCardDelegate.isStreamingLocally
+                    visible: pcCardDelegate.isStreamingLocally && !pcCardDelegate.isStoppingLocally
+                }
+                NavigableMenuItem {
+                    text: qsTr("Force-Close Stream")
+                    onTriggered: {
+                        disconnectStreamDialog.computerUuid = model.uuid
+                        disconnectStreamDialog.computerName = model.name
+                        disconnectStreamDialog.forceClose = true
+                        disconnectStreamDialog.open()
+                    }
+                    visible: pcCardDelegate.isStoppingLocally
                 }
                 NavigableMenuItem {
                     text: qsTr("View All Apps")
@@ -479,6 +540,11 @@ CenteredGridView {
         }
 
         onClicked: {
+            if (pcCardDelegate.isStreamingLocally) {
+                StreamSessionManager.focusStream(model.uuid)
+                return
+            }
+
             if (model.online) {
                 if (!model.serverSupported) {
                     errorDialog.text = qsTr("The version of GeForce Experience on %1 is not supported by this build of Moonlight. You must update Moonlight to stream from %1.").arg(model.name)
@@ -583,6 +649,18 @@ CenteredGridView {
               qsTr("While streaming with clipboard and file transfer enabled, copying files exchanges metadata first and transfers bytes on demand at Paste. Paste chooses the final folder. This approval applies only to its current pairing certificate. Folders and Cut are unsupported.")
         standardButtons: Dialog.Yes | Dialog.No
         onAccepted: computerModel.setFileClipboardApproval(pcIndex, fingerprint, true)
+    }
+
+    NavigableMessageDialog {
+        id: disconnectStreamDialog
+        property string computerUuid: ""
+        property string computerName: ""
+        property bool forceClose: false
+        text: forceClose
+              ? qsTr("Force-close the stream window for '%1'?").arg(computerName)
+              : qsTr("Disconnect the active stream to '%1'?").arg(computerName)
+        standardButtons: Dialog.Yes | Dialog.No
+        onAccepted: StreamSessionManager.stopStream(computerUuid, forceClose)
     }
 
     function resolveSelectedAdapterId(adapters, selected) {

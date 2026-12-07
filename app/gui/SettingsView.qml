@@ -2032,7 +2032,8 @@ Flickable {
                         ToolTip.timeout: 10000
                         ToolTip.visible: hovered
                         ToolTip.text: qsTr("This enables the capture of system-wide keyboard shortcuts like Alt+Tab that would normally be handled by the client OS while streaming.") + "\n\n" +
-                                      qsTr("NOTE: Certain keyboard shortcuts like Ctrl+Alt+Del on Windows cannot be intercepted by any application, including Moonlight.")
+                                      qsTr("NOTE: Certain keyboard shortcuts like Ctrl+Alt+Del on Windows cannot be intercepted by any application, including Moonlight.") + "\n\n" +
+                                      qsTr("While system shortcuts are captured, use Ctrl+Alt+Shift+Q to disconnect the stream or Ctrl+Alt+Shift+Z to release capture.")
                     }
 
                     AutoResizingComboBox {

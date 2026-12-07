@@ -3,7 +3,9 @@
 #include "backend/lanpolicy.h"
 #include "backend/sdsclient.h"
 #include "backend/sdslaunchparams.h"
+#include "backend/windowactivation.h"
 #include "settings/streamingpreferences.h"
+#include "streaming/sessionquitfilter.h"
 #include "streaming/streamutils.h"
 #include "streaming/sds/sdssession.h"
 #include "streaming/sds/sdstypes.h"
@@ -39,6 +41,7 @@
 #define SDL_CODE_GAMECONTROLLER_SET_MOTION_EVENT_STATE 103
 #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
 #define SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS 105
+#define SDL_CODE_FOCUS_WINDOW 106
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
@@ -52,6 +55,9 @@
 #include <QGuiApplication>
 #include <QCursor>
 #include <QScreen>
+
+#include <mutex>
+#include <optional>
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QQuickOpenGLUtils>
@@ -75,6 +81,33 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
 
 Session* Session::s_ActiveSession;
 QSemaphore Session::s_ActiveSessionSemaphore(1);
+
+namespace {
+
+std::mutex s_FocusMutex;
+Session* s_FocusSession = nullptr;
+bool s_FocusPending = false;
+
+struct FocusSessionRegistration
+{
+    explicit FocusSessionRegistration(Session* session)
+        : m_Session(session)
+    {
+    }
+
+    ~FocusSessionRegistration()
+    {
+        std::lock_guard<std::mutex> lock(s_FocusMutex);
+        if (s_FocusSession == m_Session) {
+            s_FocusSession = nullptr;
+            s_FocusPending = false;
+        }
+    }
+
+    Session* m_Session;
+};
+
+} // namespace
 
 void Session::clStageStarting(int stage)
 {
@@ -2302,6 +2335,57 @@ void Session::interrupt()
     SDL_PushEvent(&event);
 }
 
+bool Session::requestFocus()
+{
+    std::lock_guard<std::mutex> lock(s_FocusMutex);
+    if (s_FocusSession != nullptr) {
+        SDL_Event ev = {};
+        ev.type = SDL_USEREVENT;
+        ev.user.code = SDL_CODE_FOCUS_WINDOW;
+        SDL_PushEvent(&ev);
+        return true;
+    }
+    s_FocusPending = true;
+    return false;
+}
+
+void Session::clearPendingFocus()
+{
+    std::lock_guard<std::mutex> lock(s_FocusMutex);
+    s_FocusPending = false;
+}
+
+void Session::focusWindowOnMainThread()
+{
+    if (m_Window == nullptr) {
+        return;
+    }
+
+    const Uint32 flags = SDL_GetWindowFlags(m_Window);
+    if (flags & SDL_WINDOW_MINIMIZED) {
+        SDL_RestoreWindow(m_Window);
+    }
+    if (flags & SDL_WINDOW_HIDDEN) {
+        SDL_ShowWindow(m_Window);
+    }
+    SDL_RaiseWindow(m_Window);
+    WindowActivation::raiseSdlWindow(m_Window);
+
+    if (m_SdsFilePicker.isOpen() && m_QtWindow != nullptr && m_QtWindow->isVisible()) {
+#if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
+        if (m_QtWindow->windowStates() & Qt::WindowMinimized) {
+            m_QtWindow->setWindowStates(m_QtWindow->windowStates() & ~Qt::WindowMinimized);
+        }
+#else
+        if (m_QtWindow->windowState() == Qt::WindowMinimized) {
+            m_QtWindow->showNormal();
+        }
+#endif
+        m_QtWindow->raise();
+        m_QtWindow->requestActivate();
+    }
+}
+
 void Session::exec()
 {
     // If the connection failed, clean up and abort the connection.
@@ -2409,6 +2493,20 @@ void Session::exec()
     }
 
     m_InputHandler->setWindow(m_Window);
+
+    FocusSessionRegistration focusRegistration(this);
+    {
+        bool pendingFocus = false;
+        {
+            std::lock_guard<std::mutex> lock(s_FocusMutex);
+            s_FocusSession = this;
+            pendingFocus = s_FocusPending;
+            s_FocusPending = false;
+        }
+        if (pendingFocus) {
+            focusWindowOnMainThread();
+        }
+    }
 
     QSvgRenderer svgIconRenderer(QString(":/res/moonlight.svg"));
     QImage svgImage(ICON_SIZE, ICON_SIZE, QImage::Format_RGBA8888);
@@ -2559,6 +2657,14 @@ void Session::exec()
             return false;
         }
     };
+    std::optional<SessionQuitFilter> quitFilter;
+    quitFilter.emplace(QCoreApplication::instance(), m_QtWindow, [this]() {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Application quit/close requested during active stream");
+        setShouldExit();
+        interrupt();
+    });
+
     SDL_Event event;
     for (;;) {
         const auto overlays = m_PendingOverlays.take();
@@ -2671,6 +2777,9 @@ void Session::exec()
                     m_Mic->onPermissionResult(event.user.data1 != nullptr);
                 }
                 break;
+            case SDL_CODE_FOCUS_WINDOW:
+                focusWindowOnMainThread();
+                break;
             default:
                 SDL_assert(false);
             }
@@ -2719,6 +2828,13 @@ void Session::exec()
         case SDL_WINDOWEVENT:
             // Early handling of some events
             switch (event.window.event) {
+            case SDL_WINDOWEVENT_CLOSE:
+                if (m_Window == nullptr || event.window.windowID == SDL_GetWindowID(m_Window)) {
+                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                                "Window close event received");
+                    goto DispatchDeferredCleanup;
+                }
+                break;
             case SDL_WINDOWEVENT_FOCUS_LOST:
                 if (m_Preferences->muteOnFocusLoss) {
                     m_AudioMuted = true;
@@ -3003,6 +3119,7 @@ void Session::exec()
     }
 
 DispatchDeferredCleanup:
+    quitFilter.reset();
     // secure-desktop-stream: stop tile refinement and clipboard/file clients before LiStopConnection()
     tileRefinement.reset();
     if (m_RefinementInbox) {
@@ -3073,9 +3190,16 @@ DispatchDeferredCleanup:
 #endif
     }
 
+    {
+        std::lock_guard<std::mutex> lock(s_FocusMutex);
+        s_FocusSession = nullptr;
+        s_FocusPending = false;
+    }
+
     // This must be called after the decoder is deleted, because
     // the renderer may want to interact with the window
     SDL_DestroyWindow(m_Window);
+    m_Window = nullptr;
 
     if (iconSurface != nullptr) {
         SDL_FreeSurface(iconSurface);
