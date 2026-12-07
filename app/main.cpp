@@ -21,10 +21,16 @@
 #include <QTemporaryFile>
 #include <QRegularExpression>
 #include <QTimer>
+#include <QWindow>
+
+#include <mutex>
+#include <thread>
 
 #ifdef Q_OS_UNIX
 #include <sys/socket.h>
 #include <signal.h>
+#include <unistd.h>
+#include <cerrno>
 #endif
 
 // Don't let SDL hook our main function, since Qt is already
@@ -61,6 +67,7 @@
 #include "backend/computermanager.h"
 #include "backend/streamsessionmanager.h"
 #include "backend/systemproperties.h"
+#include "backend/windowactivation.h"
 #include "streaming/session.h"
 #include "settings/streamingpreferences.h"
 #include "gui/sdlgamepadkeynavigation.h"
@@ -100,6 +107,141 @@ static QFile* s_LoggerFile;
 #ifdef HAVE_DRM_MASTER_HOOKS
 extern "C" bool g_DisableDrmHooks;
 #endif
+
+static std::mutex& controlPipeMutex()
+{
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+static bool g_ControlPipeShutdown = false;
+
+static void handleControlFocusCommand()
+{
+    std::lock_guard<std::mutex> lock(controlPipeMutex());
+    if (g_ControlPipeShutdown || QCoreApplication::closingDown()) {
+        return;
+    }
+
+    if (Session::requestFocus()) {
+        return;
+    }
+
+    if (QCoreApplication* app = QCoreApplication::instance()) {
+        QMetaObject::invokeMethod(app, []() {
+            {
+                std::lock_guard<std::mutex> guard(controlPipeMutex());
+                if (g_ControlPipeShutdown || QCoreApplication::closingDown()) {
+                    return;
+                }
+            }
+
+            if (Session::requestFocus()) {
+                return;
+            }
+
+            for (QWindow* win : QGuiApplication::topLevelWindows()) {
+                if (win == nullptr) {
+                    continue;
+                }
+                const Qt::WindowType winType = win->type();
+                if (winType == Qt::ToolTip || winType == Qt::Popup ||
+                    (win->flags() & (Qt::ToolTip | Qt::Popup))) {
+                    continue;
+                }
+#if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
+                const bool isMinimized = (win->windowStates() & Qt::WindowMinimized) != 0;
+#else
+                const bool isMinimized = (win->windowState() == Qt::WindowMinimized);
+#endif
+                if (!win->isVisible() && !isMinimized) {
+                    continue;
+                }
+
+                if (isMinimized) {
+#if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
+                    win->setWindowStates(win->windowStates() & ~Qt::WindowMinimized);
+#else
+                    win->showNormal();
+#endif
+                }
+                win->show();
+                win->raise();
+                win->requestActivate();
+                WindowActivation::activateCurrentApp();
+                Session::clearPendingFocus();
+                break;
+            }
+        }, Qt::QueuedConnection);
+    }
+}
+
+static void controlPipeReaderThread()
+{
+    constexpr size_t kMaxLineBytes = 256;
+    QByteArray lineBuf;
+    bool discardingOversized = false;
+
+    auto processChunk = [&](const char* data, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            const char ch = data[i];
+            if (ch == '\n') {
+                if (discardingOversized) {
+                    discardingOversized = false;
+                    lineBuf.clear();
+                }
+                else {
+                    const QByteArray trimmed = lineBuf.trimmed();
+                    lineBuf.clear();
+                    if (trimmed == "FOCUS") {
+                        handleControlFocusCommand();
+                    }
+                }
+            }
+            else if (!discardingOversized) {
+                if (static_cast<size_t>(lineBuf.size()) >= kMaxLineBytes) {
+                    lineBuf.clear();
+                    discardingOversized = true;
+                }
+                else {
+                    lineBuf.append(ch);
+                }
+            }
+        }
+    };
+
+#if defined(Q_OS_UNIX)
+    char buf[256];
+    for (;;) {
+        const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
+        if (n > 0) {
+            processChunk(buf, static_cast<size_t>(n));
+        }
+        else if (n == 0) {
+            break;
+        }
+        else {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+    }
+#elif defined(Q_OS_WIN32)
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    if (IS_UNSPECIFIED_HANDLE(hIn)) {
+        return;
+    }
+    char buf[256];
+    DWORD bytesRead = 0;
+    for (;;) {
+        const BOOL ok = ReadFile(hIn, buf, static_cast<DWORD>(sizeof(buf)), &bytesRead, nullptr);
+        if (!ok || bytesRead == 0) {
+            break;
+        }
+        processChunk(buf, static_cast<size_t>(bytesRead));
+    }
+#endif
+}
 
 class LoggerTask : public QRunnable
 {
@@ -428,6 +570,11 @@ void configureSignalHandlers()
     sigemptyset(&sa.sa_mask);
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
+
+    struct sigaction pipeSa = {};
+    pipeSa.sa_handler = SIG_IGN;
+    sigemptyset(&pipeSa.sa_mask);
+    sigaction(SIGPIPE, &pipeSa, nullptr);
 }
 
 #endif
@@ -1181,7 +1328,18 @@ int main(int argc, char *argv[])
         }
     }
 
+    if (hasGUI &&
+        commandLineParserResult == GlobalCommandLineParser::StreamRequested &&
+        qEnvironmentVariableIntValue("MOONLIGHT_CONTROL_PIPE") == 1) {
+        std::thread(controlPipeReaderThread).detach();
+    }
+
     int err = app.exec();
+
+    {
+        std::lock_guard<std::mutex> lock(controlPipeMutex());
+        g_ControlPipeShutdown = true;
+    }
 
     // Give worker tasks time to properly exit. Fixes PendingQuitTask
     // sometimes freezing and blocking process exit.

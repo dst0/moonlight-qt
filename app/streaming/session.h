@@ -119,6 +119,8 @@ public:
     Q_INVOKABLE void sendFilesToHost(const QList<QUrl>& fileUrls);
     Q_INVOKABLE void finishSdsFilePicker();
     void requestSdsFilePicker();
+    static bool requestFocus();
+    static void clearPendingFocus();
     Q_PROPERTY(QStringList launchWarnings MEMBER m_LaunchWarnings NOTIFY launchWarningsChanged);
 
     static
@@ -192,6 +194,7 @@ private:
     void notifyMouseEmulationMode(bool enabled);
 
     void updateOptimalWindowDisplayMode();
+    void focusWindowOnMainThread();
 
     enum class DecoderAvailability {
         None,
