@@ -2601,5 +2601,36 @@ Flickable {
                 }
             }
         }
+
+        SettingsGroupBox {
+            id: aboutGroupBox
+            width: (parent.width - (parent.leftPadding + parent.rightPadding))
+            title: qsTr("About")
+
+            Column {
+                anchors.fill: parent
+                spacing: 4
+
+                Label {
+                    id: settingsVersionLabel
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    text: qsTr("Version %1").arg(SystemProperties.versionString)
+                    font.pointSize: 12
+                    wrapMode: Text.Wrap
+                }
+
+                Label {
+                    id: settingsBuildCommitLabel
+                    width: parent.width
+                    visible: SystemProperties.buildCommit !== ""
+                    textFormat: Text.PlainText
+                    text: qsTr("Build commit: %1").arg(SystemProperties.buildCommit)
+                    font.pointSize: 10
+                    color: window.theme.textSecondary
+                    wrapMode: Text.Wrap
+                }
+            }
+        }
     }
 }
