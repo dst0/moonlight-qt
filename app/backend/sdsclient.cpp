@@ -477,6 +477,7 @@ public:
                 send("POST", QStringLiteral("/sds/v1/clipboard-offer/%1/cancel").arg(oldId),
                      QUrlQuery(), QByteArray(), QByteArray(), {}, kJsonTimeoutMs, kMaxJsonResponse, [](const HttpResult&) {});
             }
+            startNextDrop();
         }
         m_ClientOfferId = offer.offerId;
 
@@ -517,8 +518,10 @@ public:
         if (!isSafeSdsToken(offerId)) {
             return;
         }
+        bool resetActiveBatch = false;
         if (m_BatchUpload && m_BatchUpload->isClipboardOffer && m_BatchUpload->remoteId == offerId) {
             m_BatchUpload.reset();
+            resetActiveBatch = true;
         }
         if (m_ClientOfferId == offerId) {
             m_ClientOfferId.clear();
@@ -527,6 +530,9 @@ public:
             send("POST", QStringLiteral("/sds/v1/clipboard-offer/%1/cancel").arg(offerId),
                  QUrlQuery(), QByteArray(), QByteArray(), {}, kJsonTimeoutMs, kMaxJsonResponse,
                  [](const HttpResult&) {});
+        }
+        if (resetActiveBatch) {
+            startNextDrop();
         }
     }
 
@@ -538,10 +544,18 @@ public:
         if (offer.offerId != m_ClientOfferId || offer.entries.isEmpty()) {
             return;
         }
-        if (m_BatchUpload && m_BatchUpload->isClipboardOffer) {
-            m_BatchUpload.reset();
+        if (m_BatchUpload) {
+            if (m_BatchUpload->isClipboardOffer) {
+                m_BatchUpload.reset();
+            }
+            else {
+                failBatchUpload(QStringLiteral("Drop canceled by clipboard transfer"), true, false);
+            }
         }
         startBatchUpload(true, offer.offerId, 0.5, 0.5, offer.entries);
+        if (!m_BatchUpload) {
+            startNextDrop();
+        }
     }
 
     void doFetchLazyClipboardOffer(const LazyClipboardOffer& offer,
@@ -581,6 +595,7 @@ public:
         abortLazyFetchLocked(QStringLiteral("Superseded"));
 
         auto fetch = std::make_unique<LazyFetch>();
+        fetch->token = ++m_NextLazyFetchToken;
         fetch->offer = offer;
         fetch->stageDir = stageDir;
         // Copied, not moved: completeFail() below must still be able to finish the result,
@@ -1034,6 +1049,7 @@ private:
                         m_ClientOfferId.clear();
                         if (m_BatchUpload && m_BatchUpload->isClipboardOffer) {
                             m_BatchUpload.reset();
+                            startNextDrop();
                         }
                         ClientEvent ev;
                         ev.type = ClientEvent::CapabilitiesChanged;
@@ -2408,6 +2424,7 @@ private:
 
     struct BatchUpload
     {
+        quint64 id = 0;
         bool isClipboardOffer = false;
         double nx = 0.5;
         double ny = 0.5;
@@ -2424,6 +2441,7 @@ private:
 
     struct LazyFetch
     {
+        quint64 token = 0;
         LazyClipboardOffer offer;
         QString stageDir;
         std::shared_ptr<LazyTransferResult> result;
@@ -2518,15 +2536,16 @@ private:
         q.addQueryItem(QStringLiteral("offset"), QString::number(f->offset));
         q.addQueryItem(QStringLiteral("length"), QString::number(std::max<qint64>(1, want)));
 
+        const quint64 token = f->token;
         const QString offerId = f->offer.offerId;
         const int idx = f->entryIdx;
         const qint64 offset = f->offset;
         const QString urlPath = QStringLiteral("/sds/v1/clipboard-offer/%1/entries/%2").arg(offerId, entry.id);
 
         send("GET", urlPath, q, QByteArray(), QByteArray(), {}, kChunkIdleTimeoutMs, chunkMax,
-             [this, offerId, idx, offset, want](const HttpResult& r) {
+             [this, token, offerId, idx, offset, want](const HttpResult& r) {
             LazyFetch* f = m_LazyFetch.get();
-            if (f == nullptr || f->offer.offerId != offerId || f->entryIdx != idx || f->offset != offset) {
+            if (f == nullptr || f->token != token || f->offer.offerId != offerId || f->entryIdx != idx || f->offset != offset) {
                 return;
             }
             if (r.pinFailure) {
@@ -2607,7 +2626,14 @@ private:
 
             if ((r.status == 429 || r.status >= 500 || r.status == 0) && ++f->attempts <= kMaxChunkAttempts) {
                 const int delay = r.status == 429 ? retryAfterMs(r, backoffMs(f->attempts)) : backoffMs(f->attempts);
-                later(delay, [this]() { fetchLazyNextChunk(); });
+                later(delay, [this, token, offerId, idx, offset]() {
+                    LazyFetch* cur = m_LazyFetch.get();
+                    if (cur == nullptr || cur->token != token || cur->offer.offerId != offerId ||
+                            cur->entryIdx != idx || cur->offset != offset) {
+                        return;
+                    }
+                    fetchLazyNextChunk();
+                });
                 return;
             }
             abortLazyFetchLocked(QStringLiteral("Host clipboard item is no longer available"));
@@ -2728,6 +2754,7 @@ private:
                           const QList<ClipboardEntryMeta>& metas)
     {
         auto batch = std::make_unique<BatchUpload>();
+        batch->id = ++m_NextBatchId;
         batch->isClipboardOffer = isClipboardOffer;
         batch->remoteId = existingRemoteId;
         batch->nx = nx;
@@ -2783,7 +2810,7 @@ private:
         }
     }
 
-    void failBatchUpload(const QString& message, bool cancelOnHost)
+    void failBatchUpload(const QString& message, bool cancelOnHost, bool startQueuedDrop = true)
     {
         std::unique_ptr<BatchUpload> batch = std::move(m_BatchUpload);
         if (!batch) {
@@ -2807,13 +2834,15 @@ private:
             ev.name = batch->display;
             ev.message = message;
             emitEvent(ev);
-            startNextDrop();
         }
         else {
             if (m_ClientOfferId == batch->remoteId) {
                 m_ClientOfferId.clear();
             }
             notice(message);
+        }
+        if (startQueuedDrop) {
+            startNextDrop();
         }
     }
 
@@ -2835,12 +2864,13 @@ private:
             {QStringLiteral("ny"), b->ny},
             {QStringLiteral("files"), filesArr}
         };
+        const quint64 batchId = b->id;
         send("POST", QStringLiteral("/sds/v1/drops"), QUrlQuery(),
              QJsonDocument(body).toJson(QJsonDocument::Compact),
              QByteArrayLiteral("application/json"), {}, kJsonTimeoutMs, kMaxJsonResponse,
-             [this](const HttpResult& r) {
+             [this, batchId](const HttpResult& r) {
             BatchUpload* b = m_BatchUpload.get();
-            if (b == nullptr || b->isClipboardOffer) {
+            if (b == nullptr || b->id != batchId || b->isClipboardOffer) {
                 return;
             }
             if (r.pinFailure) {
@@ -2872,7 +2902,13 @@ private:
                 failBatchUpload(QStringLiteral("The host does not have enough free space for %1").arg(b->display), false);
             }
             else if (r.status == 429 && ++b->completeAttempts <= kMaxCreateAttempts) {
-                later(retryAfterMs(r, backoffMs(b->completeAttempts)), [this]() { createDropOnHost(); });
+                later(retryAfterMs(r, backoffMs(b->completeAttempts)), [this, batchId]() {
+                    BatchUpload* cur = m_BatchUpload.get();
+                    if (cur == nullptr || cur->id != batchId || cur->isClipboardOffer) {
+                        return;
+                    }
+                    createDropOnHost();
+                });
             }
             else {
                 failBatchUpload(QStringLiteral("Cannot drop %1").arg(b->display), false);
@@ -2897,9 +2933,9 @@ private:
         }
         const QString url = QStringLiteral("/sds/v1/clipboard-offer/%1/entries/%2").arg(b->remoteId, entry->id);
         send("POST", url, QUrlQuery(), QByteArray(), QByteArray(), {}, kJsonTimeoutMs, kMaxJsonResponse,
-             [this, remoteId = b->remoteId, idx = b->entryIdx](const HttpResult& r) {
+             [this, batchId = b->id, remoteId = b->remoteId, idx = b->entryIdx](const HttpResult& r) {
             BatchUpload* b = m_BatchUpload.get();
-            if (b == nullptr || b->remoteId != remoteId || b->entryIdx != idx) {
+            if (b == nullptr || b->id != batchId || b->remoteId != remoteId || b->entryIdx != idx) {
                 return;
             }
             if (r.pinFailure) {
@@ -2969,13 +3005,15 @@ private:
             q.addQueryItem(QStringLiteral("index"), QString::number(entry->index));
         }
 
+        const quint64 batchId = b->id;
         const qint64 sentOffset = entry->offset;
         const int idx = b->entryIdx;
         const QString remoteId = b->remoteId;
         send("PUT", url, q, data, QByteArrayLiteral("application/octet-stream"), {},
-             kChunkIdleTimeoutMs, kMaxJsonResponse, [this, remoteId, idx, sentOffset, dataSize = data.size()](const HttpResult& r) {
+             kChunkIdleTimeoutMs, kMaxJsonResponse, [this, batchId, remoteId, idx, sentOffset, dataSize = data.size()](const HttpResult& r) {
             BatchUpload* b = m_BatchUpload.get();
-            if (b == nullptr || b->remoteId != remoteId || b->entryIdx != idx) {
+            if (b == nullptr || b->id != batchId || b->remoteId != remoteId || b->entryIdx != idx ||
+                    b->entries[idx]->offset != sentOffset) {
                 return;
             }
             if (r.pinFailure) {
@@ -2985,7 +3023,15 @@ private:
             BatchEntry* entry = b->entries[idx].get();
             if (r.status == 200) {
                 qint64 nextOff = sentOffset + dataSize;
-                jsonToInt64(r.json.value(QStringLiteral("offset")), &nextOff);
+                if (r.json.contains(QStringLiteral("offset")) &&
+                        !jsonToInt64(r.json.value(QStringLiteral("offset")), &nextOff)) {
+                    failBatchUpload(QStringLiteral("Unexpected response from the host"), true);
+                    return;
+                }
+                if (nextOff != sentOffset + dataSize || nextOff > entry->size) {
+                    failBatchUpload(QStringLiteral("Unexpected response from the host"), true);
+                    return;
+                }
                 b->uploadedBytes += std::max<qint64>(0, nextOff - entry->offset);
                 entry->offset = nextOff;
                 entry->attempts = 0;
@@ -3001,19 +3047,39 @@ private:
                 qint64 expected = -1;
                 if (jsonToInt64(r.json.value(QStringLiteral("expected_offset")), &expected) &&
                         expected >= 0 && expected <= entry->size && ++entry->conflicts <= kMaxUploadConflicts) {
-                    if (expected < entry->hashedOffset) {
-                        entry->sha.reset();
-                        entry->hashedOffset = 0;
-                        entry->file.seek(0);
-                        qint64 rem = expected;
+                    if (expected != entry->hashedOffset) {
+                        qint64 rem = 0;
+                        if (expected < entry->hashedOffset) {
+                            entry->sha.reset();
+                            entry->hashedOffset = 0;
+                            if (!entry->file.seek(0)) {
+                                failBatchUpload(QStringLiteral("Cannot read %1").arg(elide(entry->name)), true);
+                                return;
+                            }
+                            rem = expected;
+                        }
+                        else {
+                            if (!entry->file.seek(entry->hashedOffset)) {
+                                failBatchUpload(QStringLiteral("Cannot read %1").arg(elide(entry->name)), true);
+                                return;
+                            }
+                            rem = expected - entry->hashedOffset;
+                        }
                         while (rem > 0) {
                             QByteArray buf = entry->file.read(std::min<qint64>(kHashSliceBytes, rem));
-                            if (buf.isEmpty()) break;
+                            if (buf.isEmpty()) {
+                                break;
+                            }
                             entry->sha.addData(buf);
                             entry->hashedOffset += buf.size();
                             rem -= buf.size();
                         }
+                        if (rem > 0) {
+                            failBatchUpload(QStringLiteral("Cannot read %1").arg(elide(entry->name)), true);
+                            return;
+                        }
                     }
+                    b->uploadedBytes = std::max<qint64>(0, b->uploadedBytes + (expected - entry->offset));
                     entry->offset = expected;
                     sendBatchNextChunk();
                     return;
@@ -3021,7 +3087,14 @@ private:
             }
             if ((r.status == 429 || r.status >= 500 || r.status == 0) && ++entry->attempts <= kMaxChunkAttempts) {
                 const int delay = r.status == 429 ? retryAfterMs(r, backoffMs(entry->attempts)) : backoffMs(entry->attempts);
-                later(delay, [this]() { sendBatchNextChunk(); });
+                later(delay, [this, batchId, remoteId, idx, sentOffset]() {
+                    BatchUpload* cur = m_BatchUpload.get();
+                    if (cur == nullptr || cur->id != batchId || cur->remoteId != remoteId ||
+                            cur->entryIdx != idx || cur->entries[idx]->offset != sentOffset) {
+                        return;
+                    }
+                    sendBatchNextChunk();
+                });
                 return;
             }
             failBatchUpload(QStringLiteral("Sending %1 failed").arg(b->display), true);
@@ -3057,17 +3130,18 @@ private:
 
         send("POST", url, QUrlQuery(), QJsonDocument(body).toJson(QJsonDocument::Compact),
              QByteArrayLiteral("application/json"), {}, kCompleteTimeoutMs, kMaxJsonResponse,
-             [this, remoteId = b->remoteId](const HttpResult& r) {
-            std::unique_ptr<BatchUpload> batch = std::move(m_BatchUpload);
-            if (!batch || batch->remoteId != remoteId) {
+             [this, batchId = b->id, remoteId = b->remoteId](const HttpResult& r) {
+            if (!m_BatchUpload || m_BatchUpload->id != batchId || m_BatchUpload->remoteId != remoteId) {
                 return;
             }
+            std::unique_ptr<BatchUpload> batch = std::move(m_BatchUpload);
             if (r.pinFailure) {
                 pinFailure();
                 return;
             }
             if (r.ok()) {
                 if (batch->isClipboardOffer) {
+                    startNextDrop();
                     return;
                 }
                 const QString delivered = r.json.value(QStringLiteral("delivered")).toString();
@@ -3088,6 +3162,8 @@ private:
         });
     }
 
+    quint64 m_NextBatchId = 0;
+    quint64 m_NextLazyFetchToken = 0;
     QString m_ClientOfferId;
     QList<DropRequest> m_DropQueue;
     std::unique_ptr<BatchUpload> m_BatchUpload;
@@ -3368,6 +3444,7 @@ private:
         }
 
         if (status == 401 || status == 403 || status == 404 ||
+            CertPinning::wasRejected(reply) ||
             reply->error() == QNetworkReply::SslHandshakeFailedError) {
             qInfo() << "Tile refinement stopped (status" << status << ", error" << reply->error() << ")";
             return;

@@ -99,8 +99,22 @@ ApplicationWindow {
         SdlGamepadKeyNavigation.enable()
     }
 
+    function updateWindowTitleForPc(pcName) {
+        if (isGuiLaunch) {
+            return
+        }
+        var formatted = StreamSessionManager.formatWindowTitle(pcName)
+        if (formatted.length > 0) {
+            window.title = formatted
+        }
+    }
+
     Component.onCompleted: {
         applyToolTipStyle(ToolTip.toolTip)
+
+        if (!isGuiLaunch && initialWindowTitle.length > 0) {
+            window.title = initialWindowTitle
+        }
 
         // Show the window according to the user's preferences
         if (!isGuiLaunch) {

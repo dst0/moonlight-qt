@@ -38,6 +38,7 @@ Item {
             toolBar.visible = false
 
             launcher.searchingComputer.connect(onSearchingComputer)
+            launcher.computerNameResolved.connect(window.updateWindowTitleForPc)
             launcher.searchingApp.connect(onSearchingApp)
             launcher.sessionCreated.connect(onSessionCreated)
             launcher.failed.connect(onLaunchFailed)

@@ -239,6 +239,11 @@ QVariantMap StreamSessionManager::streamMetrics(const QString& computerUuid) con
     return out;
 }
 
+QString StreamSessionManager::formatWindowTitle(const QString& computerName)
+{
+    return WindowActivation::formatPcWindowTitle(computerName);
+}
+
 void StreamSessionManager::setExecutableOverrideForTest(const QString& path, const QStringList& prefixArgs)
 {
     m_ExecutableOverride = path;
@@ -392,11 +397,17 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
     // Flush latest global and per-PC preferences to disk so the child process reads them.
     StreamingPreferences::get()->save();
 
+    QString sanitizedName = NvComputer::sanitizeHostName(computerName);
+    if (sanitizedName.isEmpty()) {
+        sanitizedName = trimmedUuid;
+    }
+
     auto* process = new QProcess(this);
     process->setWorkingDirectory(QDir::currentPath());
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("MOONLIGHT_METRICS_PIPE"), QStringLiteral("1"));
     env.insert(QStringLiteral("MOONLIGHT_CONTROL_PIPE"), QStringLiteral("1"));
+    env.insert(QStringLiteral("MOONLIGHT_COMPUTER_NAME"), sanitizedName);
     process->setProcessEnvironment(env);
 
     ActiveStream entry;

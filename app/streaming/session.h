@@ -122,6 +122,9 @@ public:
     static bool requestFocus();
     static void clearPendingFocus();
     Q_PROPERTY(QStringList launchWarnings MEMBER m_LaunchWarnings NOTIFY launchWarningsChanged);
+    Q_PROPERTY(QString computerName READ computerName CONSTANT)
+
+    QString computerName() const;
 
     static
     void getDecoderInfo(SDL_Window* window,
@@ -191,10 +194,11 @@ private:
 
     void toggleFullscreen();
 
+    void focusWindowOnMainThread();
+
     void notifyMouseEmulationMode(bool enabled);
 
     void updateOptimalWindowDisplayMode();
-    void focusWindowOnMainThread();
 
     enum class DecoderAvailability {
         None,

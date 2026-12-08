@@ -28,6 +28,7 @@ public:
 
 signals:
     void searchingComputer();
+    void computerNameResolved(QString computerName);
     void pairing(QString pcName, QString pin);
     void failed(QString text);
     void success();

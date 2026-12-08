@@ -4,6 +4,7 @@
 #include "streaming/session.h"
 
 #include <QCoreApplication>
+#include <QReadLocker>
 #include <QTimer>
 
 #define COMPUTER_SEEK_TIMEOUT 30000
@@ -79,6 +80,15 @@ public:
         // Occurs when searched computer is found
         case Event::ComputerFound:
             if (m_State == StateSeekComputer) {
+                QString resolvedName;
+                {
+                    QReadLocker lock(&event.computer->lock);
+                    resolvedName = event.computer->name;
+                }
+                if (!resolvedName.trimmed().isEmpty()) {
+                    emit q->computerNameResolved(resolvedName);
+                }
+
                 if (event.computer->pairState == NvComputer::PS_PAIRED) {
                     m_State = StateSeekApp;
                     m_Computer = event.computer;

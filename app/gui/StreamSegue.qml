@@ -29,7 +29,9 @@ Item {
 
     FileDialog {
         id: sdsSendFileDialog
-        title: qsTr("Send files to the host")
+        title: (session && session.computerName)
+               ? qsTr("Send files to %1").arg(session.computerName)
+               : qsTr("Send files to the host")
         nameFilters: [qsTr("All files (*)")]
 
         Component.onCompleted: {
@@ -155,6 +157,10 @@ Item {
     StackView.onActivated: {
         // Hide the toolbar before we start loading
         toolBar.visible = false
+
+        if (session && session.computerName) {
+            window.updateWindowTitleForPc(session.computerName)
+        }
 
         // Hook up our signals
         session.stageStarting.connect(stageStarting)

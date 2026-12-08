@@ -11,6 +11,7 @@
 #include <QJsonObject>
 #include <QMetaMethod>
 #include <QMetaObject>
+#include <QSet>
 #include <QStandardPaths>
 #include <QTimer>
 
