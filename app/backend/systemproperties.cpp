@@ -1,7 +1,12 @@
 #include "systemproperties.h"
 #include "utils.h"
 
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
 #include <QGuiApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLibraryInfo>
 #include <QStyleHints>
 
@@ -11,6 +16,44 @@
 #ifdef Q_OS_WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#endif
+
+#ifdef Q_OS_DARWIN
+namespace {
+QString readMacBuildCommit()
+{
+    if (!QCoreApplication::instance()) {
+        return {};
+    }
+
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (appDir.isEmpty()) {
+        return {};
+    }
+
+    QFile buildFile(QDir(appDir).filePath(QStringLiteral("../Resources/sds-build.json")));
+    if (!buildFile.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+
+    const QJsonDocument doc = QJsonDocument::fromJson(buildFile.readAll());
+    if (!doc.isObject()) {
+        return {};
+    }
+
+    const QJsonObject obj = doc.object();
+    const QString commit = obj.value(QStringLiteral("client_commit")).toString().trimmed();
+    if (commit.isEmpty()) {
+        return {};
+    }
+
+    QString shortCommit = commit.left(8);
+    if (obj.value(QStringLiteral("client_dirty")).toBool(false)) {
+        shortCommit += QStringLiteral(" (dirty)");
+    }
+    return shortCommit;
+}
+}
 #endif
 
 class SystemPropertyQueryThread : public QThread
@@ -55,6 +98,7 @@ SystemProperties::SystemProperties()
 
 #ifdef Q_OS_DARWIN
     isDarwin = true;
+    buildCommit = readMacBuildCommit();
 #else
     isDarwin = false;
 #endif
