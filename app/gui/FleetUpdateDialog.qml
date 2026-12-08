@@ -692,12 +692,16 @@ NavigableDialog {
                 spacing: 12
 
                 Label {
-                    text: UpdateManager.currentStage.length > 0 ? UpdateManager.currentStage : qsTr("Ready")
+                    readonly property string normalizedStage: (UpdateManager.currentStage || "").replace(/\s+/g, " ").trim()
+                    text: normalizedStage.length > 0 ? normalizedStage : qsTr("Ready")
                     textFormat: Text.PlainText
                     font.pixelSize: 12
                     color: dialog.textPrimary
                     elide: Text.ElideRight
+                    maximumLineCount: 1
+                    clip: true
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     Layout.alignment: Qt.AlignVCenter
                 }
 
@@ -710,6 +714,7 @@ NavigableDialog {
                     bottomPadding: 2
                     leftPadding: 8
                     rightPadding: 8
+                    Layout.minimumWidth: implicitWidth
                     Layout.alignment: Qt.AlignVCenter
                     contentItem: Label {
                         text: showLogsBtn.text
