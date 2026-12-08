@@ -1250,6 +1250,7 @@ int main(int argc, char *argv[])
     QmlNetworkPolicy::install(engine);
     engine.addImageProvider(QStringLiteral("tinted"), new TintedImageProvider());
     QString initialView;
+    QString initialTargetPc;
     bool hasGUI = true;
 
     switch (commandLineParserResult) {
@@ -1264,6 +1265,10 @@ int main(int argc, char *argv[])
             streamParser.parse(appArguments, preferences);
             QString host    = streamParser.getHost();
             QString appName = streamParser.getAppName();
+            initialTargetPc = NvComputer::sanitizeHostName(qEnvironmentVariable("MOONLIGHT_COMPUTER_NAME"));
+            if (initialTargetPc.isEmpty() && !streamParser.isStreamWindowLaunch()) {
+                initialTargetPc = NvComputer::sanitizeHostName(host);
+            }
             auto launcher   = new CliStartStream::Launcher(host, appName, preferences, &app);
             launcher->setStreamWindowLaunch(streamParser.isStreamWindowLaunch());
             engine.rootContext()->setContextProperty("launcher", launcher);
@@ -1274,6 +1279,10 @@ int main(int argc, char *argv[])
             initialView = "qrc:/gui/CliQuitStreamSegue.qml";
             QuitCommandLineParser quitParser;
             quitParser.parse(appArguments);
+            initialTargetPc = NvComputer::sanitizeHostName(qEnvironmentVariable("MOONLIGHT_COMPUTER_NAME"));
+            if (initialTargetPc.isEmpty()) {
+                initialTargetPc = NvComputer::sanitizeHostName(quitParser.getHost());
+            }
             auto launcher = new CliQuitStream::Launcher(quitParser.getHost(), &app);
             engine.rootContext()->setContextProperty("launcher", launcher);
             break;
@@ -1283,6 +1292,10 @@ int main(int argc, char *argv[])
             initialView = "qrc:/gui/CliPair.qml";
             PairCommandLineParser pairParser;
             pairParser.parse(appArguments);
+            initialTargetPc = NvComputer::sanitizeHostName(qEnvironmentVariable("MOONLIGHT_COMPUTER_NAME"));
+            if (initialTargetPc.isEmpty()) {
+                initialTargetPc = NvComputer::sanitizeHostName(pairParser.getHost());
+            }
             auto launcher = new CliPair::Launcher(pairParser.getHost(), pairParser.getPredefinedPin(), &app);
             engine.rootContext()->setContextProperty("launcher", launcher);
             break;
@@ -1299,8 +1312,11 @@ int main(int argc, char *argv[])
     }
 
     if (hasGUI) {
+        const bool isGuiLaunch = (commandLineParserResult == GlobalCommandLineParser::NormalStartRequested);
         engine.rootContext()->setContextProperty("initialView", initialView);
-        engine.rootContext()->setContextProperty("isGuiLaunch", commandLineParserResult == GlobalCommandLineParser::NormalStartRequested);
+        engine.rootContext()->setContextProperty("isGuiLaunch", isGuiLaunch);
+        engine.rootContext()->setContextProperty("initialWindowTitle",
+                                                 isGuiLaunch ? QString() : WindowActivation::formatPcWindowTitle(initialTargetPc));
 
         // Load the main.qml file
         engine.load(QUrl(QStringLiteral("qrc:/gui/main.qml")));

@@ -22,6 +22,7 @@ Item {
         if (!launcher.isExecuted()) {
             toolBar.visible = false
             launcher.searchingComputer.connect(onSearchingComputer)
+            launcher.computerNameResolved.connect(window.updateWindowTitleForPc)
             launcher.quittingApp.connect(onQuittingApp)
             launcher.failed.connect(onFailure)
             launcher.execute(ComputerManager)

@@ -380,6 +380,64 @@ private slots:
                     false, QString(),
                     false, QStringList(), QStringLiteral("wayland"));
         QVERIFY(!nonLinuxHostOmitted.contains(QStringLiteral("sdsDisplayBackend")));
+
+        const QString emptyBackendOmitted = SdsLaunch::buildLaunchExtraQueryParams(
+                    false, true, true, StreamingPreferences::HEC_AUTO,
+                    pc.sdsAdapters, QString(), true, false, false,
+                    false, QString(),
+                    true, pc.sdsDisplayBackends, QString());
+        QVERIFY(!emptyBackendOmitted.contains(QStringLiteral("sdsDisplayBackend")));
+
+        // Default display backend not present in sdsDisplayBackends must be rejected
+        const QString mismatchedDefaultInfo = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<hostname>sds-host-x11-only</hostname>"
+            "<appversion>7.1.431.-1</appversion>"
+            "<uniqueid>0123456789ABCDEF</uniqueid>"
+            "<HttpsPort>47984</HttpsPort>"
+            "<ExternalPort>47989</ExternalPort>"
+            "<sdsVersion>1</sdsVersion>"
+            "<sdsFeatures>host_display_backend</sdsFeatures>"
+            "<sdsDisplayBackends>x11</sdsDisplayBackends>"
+            "<sdsDefaultDisplayBackend>wayland</sdsDefaultDisplayBackend>"
+            "</root>");
+        NvComputer mismatchedDefaultPc(http, mismatchedDefaultInfo);
+        QCOMPARE(mismatchedDefaultPc.sdsDisplayBackends, (QStringList{QStringLiteral("x11")}));
+        QVERIFY(mismatchedDefaultPc.sdsDefaultDisplayBackend.isEmpty());
+
+        // NvComputer::update() updates/clears sdsDisplayBackends & sdsDefaultDisplayBackend across host switches
+        const QString singleBackendInfo = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<hostname>sds-host-linux</hostname>"
+            "<appversion>7.1.431.-1</appversion>"
+            "<uniqueid>0123456789ABCDEF</uniqueid>"
+            "<HttpsPort>47984</HttpsPort>"
+            "<ExternalPort>47989</ExternalPort>"
+            "<sdsVersion>1</sdsVersion>"
+            "<sdsFeatures>host_display_backend</sdsFeatures>"
+            "<sdsDisplayBackends>x11</sdsDisplayBackends>"
+            "<sdsDefaultDisplayBackend>x11</sdsDefaultDisplayBackend>"
+            "</root>");
+        NvComputer singleBackendPc(http, singleBackendInfo);
+        QVERIFY(pc.update(singleBackendPc));
+        QCOMPARE(pc.sdsDisplayBackends, (QStringList{QStringLiteral("x11")}));
+        QCOMPARE(pc.sdsDefaultDisplayBackend, QStringLiteral("x11"));
+
+        const QString nonLinuxInfo = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<hostname>sds-host-windows</hostname>"
+            "<appversion>7.1.431.-1</appversion>"
+            "<uniqueid>0123456789ABCDEF</uniqueid>"
+            "<HttpsPort>47984</HttpsPort>"
+            "<ExternalPort>47989</ExternalPort>"
+            "<sdsVersion>1</sdsVersion>"
+            "<sdsFeatures>clipboard,files</sdsFeatures>"
+            "</root>");
+        NvComputer nonLinuxPc(http, nonLinuxInfo);
+        QVERIFY(pc.update(nonLinuxPc));
+        QVERIFY(pc.sdsDisplayBackends.isEmpty());
+        QVERIFY(pc.sdsDefaultDisplayBackend.isEmpty());
+        QVERIFY(!pc.hasSdsFeature(QStringLiteral("host_display_backend")));
     }
 
     void startAppSdsChromaModeSignalsPacked444WithoutHdrMode()

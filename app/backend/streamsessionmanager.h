@@ -58,6 +58,7 @@ public:
     Q_INVOKABLE bool stopStream(const QString& computerUuid, bool force = false);
     Q_INVOKABLE void stopAllStreams();
     Q_INVOKABLE QVariantMap streamMetrics(const QString& computerUuid) const;
+    Q_INVOKABLE static QString formatWindowTitle(const QString& computerName);
 
     void setExecutableOverrideForTest(const QString& path, const QStringList& prefixArgs = QStringList());
     void setHostMetricsTargetForTest(const QString& computerUuid, const HostMetricsTarget& target);

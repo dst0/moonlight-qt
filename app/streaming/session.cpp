@@ -718,6 +718,22 @@ void Session::clearStreamSecrets()
     OPENSSL_cleanse(m_StreamConfig.remoteInputAesIv, sizeof(m_StreamConfig.remoteInputAesIv));
 }
 
+QString Session::computerName() const
+{
+    if (m_Computer != nullptr) {
+        QReadLocker lock(&m_Computer->lock);
+        const QString trimmed = NvComputer::sanitizeHostName(m_Computer->name);
+        if (!trimmed.isEmpty()) {
+            return trimmed;
+        }
+        const QString addr = NvComputer::sanitizeHostName(m_Computer->activeAddress.address());
+        if (!addr.isEmpty()) {
+            return addr;
+        }
+    }
+    return NvComputer::sanitizeHostName(qEnvironmentVariable("MOONLIGHT_COMPUTER_NAME"));
+}
+
 void Session::requestSdsFilePicker()
 {
     if (m_SdsFilePicker.isOpen() || m_Sds == nullptr || !m_Sds->requestFilePicker()) {
@@ -2447,13 +2463,11 @@ void Session::exec()
 #endif
     }
 
-    // We use only the computer name on macOS to match Apple conventions where the
-    // app name is featured in the menu bar and the document name is in the title bar.
-#ifdef Q_OS_DARWIN
-    std::string windowName = QString(m_Computer->name).toStdString();
-#else
-    std::string windowName = QString(m_Computer->name + " - Moonlight").toStdString();
-#endif
+    QString formattedWindowTitle = WindowActivation::formatPcWindowTitle(computerName());
+    if (formattedWindowTitle.isEmpty()) {
+        formattedWindowTitle = QStringLiteral("Moonlight");
+    }
+    const std::string windowName = formattedWindowTitle.toStdString();
 
     Uint32 windowFlags = defaultWindowFlags | StreamUtils::getPlatformWindowFlags();
 #if defined(Q_OS_LINUX) && SDL_VERSION_ATLEAST(2, 0, 6)
@@ -2536,6 +2550,21 @@ void Session::exec()
     // Enter full screen if requested
     if (m_IsFullScreen) {
         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+    }
+
+    SDL_SetWindowTitle(m_Window, windowName.c_str());
+
+    {
+        bool pendingFocus = false;
+        {
+            std::lock_guard<std::mutex> lock(s_FocusMutex);
+            s_FocusSession = this;
+            pendingFocus = s_FocusPending;
+            s_FocusPending = false;
+        }
+        if (pendingFocus) {
+            focusWindowOnMainThread();
+        }
     }
 
     bool needsFirstEnterCapture = false;
@@ -3028,6 +3057,9 @@ void Session::exec()
                     emit displayLaunchError(tr("Unable to initialize video decoder. Please check your streaming settings and try again."));
                     goto DispatchDeferredCleanup;
                 }
+
+                // Ensure the window title stays set if SDL recreated the window during decoder setup.
+                SDL_SetWindowTitle(m_Window, windowName.c_str());
 
                 // As of SDL 2.0.12, SDL_RecreateWindow() doesn't carry over mouse capture
                 // or mouse hiding state to the new window. By capturing after the decoder

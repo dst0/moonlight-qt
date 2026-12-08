@@ -42,6 +42,9 @@ constexpr qint64 kMaxTiffDecodedBytes = 128LL * 1024 * 1024;
 // At most four retired 8-MiB stages plus one current stage; native file managers
 // can finish an already-started local read for 60 seconds after retirement.
 constexpr qint64 kFileReadGraceMs = 60000;
+struct FileStage;
+void trackStageDirectoryEntries(FileStage& stage);
+
 struct FileStage {
     QString path;
     int directory = -1;
@@ -50,6 +53,7 @@ struct FileStage {
     ~FileStage()
     {
         if (directory < 0) return;
+        trackStageDirectoryEntries(*this);
         for (const auto& entry : entries) {
             struct stat current{};
             if (::fstatat(directory, entry.first.constData(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
@@ -310,6 +314,50 @@ bool writeVerifiedStageFile(FileStage& stage, const QString& fileName, const QBy
         *error = QStringLiteral("Cannot protect or persist clipboard file: %1").arg(QString::fromLocal8Bit(strerror(errno)));
     }
     return ok;
+}
+
+void trackStageDirectoryEntries(FileStage& stage)
+{
+    if (stage.directory < 0) {
+        return;
+    }
+    struct stat dirSt{};
+    if (::fstat(stage.directory, &dirSt) != 0 || !S_ISDIR(dirSt.st_mode) ||
+            dirSt.st_dev != stage.identity.st_dev || dirSt.st_ino != stage.identity.st_ino) {
+        return;
+    }
+    int dupFd = ::dup(stage.directory);
+    if (dupFd < 0) {
+        return;
+    }
+    DIR* dir = ::fdopendir(dupFd);
+    if (dir == nullptr) {
+        ::close(dupFd);
+        return;
+    }
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        const QByteArray name(ent->d_name);
+        struct stat st{};
+        if (::fstatat(stage.directory, name.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+                !S_ISREG(st.st_mode)) {
+            continue;
+        }
+        bool alreadyTracked = false;
+        for (const auto& existing : std::as_const(stage.entries)) {
+            if (existing.first == name && existing.second.st_dev == st.st_dev &&
+                    existing.second.st_ino == st.st_ino) {
+                alreadyTracked = true;
+                break;
+            }
+        }
+        if (!alreadyTracked) {
+            stage.entries.append({name, st});
+        }
+    }
+    ::closedir(dir);
 }
 
 void trackExistingStagedPaths(FileStage& stage, const QStringList& stagedPaths)
@@ -771,6 +819,7 @@ public:
     {
         auto stage = m_PendingStages.take(stageDir);
         if (stage) {
+            trackStageDirectoryEntries(*stage);
             retiredFileStages().append({std::chrono::steady_clock::now() + std::chrono::milliseconds(kFileReadGraceMs), stage});
             reapStages();
         }
@@ -1019,6 +1068,7 @@ private:
         if (retirePendingStages) {
             for (const auto& pending : std::as_const(m_PendingStages)) {
                 if (pending) {
+                    trackStageDirectoryEntries(*pending);
                     retiredFileStages().append({std::chrono::steady_clock::now() + std::chrono::milliseconds(kFileReadGraceMs), pending});
                 }
             }

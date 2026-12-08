@@ -369,7 +369,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
             }
         }
         const QString defaultDb = NvHTTP::getXmlString(serverInfo, "sdsDefaultDisplayBackend").trimmed().toLower();
-        if (defaultDb == "wayland" || defaultDb == "x11") {
+        if ((defaultDb == "wayland" || defaultDb == "x11") && this->sdsDisplayBackends.contains(defaultDb)) {
             this->sdsDefaultDisplayBackend = defaultDb;
         }
 
