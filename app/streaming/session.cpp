@@ -2508,20 +2508,6 @@ void Session::exec()
 
     m_InputHandler->setWindow(m_Window);
 
-    FocusSessionRegistration focusRegistration(this);
-    {
-        bool pendingFocus = false;
-        {
-            std::lock_guard<std::mutex> lock(s_FocusMutex);
-            s_FocusSession = this;
-            pendingFocus = s_FocusPending;
-            s_FocusPending = false;
-        }
-        if (pendingFocus) {
-            focusWindowOnMainThread();
-        }
-    }
-
     QSvgRenderer svgIconRenderer(QString(":/res/moonlight.svg"));
     QImage svgImage(ICON_SIZE, ICON_SIZE, QImage::Format_RGBA8888);
     svgImage.fill(0);
@@ -2554,6 +2540,7 @@ void Session::exec()
 
     SDL_SetWindowTitle(m_Window, windowName.c_str());
 
+    FocusSessionRegistration focusRegistration(this);
     {
         bool pendingFocus = false;
         {

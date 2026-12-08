@@ -106,6 +106,7 @@ StreamSessionManager::~StreamSessionManager()
         }
         cancelHostMetricsReply(*it);
         cancelStopKillTimer(*it);
+        const bool alreadyStopping = it->stopping;
         QProcess* proc = it->process;
         m_Streams.erase(it);
         if (!proc) {
@@ -113,7 +114,9 @@ StreamSessionManager::~StreamSessionManager()
         }
         proc->disconnect(this);
         if (proc->state() != QProcess::NotRunning) {
-            proc->terminate();
+            if (!alreadyStopping) {
+                proc->terminate();
+            }
             if (!proc->waitForFinished(3000)) {
                 proc->kill();
                 proc->waitForFinished(1000);

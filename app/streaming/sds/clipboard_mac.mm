@@ -335,6 +335,7 @@ void trackStageDirectoryEntries(FileStage& stage)
         ::close(dupFd);
         return;
     }
+    ::rewinddir(dir);
     while (struct dirent* ent = ::readdir(dir)) {
         if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) {
             continue;
@@ -1115,6 +1116,11 @@ private:
 std::unique_ptr<IClipboardBackend> createPlatformClipboard(const QString& privatePasteboardName)
 {
     return std::make_unique<MacClipboard>(privatePasteboardName);
+}
+
+void flushRetiredFileStagesForTest()
+{
+    retiredFileStages().clear();
 }
 
 } // namespace Sds
