@@ -1092,10 +1092,12 @@ void UpdateManager::checkForUpdates()
     if (m_StatusTimeoutTimer) {
         m_StatusTimeoutTimer->start();
     }
-    m_StatusProcess->start(m_InstallerPath, args);
     const QByteArray payload = buildHostSpecsJson();
-    m_StatusProcess->write(payload);
-    m_StatusProcess->closeWriteChannel();
+    m_StatusProcess->start(m_InstallerPath, args);
+    if (m_StatusProcess) {
+        m_StatusProcess->write(payload);
+        m_StatusProcess->closeWriteChannel();
+    }
 }
 
 void UpdateManager::onStatusProcessTimeout()
@@ -1475,8 +1477,10 @@ void UpdateManager::startUpdate(bool includeHosts,
     });
 
     m_UpdateProcess->start(m_InstallerPath, args);
-    m_UpdateProcess->write(payload);
-    m_UpdateProcess->closeWriteChannel();
+    if (m_UpdateProcess) {
+        m_UpdateProcess->write(payload);
+        m_UpdateProcess->closeWriteChannel();
+    }
 }
 
 void UpdateManager::onUpdateReadyReadStdout()
@@ -1632,9 +1636,7 @@ void UpdateManager::onUpdateProcessFinished(int exitCode, QProcess::ExitStatus e
     const bool ok = !wasCancelled &&
                     (exitStatus == QProcess::NormalExit && exitCode == 0 && m_LastError.isEmpty());
     if (wasCancelled) {
-        if (m_LastError.isEmpty()) {
-            m_LastError = tr("Fleet update cancelled.");
-        }
+        m_LastError = tr("Fleet update cancelled.");
         m_CurrentStage = tr("Update cancelled");
     } else if (!ok && m_LastError.isEmpty()) {
         m_LastError = tr("Fleet update finished with exit code %1").arg(exitCode);
@@ -1985,8 +1987,10 @@ bool UpdateManager::saveHostSshTarget(const QString& uuid,
         m_SaveHostTimeoutTimer->start();
     }
     m_SaveHostProcess->start(m_InstallerPath, args);
-    m_SaveHostProcess->closeWriteChannel();
-    return true;
+    if (m_SaveHostProcess) {
+        m_SaveHostProcess->closeWriteChannel();
+    }
+    return m_SavingHost;
 }
 
 void UpdateManager::onSaveHostTimeout()
