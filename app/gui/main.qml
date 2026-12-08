@@ -652,9 +652,14 @@ ApplicationWindow {
     }
 
     onClosing: function(close) {
-        if (isGuiLaunch && StreamSessionManager.activeStreamCount > 0 && !forceCloseConfirmed) {
+        if (isGuiLaunch && !forceCloseConfirmed &&
+                (UpdateManager.updating || StreamSessionManager.activeStreamCount > 0)) {
             close.accepted = false
-            closeActiveStreamsDialog.open()
+            if (UpdateManager.updating) {
+                closeActiveUpdateDialog.open()
+            } else {
+                closeActiveStreamsDialog.open()
+            }
         }
     }
 
@@ -676,12 +681,38 @@ ApplicationWindow {
     NavigableMessageDialog {
         id: quitConfirmationDialog
         standardButtons: Dialog.Yes | Dialog.No
-        text: isGuiLaunch && StreamSessionManager.activeStreamCount > 0
-              ? qsTr("Are you sure you want to quit? %1 active stream window(s) will be disconnected.").arg(StreamSessionManager.activeStreamCount)
-              : qsTr("Are you sure you want to quit?")
+        text: {
+            if (isGuiLaunch && UpdateManager.updating && StreamSessionManager.activeStreamCount > 0) {
+                return qsTr("Are you sure you want to quit? The active fleet update will be cancelled and %1 active stream window(s) will be disconnected.").arg(StreamSessionManager.activeStreamCount)
+            }
+            if (isGuiLaunch && UpdateManager.updating) {
+                return qsTr("Are you sure you want to quit? The active fleet update will be cancelled.")
+            }
+            if (isGuiLaunch && StreamSessionManager.activeStreamCount > 0) {
+                return qsTr("Are you sure you want to quit? %1 active stream window(s) will be disconnected.").arg(StreamSessionManager.activeStreamCount)
+            }
+            return qsTr("Are you sure you want to quit?")
+        }
         // For keyboard/gamepad navigation
         onAccepted: {
             forceCloseConfirmed = true
+            if (UpdateManager.updating) {
+                UpdateManager.cancelUpdate()
+            }
+            StreamSessionManager.stopAllStreams()
+            Qt.quit()
+        }
+    }
+
+    NavigableMessageDialog {
+        id: closeActiveUpdateDialog
+        standardButtons: Dialog.Yes | Dialog.No
+        text: StreamSessionManager.activeStreamCount > 0
+              ? qsTr("A fleet update is currently in progress and %1 active stream window(s) are running. Closing Moonlight will cancel the update and disconnect all streams. Quit anyway?").arg(StreamSessionManager.activeStreamCount)
+              : qsTr("A fleet update is currently in progress. Closing Moonlight will cancel the update. Quit anyway?")
+        onAccepted: {
+            forceCloseConfirmed = true
+            UpdateManager.cancelUpdate()
             StreamSessionManager.stopAllStreams()
             Qt.quit()
         }

@@ -31,6 +31,23 @@ NavigableDialog {
     property string editingHostKey: ""
     property string editingSshDraft: ""
 
+    function monospaceFontFamily() {
+        if (Qt.platform.os === "osx" || Qt.platform.os === "macos") return "Menlo"
+        if (Qt.platform.os === "windows") return "Consolas"
+        return "monospace"
+    }
+    readonly property string monoFontFamily: monospaceFontFamily()
+
+    function handleUpdatingChanged() {
+        if (UpdateManager.updating) {
+            dialog.editingHostKey = ""
+            dialog.editingSshDraft = ""
+        }
+    }
+
+    Component.onCompleted: UpdateManager.updatingChanged.connect(dialog.handleUpdatingChanged)
+    Component.onDestruction: UpdateManager.updatingChanged.disconnect(dialog.handleUpdatingChanged)
+
     function selectedHostKeysList() {
         var keys = []
         var list = UpdateManager.hosts
@@ -58,7 +75,7 @@ NavigableDialog {
     function deployStatusColor(status) {
         if (status === "updated" || status === "up_to_date" || status === "ok") return dialog.successColor
         if (status === "failed" || status === "rolled_back" || status === "error") return dialog.dangerColor
-        if (status === "pending" || status === "queued") return dialog.warnColor
+        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled") return dialog.warnColor
         return dialog.accentColor
     }
 
@@ -69,7 +86,7 @@ NavigableDialog {
         if (status === "failed" || status === "rolled_back" || status === "error") {
             return isDarkTheme ? "#351b1e" : "#ffebe9"
         }
-        if (status === "pending" || status === "queued") {
+        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled") {
             return isDarkTheme ? "#2d2515" : "#fff8c5"
         }
         return isDarkTheme ? "#1b2c44" : "#ddf4ff"
@@ -82,14 +99,14 @@ NavigableDialog {
         if (status === "failed" || status === "rolled_back" || status === "error") {
             return isDarkTheme ? "#8e2d2d" : "#ff8182"
         }
-        if (status === "pending" || status === "queued") {
+        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled") {
             return isDarkTheme ? "#6e5117" : "#d4a72c"
         }
         return isDarkTheme ? "#2f5785" : "#80ccff"
     }
 
-    width: Math.min(820, Math.max(360, overlayAvailW - 40))
-    height: Math.min(760, Math.max(320, overlayAvailH - 24))
+    width: Math.min(820, Math.min(overlayAvailW, Math.max(360, overlayAvailW - 40)))
+    height: Math.min(760, Math.min(overlayAvailH, Math.max(320, overlayAvailH - 24)))
     leftPadding: 18
     rightPadding: 18
     topPadding: 6
@@ -104,6 +121,11 @@ NavigableDialog {
 
     onOpened: {
         UpdateManager.checkForUpdates()
+        if (updateAllBtn.enabled) {
+            updateAllBtn.forceActiveFocus(Qt.TabFocus)
+        } else {
+            cancelOrCloseBtn.forceActiveFocus(Qt.TabFocus)
+        }
     }
 
     onClosed: {
@@ -147,7 +169,7 @@ NavigableDialog {
                     text: qsTr("Target origin/main: %1").arg(UpdateManager.targetSunshineCommitShort)
                     textFormat: Text.PlainText
                     font.pixelSize: 12
-                    font.family: "Menlo"
+                    font.family: dialog.monoFontFamily
                     color: dialog.accentColor
                     Layout.alignment: Qt.AlignVCenter
                 }
@@ -170,6 +192,7 @@ NavigableDialog {
     }
 
     contentItem: ColumnLayout {
+        clip: true
         spacing: 8
 
         InlineNoticeBanner {
@@ -179,29 +202,38 @@ NavigableDialog {
             text: qsTr("Active stream detected. Updating a host restarts Sunshine on that host; updating Moonlight will stop open stream windows and relaunch.")
         }
 
-        InlineNoticeBanner {
+        ScrollView {
+            id: lastErrorScroll
             Layout.fillWidth: true
+            Layout.preferredHeight: Math.min(96, lastErrorBanner.implicitHeight)
+            Layout.maximumHeight: 96
             visible: UpdateManager.lastError.length > 0
-            severity: "warning"
-            text: UpdateManager.lastError
+            clip: true
+            contentWidth: availableWidth
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            ScrollBar.vertical.policy: lastErrorBanner.implicitHeight > 96 ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+
+            InlineNoticeBanner {
+                id: lastErrorBanner
+                width: lastErrorScroll.availableWidth
+                severity: "warning"
+                text: UpdateManager.lastError
+            }
         }
 
         ScrollView {
             id: hostsScrollView
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.minimumHeight: dialog.showLogs ? 165 : 220
+            Layout.minimumHeight: 80
             clip: true
             contentWidth: availableWidth
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-            ScrollBar.vertical.policy: hostsScrollView.needsVerticalScroll ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
-
-            readonly property bool needsVerticalScroll: hostsListColumn.implicitHeight > availableHeight + 1
-            readonly property real scrollReserve: needsVerticalScroll ? 14 : 0
+            ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
             ColumnLayout {
                 id: hostsListColumn
-                width: Math.max(200, hostsScrollView.availableWidth - hostsScrollView.scrollReserve)
+                width: Math.max(200, hostsScrollView.availableWidth - 16)
                 spacing: 6
 
                 Label {
@@ -268,12 +300,13 @@ NavigableDialog {
                                 }
 
                                 Label {
-                                    text: modelData.name || modelData.hostIp
+                                    text: modelData.name || modelData.hostIp || ""
                                     textFormat: Text.PlainText
                                     font.bold: true
                                     font.pixelSize: 14
                                     color: dialog.textPrimary
                                     elide: Text.ElideRight
+                                    Layout.minimumWidth: 0
                                     Layout.maximumWidth: 220
                                     Layout.alignment: Qt.AlignVCenter
                                 }
@@ -282,8 +315,11 @@ NavigableDialog {
                                     text: modelData.hostIp || ""
                                     textFormat: Text.PlainText
                                     font.pixelSize: 12
-                                    font.family: "Menlo"
+                                    font.family: dialog.monoFontFamily
                                     color: dialog.textMuted
+                                    elide: Text.ElideRight
+                                    Layout.minimumWidth: 0
+                                    Layout.maximumWidth: 180
                                     Layout.alignment: Qt.AlignVCenter
                                 }
 
@@ -321,7 +357,7 @@ NavigableDialog {
                                 }
 
                                 Rectangle {
-                                    visible: hostCard.hostDeployStatus.length > 0
+                                    visible: hostCard.hostDeployStatus.length > 0 && hostCard.hostDeployStatus !== "info"
                                     radius: 4
                                     color: dialog.deployStatusBg(hostCard.hostDeployStatus)
                                     border.width: 1
@@ -352,21 +388,25 @@ NavigableDialog {
                                           .arg((modelData.currentCommitShort && modelData.currentCommitShort.length > 0) ? modelData.currentCommitShort : qsTr("unknown"))
                                           .arg((modelData.targetCommitShort && modelData.targetCommitShort.length > 0)
                                                ? modelData.targetCommitShort
-                                               : (UpdateManager.targetSunshineCommitShort || qsTr("checking")))
+                                               : (UpdateManager.targetSunshineCommitShort
+                                                  ? UpdateManager.targetSunshineCommitShort
+                                                  : (UpdateManager.checking ? qsTr("checking") : qsTr("unknown"))))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 12
-                                    font.family: "Menlo"
+                                    font.family: dialog.monoFontFamily
                                     color: dialog.textMuted
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
-                                    Layout.minimumWidth: 120
+                                    Layout.minimumWidth: 0
                                     Layout.alignment: Qt.AlignVCenter
                                 }
 
                                 Label {
                                     text: modelData.updateAvailable === true
                                           ? qsTr("Update available")
-                                          : (modelData.updateAvailable === false ? qsTr("Up to date") : qsTr("Checking..."))
+                                          : (modelData.updateAvailable === false
+                                             ? qsTr("Up to date")
+                                             : (UpdateManager.checking ? qsTr("Checking...") : qsTr("Unknown")))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 11
                                     font.bold: true
@@ -384,13 +424,19 @@ NavigableDialog {
                                 spacing: 8
 
                                 Label {
-                                    visible: !hostCard.editingSsh
-                                    text: qsTr("SSH: %1").arg((modelData.sshTarget && modelData.sshTarget.length > 0) ? modelData.sshTarget : qsTr("(auto-match failed)"))
+                                    readonly property bool hasSshTarget: !!(modelData.sshTarget && modelData.sshTarget.length > 0)
+                                    visible: !hostCard.editingSsh || UpdateManager.updating
+                                    text: hasSshTarget
+                                          ? qsTr("SSH: %1").arg(modelData.sshTarget)
+                                          : (UpdateManager.checking ? qsTr("SSH: checking...") : qsTr("SSH: (auto-match failed)"))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 12
-                                    font.family: "Menlo"
-                                    color: (modelData.sshTarget && modelData.sshTarget.length > 0) ? dialog.textMuted : dialog.dangerColor
+                                    font.family: dialog.monoFontFamily
+                                    color: hasSshTarget
+                                           ? dialog.textMuted
+                                           : (UpdateManager.checking ? dialog.textMuted : dialog.dangerColor)
                                     elide: Text.ElideRight
+                                    Layout.minimumWidth: 0
                                     Layout.maximumWidth: 260
                                     Layout.alignment: Qt.AlignVCenter
                                 }
@@ -398,6 +444,7 @@ NavigableDialog {
                                 ToolButton {
                                     id: editSshBtn
                                     visible: !hostCard.editingSsh && !UpdateManager.updating
+                                    enabled: !UpdateManager.checking && !UpdateManager.updating && !UpdateManager.savingHost
                                     text: qsTr("Edit SSH")
                                     font.pixelSize: 11
                                     implicitHeight: 24
@@ -410,7 +457,7 @@ NavigableDialog {
                                         text: editSshBtn.text
                                         textFormat: Text.PlainText
                                         font: editSshBtn.font
-                                        color: dialog.accentColor
+                                        color: editSshBtn.enabled ? dialog.accentColor : dialog.textMuted
                                         horizontalAlignment: Text.AlignHCenter
                                         verticalAlignment: Text.AlignVCenter
                                     }
@@ -425,7 +472,11 @@ NavigableDialog {
                                 TextField {
                                     id: sshInput
                                     visible: hostCard.editingSsh && !UpdateManager.updating
+                                    enabled: !UpdateManager.checking && !UpdateManager.updating && !UpdateManager.savingHost
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 90
                                     Layout.preferredWidth: 190
+                                    Layout.maximumWidth: 240
                                     Layout.alignment: Qt.AlignVCenter
                                     placeholderText: qsTr("ssh-alias or user@host")
                                     font.pixelSize: 12
@@ -436,8 +487,8 @@ NavigableDialog {
                                         }
                                     }
                                     onTextEdited: dialog.editingSshDraft = text
-                                    Keys.onReturnPressed: saveSshBtn.clicked()
-                                    Keys.onEnterPressed: saveSshBtn.clicked()
+                                    Keys.onReturnPressed: if (saveSshBtn.enabled) saveSshBtn.clicked()
+                                    Keys.onEnterPressed: if (saveSshBtn.enabled) saveSshBtn.clicked()
                                     Keys.onEscapePressed: function(event) {
                                         event.accepted = true
                                         cancelSshBtn.clicked()
@@ -447,23 +498,31 @@ NavigableDialog {
                                 Button {
                                     id: saveSshBtn
                                     visible: hostCard.editingSsh && !UpdateManager.updating
+                                    enabled: !UpdateManager.checking && !UpdateManager.updating && !UpdateManager.savingHost
                                     text: qsTr("Save")
                                     implicitHeight: 28
+                                    topInset: 0
+                                    bottomInset: 0
                                     topPadding: 2
                                     bottomPadding: 2
                                     Layout.alignment: Qt.AlignVCenter
                                     onClicked: {
                                         var draft = dialog.editingSshDraft
-                                        dialog.editingHostKey = ""
-                                        UpdateManager.saveHostSshTarget(modelData.uuid || "", modelData.hostIp || "", draft)
+                                        if (UpdateManager.saveHostSshTarget(modelData.uuid || "", modelData.hostIp || "", draft)) {
+                                            dialog.editingHostKey = ""
+                                            dialog.editingSshDraft = ""
+                                        }
                                     }
                                 }
 
                                 Button {
                                     id: cancelSshBtn
                                     visible: hostCard.editingSsh && !UpdateManager.updating
+                                    enabled: !UpdateManager.savingHost
                                     text: qsTr("Cancel")
                                     implicitHeight: 28
+                                    topInset: 0
+                                    bottomInset: 0
                                     topPadding: 2
                                     bottomPadding: 2
                                     Layout.alignment: Qt.AlignVCenter
@@ -474,38 +533,45 @@ NavigableDialog {
                                 }
 
                                 Label {
-                                    visible: (modelData.installDir && modelData.installDir.length > 0)
+                                    visible: !hostCard.editingSsh && !!(modelData.installDir && modelData.installDir.length > 0)
                                     text: modelData.installDir || ""
                                     textFormat: Text.PlainText
                                     font.pixelSize: 11
-                                    font.family: "Menlo"
+                                    font.family: dialog.monoFontFamily
                                     color: dialog.textMuted
                                     elide: Text.ElideMiddle
                                     horizontalAlignment: Text.AlignRight
                                     Layout.fillWidth: true
-                                    Layout.minimumWidth: 60
+                                    Layout.minimumWidth: 0
                                     Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
                                 }
 
                                 Item {
-                                    visible: !(modelData.installDir && modelData.installDir.length > 0)
+                                    visible: hostCard.editingSsh || !(modelData.installDir && modelData.installDir.length > 0)
                                     Layout.fillWidth: true
                                 }
                             }
 
                             Label {
-                                visible: !!((modelData.deployMessage && modelData.deployMessage.length > 0) || (modelData.error && modelData.error.length > 0))
+                                readonly property string hostErrText: modelData.error || ""
+                                readonly property string hostDeployMsg: modelData.deployMessage || ""
+                                visible: hostErrText.length > 0 || hostDeployMsg.length > 0
                                 Layout.fillWidth: true
                                 Layout.leftMargin: hostInner.contentInset
                                 wrapMode: Text.Wrap
                                 textFormat: Text.PlainText
                                 font.pixelSize: 11
-                                color: (modelData.error && modelData.error.length > 0 && (hostCard.hostDeployStatus === "failed" || hostCard.hostDeployStatus === "rolled_back" || hostCard.hostDeployStatus === ""))
+                                color: (hostErrText.length > 0 ||
+                                        hostCard.hostDeployStatus === "failed" ||
+                                        hostCard.hostDeployStatus === "rolled_back" ||
+                                        hostCard.hostDeployStatus === "error")
                                        ? dialog.dangerColor
                                        : dialog.textMuted
-                                text: (modelData.deployMessage && modelData.deployMessage.length > 0)
-                                      ? modelData.deployMessage
-                                      : (modelData.error || "")
+                                text: hostErrText.length > 0
+                                      ? ((hostDeployMsg.length > 0 && hostDeployMsg !== hostErrText)
+                                         ? (hostDeployMsg + "\n" + hostErrText)
+                                         : hostErrText)
+                                      : hostDeployMsg
                             }
                         }
                     }
@@ -566,6 +632,7 @@ NavigableDialog {
                                 font.pixelSize: 14
                                 color: dialog.textPrimary
                                 elide: Text.ElideRight
+                                Layout.minimumWidth: 0
                                 Layout.maximumWidth: 320
                                 Layout.alignment: Qt.AlignVCenter
                             }
@@ -585,7 +652,7 @@ NavigableDialog {
                             }
 
                             Rectangle {
-                                visible: clientCard.clientDeployStatus.length > 0
+                                visible: clientCard.clientDeployStatus.length > 0 && clientCard.clientDeployStatus !== "info"
                                 radius: 4
                                 color: dialog.deployStatusBg(clientCard.clientDeployStatus)
                                 border.width: 1
@@ -616,21 +683,26 @@ NavigableDialog {
                                       .arg((UpdateManager.clientStatus.currentCommitShort && UpdateManager.clientStatus.currentCommitShort.length > 0)
                                            ? UpdateManager.clientStatus.currentCommitShort : qsTr("unknown"))
                                       .arg((UpdateManager.clientStatus.targetCommitShort && UpdateManager.clientStatus.targetCommitShort.length > 0)
-                                           ? UpdateManager.clientStatus.targetCommitShort : (UpdateManager.targetClientCommitShort || qsTr("checking")))
+                                           ? UpdateManager.clientStatus.targetCommitShort
+                                           : (UpdateManager.targetClientCommitShort
+                                              ? UpdateManager.targetClientCommitShort
+                                              : (UpdateManager.checking ? qsTr("checking") : qsTr("unknown"))))
                                 textFormat: Text.PlainText
                                 font.pixelSize: 12
-                                font.family: "Menlo"
+                                font.family: dialog.monoFontFamily
                                 color: dialog.textMuted
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
-                                Layout.minimumWidth: 120
+                                Layout.minimumWidth: 0
                                 Layout.alignment: Qt.AlignVCenter
                             }
 
                             Label {
                                 text: UpdateManager.clientStatus.updateAvailable === true
                                       ? qsTr("Update available")
-                                      : (UpdateManager.clientStatus.updateAvailable === false ? qsTr("Up to date") : qsTr("Checking..."))
+                                      : (UpdateManager.clientStatus.updateAvailable === false
+                                         ? qsTr("Up to date")
+                                         : (UpdateManager.checking ? qsTr("Checking...") : qsTr("Unknown")))
                                 textFormat: Text.PlainText
                                 font.pixelSize: 11
                                 font.bold: true
@@ -648,26 +720,31 @@ NavigableDialog {
                             Layout.leftMargin: clientInner.contentInset
                             elide: Text.ElideMiddle
                             font.pixelSize: 11
-                            font.family: "Menlo"
+                            font.family: dialog.monoFontFamily
                             color: dialog.textMuted
                             text: UpdateManager.clientStatus.installedPath || ""
                             textFormat: Text.PlainText
                         }
 
                         Label {
-                            visible: !!((UpdateManager.clientStatus.deployMessage && UpdateManager.clientStatus.deployMessage.length > 0) ||
-                                        (UpdateManager.clientStatus.error && UpdateManager.clientStatus.error.length > 0))
+                            readonly property string clientErrText: UpdateManager.clientStatus.error || ""
+                            readonly property string clientDeployMsg: UpdateManager.clientStatus.deployMessage || ""
+                            visible: clientErrText.length > 0 || clientDeployMsg.length > 0
                             Layout.fillWidth: true
                             Layout.leftMargin: clientInner.contentInset
                             wrapMode: Text.Wrap
                             font.pixelSize: 11
-                            color: (UpdateManager.clientStatus.error && UpdateManager.clientStatus.error.length > 0 &&
-                                    (clientCard.clientDeployStatus === "failed" || clientCard.clientDeployStatus === "rolled_back" || clientCard.clientDeployStatus === ""))
+                            color: (clientErrText.length > 0 ||
+                                    clientCard.clientDeployStatus === "failed" ||
+                                    clientCard.clientDeployStatus === "rolled_back" ||
+                                    clientCard.clientDeployStatus === "error")
                                    ? dialog.dangerColor
                                    : dialog.textMuted
-                            text: (UpdateManager.clientStatus.deployMessage && UpdateManager.clientStatus.deployMessage.length > 0)
-                                  ? UpdateManager.clientStatus.deployMessage
-                                  : (UpdateManager.clientStatus.error || "")
+                            text: clientErrText.length > 0
+                                  ? ((clientDeployMsg.length > 0 && clientDeployMsg !== clientErrText)
+                                     ? (clientDeployMsg + "\n" + clientErrText)
+                                     : clientErrText)
+                                  : clientDeployMsg
                             textFormat: Text.PlainText
                         }
                     }
@@ -675,6 +752,7 @@ NavigableDialog {
 
                 CheckBox {
                     id: runHostTestsBox
+                    Layout.fillWidth: true
                     checked: false
                     enabled: !UpdateManager.updating
                     padding: 0
@@ -684,6 +762,15 @@ NavigableDialog {
                     rightPadding: 0
                     text: qsTr("Also run Sunshine host C++/Web UI tests before deploying (slower)")
                     font.pixelSize: 12
+                    contentItem: Label {
+                        text: runHostTestsBox.text
+                        textFormat: Text.PlainText
+                        font: runHostTestsBox.font
+                        color: runHostTestsBox.enabled ? dialog.textPrimary : dialog.textMuted
+                        wrapMode: Text.WordWrap
+                        leftPadding: runHostTestsBox.indicator.width + runHostTestsBox.spacing
+                        verticalAlignment: Text.AlignVCenter
+                    }
                 }
             }
         }
@@ -787,6 +874,9 @@ NavigableDialog {
                 }
 
                 onLogContentHChanged: {
+                    if (!dialog.showLogs) {
+                        return
+                    }
                     if (logFlickable && logContentH <= logFlickable.height + 1) {
                         autoScrollLogs = true
                     }
@@ -796,13 +886,13 @@ NavigableDialog {
                 }
 
                 onLogContentYChanged: {
-                    if (!logFlickable || programmaticScroll) {
+                    if (!dialog.showLogs || !logFlickable || programmaticScroll) {
                         return
                     }
                     var maxY = Math.max(0, logContentH - logFlickable.height)
                     if (maxY <= 1 || logContentY >= maxY - 12) {
                         autoScrollLogs = true
-                    } else if (logContentY < lastLogContentY - 1 || logFlickable.moving) {
+                    } else if (logContentY < lastLogContentY - 1 || logFlickable.moving || logFlickable.dragging) {
                         autoScrollLogs = false
                     }
                     lastLogContentY = logContentY
@@ -815,9 +905,7 @@ NavigableDialog {
                     clip: true
                     contentWidth: availableWidth
                     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                    ScrollBar.vertical.policy: (logContainer.logFlickable && logContainer.logContentH > logScrollView.height + 1)
-                                               ? ScrollBar.AlwaysOn
-                                               : ScrollBar.AlwaysOff
+                    ScrollBar.vertical.policy: ScrollBar.AsNeeded
 
                     TextArea {
                         id: logTextArea
@@ -826,7 +914,7 @@ NavigableDialog {
                         selectByMouse: true
                         wrapMode: TextArea.Wrap
                         textFormat: TextEdit.PlainText
-                        font.family: "Menlo"
+                        font.family: dialog.monoFontFamily
                         font.pixelSize: 11
                         color: dialog.textPrimary
                         topPadding: 8
@@ -834,19 +922,21 @@ NavigableDialog {
                         leftPadding: 10
                         rightPadding: 18
                         background: null
-                        text: UpdateManager.logLines.join("\n")
+                        text: dialog.showLogs ? UpdateManager.logLines.join("\n") : ""
 
                         onTextChanged: {
-                            if (logContainer.autoScrollLogs) {
+                            if (dialog.showLogs && logContainer.autoScrollLogs) {
                                 if (selectedText.length === 0) {
+                                    logContainer.programmaticScroll = true
                                     cursorPosition = length
+                                    logContainer.programmaticScroll = false
                                 }
                                 Qt.callLater(logContainer.scrollLogsToBottom)
                             }
                         }
 
                         onImplicitHeightChanged: {
-                            if (logContainer.autoScrollLogs) {
+                            if (dialog.showLogs && logContainer.autoScrollLogs) {
                                 Qt.callLater(logContainer.scrollLogsToBottom)
                             }
                         }
@@ -867,18 +957,22 @@ NavigableDialog {
         Button {
             id: refreshBtn
             text: qsTr("Refresh")
-            enabled: !UpdateManager.checking && !UpdateManager.updating
+            enabled: !UpdateManager.checking && !UpdateManager.updating && !UpdateManager.savingHost
             flat: false
             implicitHeight: 34
             leftPadding: 14
             rightPadding: 14
+            Keys.onReturnPressed: if (enabled) clicked()
+            Keys.onEnterPressed: if (enabled) clicked()
+            Keys.onRightPressed: nextItemInFocusChain(true).forceActiveFocus(Qt.TabFocus)
+            Keys.onLeftPressed: nextItemInFocusChain(false).forceActiveFocus(Qt.TabFocus)
             background: Rectangle {
                 radius: 6
                 color: refreshBtn.enabled
                        ? (refreshBtn.down ? dialog.borderColor : (refreshBtn.hovered ? dialog.bgCard : "transparent"))
                        : (dialog.isDarkTheme ? "#252932" : "#f3f4f6")
-                border.width: 1
-                border.color: dialog.borderColor
+                border.width: refreshBtn.visualFocus ? 2 : 1
+                border.color: refreshBtn.visualFocus ? dialog.accentColor : dialog.borderColor
             }
             contentItem: Label {
                 text: refreshBtn.text
@@ -893,22 +987,31 @@ NavigableDialog {
 
         Button {
             id: cancelOrCloseBtn
-            text: UpdateManager.updating ? qsTr("Cancel") : qsTr("Close")
+            text: UpdateManager.cancelling
+                  ? qsTr("Cancelling...")
+                  : (UpdateManager.updating ? qsTr("Cancel") : qsTr("Close"))
+            enabled: !UpdateManager.cancelling
             flat: false
             implicitHeight: 34
             leftPadding: 14
             rightPadding: 14
+            Keys.onReturnPressed: if (enabled) clicked()
+            Keys.onEnterPressed: if (enabled) clicked()
+            Keys.onRightPressed: nextItemInFocusChain(true).forceActiveFocus(Qt.TabFocus)
+            Keys.onLeftPressed: nextItemInFocusChain(false).forceActiveFocus(Qt.TabFocus)
             background: Rectangle {
                 radius: 6
-                color: cancelOrCloseBtn.down ? dialog.borderColor : (cancelOrCloseBtn.hovered ? dialog.bgCard : "transparent")
-                border.width: 1
-                border.color: dialog.borderColor
+                color: cancelOrCloseBtn.enabled
+                       ? (cancelOrCloseBtn.down ? dialog.borderColor : (cancelOrCloseBtn.hovered ? dialog.bgCard : "transparent"))
+                       : (dialog.isDarkTheme ? "#252932" : "#f3f4f6")
+                border.width: cancelOrCloseBtn.visualFocus ? 2 : 1
+                border.color: cancelOrCloseBtn.visualFocus ? dialog.accentColor : dialog.borderColor
             }
             contentItem: Label {
                 text: cancelOrCloseBtn.text
                 textFormat: Text.PlainText
                 font: cancelOrCloseBtn.font
-                color: dialog.textPrimary
+                color: cancelOrCloseBtn.enabled ? dialog.textPrimary : dialog.textMuted
                 horizontalAlignment: Text.AlignHCenter
                 verticalAlignment: Text.AlignVCenter
             }
@@ -934,8 +1037,13 @@ NavigableDialog {
                   : (UpdateManager.updateAvailable ? qsTr("Update All") : qsTr("Rebuild & Deploy"))
             enabled: !UpdateManager.checking &&
                      !UpdateManager.updating &&
+                     !UpdateManager.savingHost &&
                      UpdateManager.installerAvailable &&
                      (dialog.selectedHostKeysList().length > 0 || includeClientBox.checked)
+            Keys.onReturnPressed: if (enabled) clicked()
+            Keys.onEnterPressed: if (enabled) clicked()
+            Keys.onRightPressed: nextItemInFocusChain(true).forceActiveFocus(Qt.TabFocus)
+            Keys.onLeftPressed: nextItemInFocusChain(false).forceActiveFocus(Qt.TabFocus)
             background: Rectangle {
                 radius: 6
                 color: updateAllBtn.enabled
@@ -943,8 +1051,10 @@ NavigableDialog {
                           ? Qt.darker(dialog.accentColor, 1.15)
                           : (updateAllBtn.hovered ? Qt.lighter(dialog.accentColor, 1.08) : dialog.accentColor))
                        : (dialog.isDarkTheme ? "#252932" : "#e5e7eb")
-                border.width: updateAllBtn.enabled ? 0 : 1
-                border.color: dialog.borderColor
+                border.width: updateAllBtn.visualFocus ? 2 : (updateAllBtn.enabled ? 0 : 1)
+                border.color: updateAllBtn.visualFocus
+                              ? (updateAllBtn.enabled ? dialog.textPrimary : dialog.accentColor)
+                              : dialog.borderColor
             }
             contentItem: Label {
                 text: updateAllBtn.text
