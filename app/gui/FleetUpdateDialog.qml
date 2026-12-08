@@ -45,8 +45,21 @@ NavigableDialog {
         }
     }
 
-    Component.onCompleted: UpdateManager.updatingChanged.connect(dialog.handleUpdatingChanged)
-    Component.onDestruction: UpdateManager.updatingChanged.disconnect(dialog.handleUpdatingChanged)
+    function handleSaveHostCompleted(ok, hostKey) {
+        if (ok && (dialog.editingHostKey === hostKey || hostKey.length === 0)) {
+            dialog.editingHostKey = ""
+            dialog.editingSshDraft = ""
+        }
+    }
+
+    Component.onCompleted: {
+        UpdateManager.updatingChanged.connect(dialog.handleUpdatingChanged)
+        UpdateManager.saveHostCompleted.connect(dialog.handleSaveHostCompleted)
+    }
+    Component.onDestruction: {
+        UpdateManager.updatingChanged.disconnect(dialog.handleUpdatingChanged)
+        UpdateManager.saveHostCompleted.disconnect(dialog.handleSaveHostCompleted)
+    }
 
     function selectedHostKeysList() {
         var keys = []
@@ -508,10 +521,7 @@ NavigableDialog {
                                     Layout.alignment: Qt.AlignVCenter
                                     onClicked: {
                                         var draft = dialog.editingSshDraft
-                                        if (UpdateManager.saveHostSshTarget(modelData.uuid || "", modelData.hostIp || "", draft)) {
-                                            dialog.editingHostKey = ""
-                                            dialog.editingSshDraft = ""
-                                        }
+                                        UpdateManager.saveHostSshTarget(modelData.uuid || "", modelData.hostIp || "", draft)
                                     }
                                 }
 

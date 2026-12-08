@@ -935,6 +935,53 @@ private slots:
         QVERIFY(!mgr.updating());
         QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(), QString());
     }
+
+    void cancelOverridesSigtermSummaryAndStartFailureIsSafe()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        const QString sigScriptPath = dir.filePath(QStringLiteral("fake-sigterm.sh"));
+        QFile sigScript(sigScriptPath);
+        QVERIFY(sigScript.open(QIODevice::WriteOnly));
+        sigScript.write("#!/bin/sh\n"
+                        "trap 'printf \"%s\\n\" \"{\\\"phase\\\":\\\"summary\\\",\\\"target\\\":\\\"fleet\\\",\\\"status\\\":\\\"error\\\",\\\"progress_pct\\\":100,\\\"message\\\":\\\"Fleet update terminated by SIGTERM\\\"}\"; exit 1' TERM\n"
+                        "cat >/dev/null || true\n"
+                        "printf '%s\\n' '{\"timestamp_unix\":1,\"phase\":\"deploy-host\",\"target\":\"u1\",\"status\":\"running\",\"progress_pct\":20,\"message\":\"Running\"}'\n"
+                        "sleep 10\n");
+        sigScript.close();
+        QVERIFY(sigScript.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(dir.path());
+        mgr.setInstallerPathOverride(sigScriptPath);
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "hosts": [{"uuid":"u1","name":"h1","host_ip":"192.168.10.10","ssh_target":"h1","update_available":true}],
+            "client": {}
+        })"));
+        QSignalSpy doneSpy(&mgr, &UpdateManager::updateCompleted);
+        mgr.startUpdate(true, false, {QStringLiteral("u1")}, false);
+        QTRY_VERIFY_WITH_TIMEOUT(!mgr.logLines().isEmpty(), 3000);
+        mgr.cancelUpdate();
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 6000);
+        QCOMPARE(mgr.lastError(), QStringLiteral("Fleet update cancelled."));
+        QCOMPARE(mgr.currentStage(), QStringLiteral("Update cancelled"));
+
+        // Synchronous FailedToStart guard (unwritable/nonexistent executable) must never dereference nulled QProcess
+        const QString notExePath = dir.filePath(QStringLiteral("not-executable"));
+        QFile notExe(notExePath);
+        QVERIFY(notExe.open(QIODevice::WriteOnly));
+        notExe.write("x");
+        notExe.close();
+        UpdateManager mgrFail;
+        mgrFail.setRepoRootOverride(dir.path());
+        mgrFail.setInstallerPathOverride(notExePath);
+        QCOMPARE(mgrFail.saveHostSshTarget(QString(), QStringLiteral("192.168.10.10"), QStringLiteral("h1")), false);
+        mgrFail.checkForUpdates();
+        QVERIFY(!mgrFail.checking());
+        mgrFail.startUpdate(false, true, {}, false);
+        QVERIFY(!mgrFail.updating());
+    }
 };
 
 int runUpdateManagerTests(int argc, char** argv)
