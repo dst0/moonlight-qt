@@ -2404,6 +2404,18 @@ void Session::focusWindowOnMainThread()
 
 void Session::exec()
 {
+    struct PendingFocusGuard
+    {
+        bool armed = true;
+        ~PendingFocusGuard()
+        {
+            if (armed) {
+                std::lock_guard<std::mutex> lock(s_FocusMutex);
+                s_FocusPending = false;
+            }
+        }
+    } pendingFocusGuard;
+
     // If the connection failed, clean up and abort the connection.
     if (!m_AsyncConnectionSuccess) {
         delete m_InputHandler;
@@ -2548,6 +2560,7 @@ void Session::exec()
             s_FocusSession = this;
             pendingFocus = s_FocusPending;
             s_FocusPending = false;
+            pendingFocusGuard.armed = false;
         }
         if (pendingFocus) {
             focusWindowOnMainThread();
