@@ -1617,7 +1617,7 @@ CenteredGridView {
                         font.pointSize: 10
                         color: window.theme.infoText
                         visible: pcSettingsDialog.hasHostDisplayBackend && pcSettingsDialog.displayBackends.length > 1
-                        text: qsTr("Takes effect on the next stream launch. Wayland and X11 run as separate desktop sessions (shared audio and Inbox/Outbox); drag-and-drop falls back to Inbox on Wayland.")
+                        text: qsTr("Takes effect on the next stream launch. Switching between Wayland and X11 stops the previous desktop session and starts the selected one so only one session runs at a time; drag-and-drop falls back to Inbox on Wayland.")
                     }
 
                     RowLayout {
