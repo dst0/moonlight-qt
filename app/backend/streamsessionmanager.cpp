@@ -10,6 +10,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -98,6 +99,14 @@ StreamSessionManager::~StreamSessionManager()
     if (m_MetricsTimer) {
         m_MetricsTimer->stop();
     }
+
+    struct PendingProcess {
+        QProcess* proc = nullptr;
+        bool alreadyStopping = false;
+    };
+    QList<PendingProcess> processes;
+    processes.reserve(m_Streams.size());
+
     const auto keys = m_Streams.keys();
     for (const QString& uuid : keys) {
         auto it = m_Streams.find(uuid);
@@ -113,16 +122,45 @@ StreamSessionManager::~StreamSessionManager()
             continue;
         }
         proc->disconnect(this);
-        if (proc->state() != QProcess::NotRunning) {
-            if (!alreadyStopping) {
-                proc->terminate();
-            }
-            if (!proc->waitForFinished(3000)) {
-                proc->kill();
-                proc->waitForFinished(1000);
-            }
+        processes.append({proc, alreadyStopping});
+    }
+
+    // Pass 1: send terminate() to all non-stopping running children in parallel
+    for (const PendingProcess& entry : std::as_const(processes)) {
+        if (entry.proc->state() != QProcess::NotRunning && !entry.alreadyStopping) {
+            entry.proc->terminate();
         }
-        delete proc;
+    }
+
+    // Pass 2: wait up to a single shared 3000 ms deadline across all still-running children
+    QElapsedTimer termDeadline;
+    termDeadline.start();
+    for (const PendingProcess& entry : std::as_const(processes)) {
+        if (entry.proc->state() != QProcess::NotRunning) {
+            const qint64 remaining = std::max<qint64>(0, 3000 - termDeadline.elapsed());
+            entry.proc->waitForFinished(static_cast<int>(remaining));
+        }
+    }
+
+    // Pass 3: kill any survivors in parallel and wait up to a single shared 1000 ms deadline
+    QList<QProcess*> survivors;
+    for (const PendingProcess& entry : std::as_const(processes)) {
+        if (entry.proc->state() != QProcess::NotRunning) {
+            entry.proc->kill();
+            survivors.append(entry.proc);
+        }
+    }
+    QElapsedTimer killDeadline;
+    killDeadline.start();
+    for (QProcess* proc : std::as_const(survivors)) {
+        if (proc->state() != QProcess::NotRunning) {
+            const qint64 remaining = std::max<qint64>(0, 1000 - killDeadline.elapsed());
+            proc->waitForFinished(static_cast<int>(remaining));
+        }
+    }
+
+    for (const PendingProcess& entry : std::as_const(processes)) {
+        delete entry.proc;
     }
 }
 
@@ -530,18 +568,21 @@ void StreamSessionManager::stopStreamInternal(ActiveStream& stream, bool force)
         return;
     }
 
+    const QString uuid = stream.computerUuid;
+    const QString computerName = stream.computerName;
+    const QPointer<QProcess> proc(stream.process);
+
     stream.stopping = true;
     stream.stoppingStarted.start();
     cancelHostMetricsReply(stream);
     cancelStopKillTimer(stream);
-    qInfo() << "Stopping stream window for" << stream.computerName << "(" << stream.computerUuid << ")";
-    emit streamStoppingChanged();
-    stream.process->terminate();
+    qInfo() << "Stopping stream window for" << computerName << "(" << uuid << ")";
+    if (proc) {
+        proc->terminate();
+    }
 
     auto* timer = new QTimer(this);
     timer->setSingleShot(true);
-    const QString uuid = stream.computerUuid;
-    const QPointer<QProcess> proc(stream.process);
     connect(timer, &QTimer::timeout, this, [this, uuid, proc, timer]() {
         timer->deleteLater();
         const auto it = m_Streams.find(uuid);
@@ -557,6 +598,10 @@ void StreamSessionManager::stopStreamInternal(ActiveStream& stream, bool force)
     });
     stream.stopKillTimer = timer;
     timer->start(m_StopKillEscalationMs);
+
+    // Emit after finishing all mutations on `stream` so listeners that modify
+    // `m_Streams` (causing QHash rehashing) cannot dangle the reference.
+    emit streamStoppingChanged();
 }
 
 bool StreamSessionManager::stopStream(const QString& computerUuid, bool force)

@@ -649,10 +649,13 @@ win32 {
 }
 macx {
     # Create Info.plist in object dir with the correct version string
-    system(cp $$shell_quote($$PWD/Info.plist) $$shell_quote($$OUT_PWD/Info.plist))
-    system(sed -i -e 's/VERSION/$$cat(version.txt)/g' $$shell_quote($$OUT_PWD/Info.plist))
+    system(sed 's/VERSION/$$cat(version.txt)/g' $$shell_quote($$PWD/Info.plist) > $$shell_quote($$OUT_PWD/Info.plist))
 
     QMAKE_INFO_PLIST = $$OUT_PWD/Info.plist
+    app_bundle {
+        !isEmpty(QMAKE_POST_LINK): QMAKE_POST_LINK += &&
+        QMAKE_POST_LINK += sed 's/VERSION/$$cat(version.txt)/g' $$shell_quote($$PWD/Info.plist) > $$shell_quote($$OUT_PWD/Info.plist) && cp -f $$shell_quote($$OUT_PWD/Info.plist) $$shell_quote($$OUT_PWD/$${TARGET}.app/Contents/Info.plist)
+    }
 
     APP_BUNDLE_RESOURCES.files = moonlight.icns
     APP_BUNDLE_RESOURCES.path = Contents/Resources
