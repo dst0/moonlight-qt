@@ -404,7 +404,9 @@ ApplicationWindow {
                 id: versionLabel
                 visible: stackView.currentItem instanceof SettingsView
                 textFormat: Text.PlainText
-                text: qsTr("Version %1").arg(SystemProperties.versionString)
+                text: SystemProperties.buildCommit
+                      ? qsTr("Version %1 (%2)").arg(SystemProperties.versionString).arg(SystemProperties.buildCommit)
+                      : qsTr("Version %1").arg(SystemProperties.versionString)
                 color: window.theme.textSecondary
                 font.pointSize: 11
                 horizontalAlignment: Qt.AlignRight
