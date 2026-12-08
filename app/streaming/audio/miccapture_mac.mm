@@ -51,10 +51,25 @@ void detachObserver(CaptureState& st)
     }
 }
 
+// Must be called with st.lock held.
+void endActivityLocked(CaptureState& st)
+{
+    if (st.activity != nil) {
+        [[NSProcessInfo processInfo] endActivity:st.activity];
+        [st.activity release];
+        st.activity = nil;
+    }
+}
+
 // Must be called with st.lock held. Preserves st.callback and st.activity.
 void tearDownEngineLocked(CaptureState& st)
 {
     st.running.store(false);
+    if (st.configObserver != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:st.configObserver];
+        [st.configObserver release];
+        st.configObserver = nil;
+    }
     if (st.engine != nil) {
         if (st.tapInstalled) {
             // Removing the tap waits for an in-flight tap block to finish
@@ -109,9 +124,31 @@ void convertAndDeliver(CaptureState& st, AVAudioPCMBuffer* buffer)
 }
 
 void scheduleRestart(std::weak_ptr<CaptureState> weakSt, uint64_t expectedGen, int attempt, int delayMs);
+bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceProcessing, uint64_t* expectedGen = nullptr);
 
 // Must be called with st->lock held inside an @autoreleasepool.
-bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceProcessing)
+bool tearDownAndFallbackToRawLocked(const std::shared_ptr<CaptureState>& st,
+                                    bool allowVoiceProcessing,
+                                    bool voiceProcessingActive,
+                                    uint64_t* expectedGen)
+{
+    tearDownEngineLocked(*st);
+    if (allowVoiceProcessing && voiceProcessingActive) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Microphone: voice-processed capture failed; falling back to raw capture");
+        // Invalidate any config-change restart queued during the failed VPIO attempt
+        // before raw capture installs its own observer.
+        const uint64_t fallbackGen = st->restartGeneration.fetch_add(1) + 1;
+        if (expectedGen != nullptr) {
+            *expectedGen = fallbackGen;
+        }
+        return startEngineLocked(st, false, expectedGen);
+    }
+    return false;
+}
+
+// Must be called with st->lock held inside an @autoreleasepool.
+bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceProcessing, uint64_t* expectedGen)
 {
     if (st->stopping.load()) {
         return false;
@@ -128,6 +165,7 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
                         "Microphone: voice processing unavailable: %s",
                         error.localizedDescription.UTF8String);
         }
+#if defined(__MAC_14_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
         else if (@available(macOS 14.0, *)) {
             // Keep the stream audio (and everything else) at full volume while talking
             AVAudioVoiceProcessingOtherAudioDuckingConfiguration ducking;
@@ -135,6 +173,7 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
             ducking.duckingLevel = AVAudioVoiceProcessingOtherAudioDuckingLevelMin;
             input.voiceProcessingOtherAudioDuckingConfiguration = ducking;
         }
+#endif
     }
 
     const bool voiceProcessingActive = input.voiceProcessingEnabled;
@@ -143,13 +182,7 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
     AVAudioFormat* inputFormat = [input outputFormatForBus:0];
     if (inputFormat.sampleRate <= 0 || inputFormat.channelCount == 0) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Microphone: no input device available");
-        tearDownEngineLocked(*st);
-        if (allowVoiceProcessing && voiceProcessingActive) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "Microphone: voice-processed capture failed; falling back to raw capture");
-            return startEngineLocked(st, false);
-        }
-        return false;
+        return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
     }
 
     st->outputFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
@@ -161,13 +194,7 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
     if (st->converter == nil) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Microphone: no converter from %.0f Hz / %u ch",
                     inputFormat.sampleRate, (unsigned)inputFormat.channelCount);
-        tearDownEngineLocked(*st);
-        if (allowVoiceProcessing && voiceProcessingActive) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "Microphone: voice-processed capture failed; falling back to raw capture");
-            return startEngineLocked(st, false);
-        }
-        return false;
+        return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
     }
 
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -182,43 +209,33 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
         (void)when;
         convertAndDeliver(*rawSt, buffer);
     };
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
     if (@available(macOS 27.0, *)) {
         NSError* tapError = nil;
         if (![input installTapOnBus:0 bufferSize:bufferSize format:inputFormat error:&tapError block:tapBlock]) {
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                         "Microphone: couldn't install the input tap: %s",
                         tapError.localizedDescription.UTF8String);
-            tearDownEngineLocked(*st);
-            if (allowVoiceProcessing && voiceProcessingActive) {
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                            "Microphone: voice-processed capture failed; falling back to raw capture");
-                return startEngineLocked(st, false);
-            }
-            return false;
+            return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
         }
     }
-    else {
+    else
+#endif
+    {
+        @try {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [input installTapOnBus:0 bufferSize:bufferSize format:inputFormat block:tapBlock];
+            [input installTapOnBus:0 bufferSize:bufferSize format:inputFormat block:tapBlock];
 #pragma clang diagnostic pop
+        }
+        @catch (NSException* ex) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Microphone: input tap threw exception (%s): %s",
+                        ex.name.UTF8String, ex.reason.UTF8String);
+            return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
+        }
     }
     st->tapInstalled = true;
-
-    [st->engine prepare];
-    NSError* error = nil;
-    if (![st->engine startAndReturnError:&error]) {
-        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                    "Microphone: AVAudioEngine failed to start: %s",
-                    error.localizedDescription.UTF8String);
-        tearDownEngineLocked(*st);
-        if (allowVoiceProcessing && voiceProcessingActive) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "Microphone: voice-processed capture failed; falling back to raw capture");
-            return startEngineLocked(st, false);
-        }
-        return false;
-    }
 
     std::weak_ptr<CaptureState> weakSt = st;
     st->configObserver = [[[NSNotificationCenter defaultCenter]
@@ -236,6 +253,21 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
                                 "Microphone: audio configuration changed; scheduling capture restart");
                     scheduleRestart(weakSt, gen, 0, 150);
                 }] retain];
+
+    [st->engine prepare];
+    NSError* error = nil;
+    if (![st->engine startAndReturnError:&error] || !st->engine.isRunning) {
+        if (error != nil) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Microphone: AVAudioEngine failed to start: %s",
+                        error.localizedDescription.UTF8String);
+        }
+        else {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Microphone: AVAudioEngine did not enter running state");
+        }
+        return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
+    }
 
     st->running.store(true);
     return true;
@@ -273,17 +305,19 @@ void scheduleRestart(std::weak_ptr<CaptureState> weakSt, uint64_t expectedGen, i
 
                            tearDownEngineLocked(*s);
 
-                           if (startEngineLocked(s, s->echoCancellation)) {
+                           uint64_t activeGen = expectedGen;
+                           if (startEngineLocked(s, s->echoCancellation, &activeGen)) {
                                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                            "Microphone: capture restarted after audio configuration change");
                                return;
                            }
 
-                           if (attempt < 5 && !s->stopping.load() && s->restartGeneration.load() == expectedGen) {
+                           if (attempt < 5 && !s->stopping.load() && s->restartGeneration.load() == activeGen) {
                                const int nextDelayMs = std::min(250 << attempt, 2000);
-                               scheduleRestart(weakSt, expectedGen, attempt + 1, nextDelayMs);
+                               scheduleRestart(weakSt, activeGen, attempt + 1, nextDelayMs);
                            }
-                           else {
+                           else if (!s->stopping.load() && s->restartGeneration.load() == activeGen) {
+                               endActivityLocked(*s);
                                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                                            "Microphone: could not restart capture after audio configuration change");
                            }
@@ -323,11 +357,8 @@ public:
         }
 
         if (!startEngineLocked(m_State, m_State->echoCancellation)) {
-            if (m_State->activity != nil) {
-                [[NSProcessInfo processInfo] endActivity:m_State->activity];
-                [m_State->activity release];
-                m_State->activity = nil;
-            }
+            m_State->restartGeneration.fetch_add(1);
+            endActivityLocked(*m_State);
             m_State->callback = nullptr;
             return false;
         }
@@ -343,11 +374,7 @@ public:
 
         std::lock_guard<std::mutex> lock(m_State->lock);
         tearDownEngineLocked(*m_State);
-        if (m_State->activity != nil) {
-            [[NSProcessInfo processInfo] endActivity:m_State->activity];
-            [m_State->activity release];
-            m_State->activity = nil;
-        }
+        endActivityLocked(*m_State);
         m_State->callback = nullptr;
     }}
 

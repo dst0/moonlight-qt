@@ -31,4 +31,8 @@ inline bool platformClipboardSupportsLazyFileClipboard()
     return platformClipboardSupportsNativeFileClipboard();
 }
 
+#ifdef Q_OS_DARWIN
+void flushRetiredFileStagesForTest();
+#endif
+
 } // namespace Sds

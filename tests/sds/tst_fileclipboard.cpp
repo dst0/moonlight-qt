@@ -47,6 +47,7 @@ private slots:
     void nativeFileUrls();
     void tmpCanonicalParentAndLazyProvider();
     void lazyImagePublishesOnlyValidatedMemoryPng();
+    void retiredStageCleansUpLateCreatedFiles();
 };
 
 void TestFileClipboard::codecRoundTrip()
@@ -676,6 +677,45 @@ void TestFileClipboard::lazyImagePublishesOnlyValidatedMemoryPng()
     backend->retireFiles();
 #else
     QSKIP("macOS named pasteboard only");
+#endif
+}
+
+void TestFileClipboard::retiredStageCleansUpLateCreatedFiles()
+{
+#ifdef Q_OS_DARWIN
+    flushRetiredFileStagesForTest();
+    const QString pbName = QStringLiteral("SDS-stage-rewind-") + QUuid::createUuid().toString();
+    auto backend = createPlatformClipboard(pbName);
+
+    QString err;
+    const QString stageDir = backend->createLazyStageDir(&err);
+    QVERIFY2(!stageDir.isEmpty(), qPrintable(err));
+
+    // Create an initial file and retire the stage so trackStageDirectoryEntries() scans once
+    // and advances the open directory offset to EOF.
+    const QString firstFile = stageDir + QStringLiteral("/first.txt");
+    {
+        QFile f(firstFile);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write("first"), qint64(5));
+    }
+    backend->retireStageDir(stageDir);
+
+    // Simulate a file appearing in the stage directory after the initial scan.
+    const QString lateFile = stageDir + QStringLiteral("/late.txt");
+    {
+        QFile f(lateFile);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write("late"), qint64(4));
+    }
+
+    // Destroying the retired FileStage must rewind the directory before rescanning so
+    // late.txt is unlinked and rmdir does not fail with ENOTEMPTY.
+    flushRetiredFileStagesForTest();
+    QVERIFY2(!QFileInfo::exists(lateFile), "Late staged file was left behind after ~FileStage");
+    QVERIFY2(!QFileInfo::exists(stageDir), "Stage directory was left behind (ENOTEMPTY)");
+#else
+    QSKIP("macOS FileStage only");
 #endif
 }
 

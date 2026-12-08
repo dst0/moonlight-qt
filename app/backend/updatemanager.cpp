@@ -67,6 +67,17 @@ QString readJsonString(const QJsonObject& obj, const char* key)
     return val.isString() ? val.toString() : QString();
 }
 
+bool hostMatchesSelectedKeys(const QVariantMap& host, const QStringList& selectedKeys, const QString& primaryKey)
+{
+    const QString uuid = host.value(QStringLiteral("uuid")).toString();
+    const QString ip = host.value(QStringLiteral("hostIp")).toString();
+    const QString name = host.value(QStringLiteral("name")).toString();
+    return selectedKeys.contains(primaryKey) ||
+           (!uuid.isEmpty() && selectedKeys.contains(uuid)) ||
+           (!ip.isEmpty() && selectedKeys.contains(ip)) ||
+           (!name.isEmpty() && selectedKeys.contains(name));
+}
+
 } // namespace
 
 UpdateManager::UpdateManager(QObject* parent)
@@ -265,6 +276,37 @@ QString UpdateManager::resolveRepoRoot(const QString& overrideRoot, const QStrin
         }
     }
     return {};
+}
+
+QString UpdateManager::detectMacAppBundleFromExecutable(const QString& executablePath)
+{
+    if (!StartupHardening::isMacBundleExecutablePath(executablePath)) {
+        return {};
+    }
+    const QFileInfo exe(executablePath);
+    QDir bundleDir = exe.dir();
+    if (!bundleDir.cdUp() || !bundleDir.cdUp()) {
+        return {};
+    }
+    const QString canonical = bundleDir.canonicalPath();
+    return canonical.isEmpty() ? bundleDir.absolutePath() : canonical;
+}
+
+QString UpdateManager::detectCurrentMacAppBundlePath()
+{
+#ifdef Q_OS_DARWIN
+    if (!StartupHardening::runningFromMacBundle()) {
+        return {};
+    }
+    const QString exePath = QCoreApplication::applicationFilePath();
+    if (exePath.isEmpty()) {
+        return {};
+    }
+    const QString canonicalExe = QFileInfo(exePath).canonicalFilePath();
+    return detectMacAppBundleFromExecutable(canonicalExe.isEmpty() ? exePath : canonicalExe);
+#else
+    return {};
+#endif
 }
 
 QString UpdateManager::resolveInstallerExecutable(const QString& overridePath,
@@ -641,8 +683,12 @@ void UpdateManager::onComputerStateChanged()
 
 QByteArray UpdateManager::buildHostSpecsJson(const QStringList& selectedKeys) const
 {
+    return buildHostSpecsJson(selectedKeys, !selectedKeys.isEmpty());
+}
+
+QByteArray UpdateManager::buildHostSpecsJson(const QStringList& selectedKeys, bool filterByKeys) const
+{
     QJsonArray arr;
-    const bool filterByKeys = !selectedKeys.isEmpty();
 
     for (const QVariant& v : m_Hosts) {
         const QVariantMap m = v.toMap();
@@ -651,13 +697,8 @@ QByteArray UpdateManager::buildHostSpecsJson(const QStringList& selectedKeys) co
         const QString name = m.value(QStringLiteral("name")).toString();
         const QString key = hostPrimaryKey(m);
 
-        if (filterByKeys) {
-            if (!selectedKeys.contains(key) &&
-                (uuid.isEmpty() || !selectedKeys.contains(uuid)) &&
-                (ip.isEmpty() || !selectedKeys.contains(ip)) &&
-                (name.isEmpty() || !selectedKeys.contains(name))) {
-                continue;
-            }
+        if (filterByKeys && !hostMatchesSelectedKeys(m, selectedKeys, key)) {
+            continue;
         }
         if (ip.isEmpty()) {
             continue;
@@ -739,6 +780,10 @@ void UpdateManager::checkForUpdates()
     if (!m_RepoRoot.isEmpty()) {
         args << QStringLiteral("--repo-root") << m_RepoRoot;
     }
+    const QString destApp = detectCurrentMacAppBundlePath();
+    if (!destApp.isEmpty()) {
+        args << QStringLiteral("--dest-app") << destApp;
+    }
 
     connect(m_StatusProcess, &QProcess::readyReadStandardOutput, this, [this]() {
         if (m_StatusProcess) {
@@ -750,6 +795,10 @@ void UpdateManager::checkForUpdates()
             this,
             &UpdateManager::onStatusProcessFinished);
     connect(m_StatusProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) {
+            appendLogLine(tr("Status check process warning (%1)").arg(static_cast<int>(err)));
+            return;
+        }
         if (m_Checking) {
             m_Checking = false;
             m_LastError = tr("Failed starting sds-installer (%1)").arg(static_cast<int>(err));
@@ -925,6 +974,26 @@ void UpdateManager::startUpdate(bool includeHosts,
     if (m_Updating || m_Checking) {
         return;
     }
+
+    QStringList chosenKeys = selectedKeys;
+    if (includeHosts && chosenKeys.isEmpty()) {
+        for (const QVariant& v : std::as_const(m_Hosts)) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("selected"), true).toBool()) {
+                const QString key = hostPrimaryKey(m);
+                if (!key.isEmpty()) {
+                    chosenKeys.append(key);
+                }
+            }
+        }
+    }
+    if (includeHosts && chosenKeys.isEmpty()) {
+        includeHosts = false;
+    }
+    const QByteArray payload = includeHosts ? buildHostSpecsJson(chosenKeys, includeHosts) : QByteArray("[]");
+    if (includeHosts && (chosenKeys.isEmpty() || payload == QByteArray("[]"))) {
+        includeHosts = false;
+    }
     if (!includeHosts && !includeClient) {
         m_LastError = tr("Select at least one host or client target to update.");
         emit stateChanged();
@@ -938,21 +1007,11 @@ void UpdateManager::startUpdate(bool includeHosts,
         return;
     }
 
-    QStringList chosenKeys = selectedKeys;
-    if (includeHosts && chosenKeys.isEmpty()) {
-        for (const QVariant& v : std::as_const(m_Hosts)) {
-            const QVariantMap m = v.toMap();
-            if (m.value(QStringLiteral("selected"), true).toBool()) {
-                chosenKeys.append(hostPrimaryKey(m));
-            }
-        }
-    }
-
     // Reset per-target deployment status cleanly before launch
     for (int i = 0; i < m_Hosts.size(); ++i) {
         QVariantMap m = m_Hosts.at(i).toMap();
         const QString k = hostPrimaryKey(m);
-        const bool active = includeHosts && (chosenKeys.isEmpty() || chosenKeys.contains(k));
+        const bool active = includeHosts && hostMatchesSelectedKeys(m, chosenKeys, k);
         m.insert(QStringLiteral("deployStatus"), active ? QStringLiteral("pending") : QString());
         m.insert(QStringLiteral("deployProgress"), 0);
         m.insert(QStringLiteral("deployMessage"), active ? tr("Queued...") : QString());
@@ -989,6 +1048,10 @@ void UpdateManager::startUpdate(bool includeHosts,
     if (!m_RepoRoot.isEmpty()) {
         args << QStringLiteral("--repo-root") << m_RepoRoot;
     }
+    const QString destApp = detectCurrentMacAppBundlePath();
+    if (!destApp.isEmpty()) {
+        args << QStringLiteral("--dest-app") << destApp;
+    }
     if (!includeHosts) {
         args << QStringLiteral("--no-hosts");
     }
@@ -1006,6 +1069,10 @@ void UpdateManager::startUpdate(bool includeHosts,
             this,
             &UpdateManager::onUpdateProcessFinished);
     connect(m_UpdateProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) {
+            appendLogLine(tr("Fleet update process warning (%1)").arg(static_cast<int>(err)));
+            return;
+        }
         if (m_Updating) {
             m_Updating = false;
             m_LastError = tr("Fleet update process error (%1)").arg(static_cast<int>(err));
@@ -1016,7 +1083,6 @@ void UpdateManager::startUpdate(bool includeHosts,
         }
     });
 
-    const QByteArray payload = includeHosts ? buildHostSpecsJson(chosenKeys) : QByteArray("[]");
     m_UpdateProcess->start(m_InstallerPath, args);
     m_UpdateProcess->write(payload);
     m_UpdateProcess->closeWriteChannel();
@@ -1124,6 +1190,14 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
                 m_Hosts[idx] = item;
             }
         }
+        if (ok && (res.value(QStringLiteral("client_swap_spawned")).toBool() ||
+                   !m_ClientStatus.value(QStringLiteral("deployStatus")).toString().isEmpty())) {
+            if (!m_TargetClientCommit.isEmpty()) {
+                m_ClientStatus.insert(QStringLiteral("currentCommit"), m_TargetClientCommit);
+                m_ClientStatus.insert(QStringLiteral("currentCommitShort"), shortCommit(m_TargetClientCommit));
+            }
+            m_ClientStatus.insert(QStringLiteral("updateAvailable"), false);
+        }
         if (!ok && m_LastError.isEmpty()) {
             const QJsonArray errs = res.value(QStringLiteral("errors")).toArray();
             QStringList errList;
@@ -1157,16 +1231,20 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
         m_ClientStatus.insert(QStringLiteral("deployStatus"), status);
         m_ClientStatus.insert(QStringLiteral("deployProgress"), pct);
         m_ClientStatus.insert(QStringLiteral("deployMessage"), message);
-        if (status == QStringLiteral("restarting_client") && !m_RestartEmitted) {
-            m_RestartEmitted = true;
-            emit stateChanged();
-            QTimer::singleShot(150, this, &UpdateManager::restartingForClientUpdate);
-            return true;
-        }
-        if (status == QStringLiteral("ok") && !m_TargetClientCommit.isEmpty() && phase == QStringLiteral("build-client")) {
-            m_ClientStatus.insert(QStringLiteral("currentCommit"), m_TargetClientCommit);
-            m_ClientStatus.insert(QStringLiteral("currentCommitShort"), shortCommit(m_TargetClientCommit));
+        if (status == QStringLiteral("restarting_client")) {
+            if (!m_TargetClientCommit.isEmpty()) {
+                m_ClientStatus.insert(QStringLiteral("currentCommit"), m_TargetClientCommit);
+                m_ClientStatus.insert(QStringLiteral("currentCommitShort"), shortCommit(m_TargetClientCommit));
+            }
             m_ClientStatus.insert(QStringLiteral("updateAvailable"), false);
+            if (!m_RestartEmitted) {
+                m_RestartEmitted = true;
+                emit stateChanged();
+                QTimer::singleShot(150, this, &UpdateManager::restartingForClientUpdate);
+            } else {
+                emit stateChanged();
+            }
+            return true;
         }
     } else if (!target.isEmpty() && target != QStringLiteral("fleet")) {
         const int idx = findHostIndexByKey(target);
@@ -1264,6 +1342,10 @@ void UpdateManager::saveHostSshTarget(const QString& uuid,
             this,
             &UpdateManager::onSaveHostFinished);
     connect(m_SaveHostProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) {
+            appendLogLine(tr("Save SSH target process warning (%1)").arg(static_cast<int>(err)));
+            return;
+        }
         m_LastError = tr("Failed starting fleet-save-host (%1)").arg(static_cast<int>(err));
         emit stateChanged();
     });

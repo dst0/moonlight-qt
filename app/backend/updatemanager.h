@@ -88,9 +88,12 @@ public:
     void setActiveStreamOverrideForTest(int count);
 
     QByteArray buildHostSpecsJson(const QStringList& selectedKeys = QStringList()) const;
+    QByteArray buildHostSpecsJson(const QStringList& selectedKeys, bool filterByKeys) const;
     bool parseStatusReportJson(const QByteArray& jsonBytes);
     bool processNdjsonLine(const QByteArray& line);
 
+    static QString detectCurrentMacAppBundlePath();
+    static QString detectMacAppBundleFromExecutable(const QString& executablePath);
     static QString resolveInstallerExecutable(const QString& overridePath,
                                               const QString& repoRoot,
                                               bool includeSystemLocations = true);

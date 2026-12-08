@@ -1313,11 +1313,77 @@ private slots:
 
         QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
     }
+
+    void destructorDoesNotSendSecondSigtermAfterStopAllStreams()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString readyFile = dir.path() + QStringLiteral("/ready");
+        const QString tmpReadyFile = dir.path() + QStringLiteral("/ready.tmp");
+        const QString termLog = dir.path() + QStringLiteral("/terms.log");
+        const QString doneFile = dir.path() + QStringLiteral("/done");
+        const QString tmpDoneFile = dir.path() + QStringLiteral("/done.tmp");
+
+        auto manager = std::make_unique<StreamSessionManager>();
+        manager->setStopKillEscalationMsForTest(5000);
+
+        const QString script = QStringLiteral(
+            "if command -v python3 >/dev/null 2>&1; then "
+            "exec python3 -c '"
+            "import os, signal, time\n"
+            "count = 0\n"
+            "stopping = False\n"
+            "def on_term(signum, frame):\n"
+            "    global count, stopping\n"
+            "    count += 1\n"
+            "    with open(\"%1\", \"a\") as f:\n"
+            "        f.write(str(count) + \"\\n\")\n"
+            "    if count >= 2:\n"
+            "        os._exit(1)\n"
+            "    stopping = True\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "with open(\"%2\", \"w\") as f:\n"
+            "    f.write(\"ok\")\n"
+            "os.replace(\"%2\", \"%3\")\n"
+            "while not stopping:\n"
+            "    time.sleep(0.02)\n"
+            "time.sleep(0.3)\n"
+            "with open(\"%4\", \"w\") as f:\n"
+            "    f.write(\"ok\")\n"
+            "os.replace(\"%4\", \"%5\")\n"
+            "'; fi; "
+            "c=0; stopping=0; "
+            "trap 'c=$((c+1)); printf \"%s\\n\" \"$c\" >> \"%1\"; [ \"$c\" -ge 2 ] && exit 1; stopping=1' TERM; "
+            "printf ok > \"%2\" && mv \"%2\" \"%3\"; "
+            "while [ \"$stopping\" = 0 ]; do sleep 0.05; done; "
+            "sleep 0.3; "
+            "printf ok > \"%4\" && mv \"%4\" \"%5\"; "
+            "exit 0")
+            .arg(termLog, tmpReadyFile, readyFile, tmpDoneFile, doneFile);
+
+        configureTestLaunchCommand(*manager, script);
+
+        const QString uuid = QStringLiteral("uuid-single-sigterm");
+        QVERIFY(manager->launchStream(uuid, QStringLiteral("SingleTerm"), QStringLiteral("Desktop")));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyFile), 5000);
+
+        manager->stopAllStreams();
+        // Destroying immediately while the child is gracefully shutting down must wait without
+        // delivering a second SIGTERM that would trigger _exit(1).
+        manager.reset();
+
+        QVERIFY2(QFile::exists(doneFile), "Child did not complete graceful teardown (second SIGTERM likely killed it)");
+        QFile f(termLog);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QStringList lines = QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
+        QCOMPARE(lines, QStringList{QStringLiteral("1")});
+    }
 #endif
 
     void focusStreamSendsFocusCommandOverControlPipe()
     {
         StreamSessionManager manager;
+        manager.setStopKillEscalationMsForTest(500);
         QTemporaryDir markerDir;
         QVERIFY(markerDir.isValid());
 

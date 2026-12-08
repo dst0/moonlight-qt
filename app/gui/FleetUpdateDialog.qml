@@ -106,6 +106,11 @@ NavigableDialog {
         UpdateManager.checkForUpdates()
     }
 
+    onClosed: {
+        dialog.editingHostKey = ""
+        dialog.editingSshDraft = ""
+    }
+
     onShowLogsChanged: {
         if (showLogs) {
             logContainer.autoScrollLogs = true
@@ -412,18 +417,24 @@ NavigableDialog {
                                     onClicked: {
                                         dialog.editingSshDraft = modelData.sshTarget || ""
                                         dialog.editingHostKey = hostCard.hostKey
+                                        sshInput.text = dialog.editingSshDraft
                                         sshInput.forceActiveFocus()
                                     }
                                 }
 
                                 TextField {
                                     id: sshInput
-                                    visible: hostCard.editingSsh
+                                    visible: hostCard.editingSsh && !UpdateManager.updating
                                     Layout.preferredWidth: 190
                                     Layout.alignment: Qt.AlignVCenter
-                                    text: hostCard.editingSsh ? dialog.editingSshDraft : ""
                                     placeholderText: qsTr("ssh-alias or user@host")
                                     font.pixelSize: 12
+                                    Component.onCompleted: {
+                                        if (hostCard.editingSsh) {
+                                            text = dialog.editingSshDraft
+                                            forceActiveFocus()
+                                        }
+                                    }
                                     onTextEdited: dialog.editingSshDraft = text
                                     Keys.onReturnPressed: saveSshBtn.clicked()
                                     Keys.onEnterPressed: saveSshBtn.clicked()
@@ -435,7 +446,7 @@ NavigableDialog {
 
                                 Button {
                                     id: saveSshBtn
-                                    visible: hostCard.editingSsh
+                                    visible: hostCard.editingSsh && !UpdateManager.updating
                                     text: qsTr("Save")
                                     implicitHeight: 28
                                     topPadding: 2
@@ -450,7 +461,7 @@ NavigableDialog {
 
                                 Button {
                                     id: cancelSshBtn
-                                    visible: hostCard.editingSsh
+                                    visible: hostCard.editingSsh && !UpdateManager.updating
                                     text: qsTr("Cancel")
                                     implicitHeight: 28
                                     topPadding: 2
@@ -914,6 +925,7 @@ NavigableDialog {
             id: updateAllBtn
             highlighted: true
             flat: false
+            font.bold: updateAllBtn.enabled
             implicitHeight: 34
             leftPadding: 16
             rightPadding: 16
@@ -937,14 +949,14 @@ NavigableDialog {
             contentItem: Label {
                 text: updateAllBtn.text
                 textFormat: Text.PlainText
-                font.family: updateAllBtn.font.family
-                font.pixelSize: updateAllBtn.font.pixelSize
-                font.bold: updateAllBtn.enabled
+                font: updateAllBtn.font
                 color: updateAllBtn.enabled ? (dialog.isDarkTheme ? "#0d1117" : "#ffffff") : dialog.textMuted
                 horizontalAlignment: Text.AlignHCenter
                 verticalAlignment: Text.AlignVCenter
             }
             onClicked: {
+                dialog.editingHostKey = ""
+                dialog.editingSshDraft = ""
                 var selectedHosts = dialog.selectedHostKeysList()
                 UpdateManager.startUpdate(selectedHosts.length > 0,
                                           includeClientBox.checked,
