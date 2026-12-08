@@ -250,6 +250,8 @@ public:
 signals:
     void computerStateChanged(NvComputer* computer);
 
+    void computerRemoved(const QString& uuid);
+
     void pairingCompleted(NvComputer* computer, QString error);
 
     void computerAddCompleted(QVariant success, QVariant detectedPortBlocking);

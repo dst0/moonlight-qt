@@ -15,10 +15,34 @@
 #include <QStandardPaths>
 #include <QTimer>
 
+#include <utility>
+#ifdef Q_OS_UNIX
+#include <cerrno>
+#include <pwd.h>
+#include <signal.h>
+#include <unistd.h>
+#include <vector>
+#endif
+
 namespace {
 
 constexpr int kMaxLogLines = 300;
 constexpr int kLaunchctlTimeoutMs = 1500;
+constexpr int kStatusTimeoutMs = 60 * 1000;
+constexpr int kSaveHostTimeoutMs = 15 * 1000;
+constexpr qsizetype kMaxStatusStdoutBytes = 2 * 1024 * 1024;
+constexpr qsizetype kMaxProcessErrorBytes = 64 * 1024;
+constexpr qsizetype kMaxUpdateStdoutLineBytes = 256 * 1024;
+constexpr qsizetype kMaxUpdateStderrLineBytes = 64 * 1024;
+
+void appendCappedBytes(QByteArray& dst, const QByteArray& chunk, qsizetype capBytes)
+{
+    if (chunk.isEmpty() || dst.size() >= capBytes) {
+        return;
+    }
+    const qsizetype take = qMin(chunk.size(), capBytes - dst.size());
+    dst.append(chunk.constData(), static_cast<int>(take));
+}
 
 bool allowEnvOverrides()
 {
@@ -31,8 +55,12 @@ bool allowEnvOverrides()
 
 bool isWorkspaceRootDir(const QDir& dir)
 {
-    return QFileInfo::exists(dir.filePath(QStringLiteral("FORKS.md"))) &&
-           QFileInfo(dir.filePath(QStringLiteral("sunshine"))).isDir() &&
+    const bool hasSunshineTree =
+        QFileInfo(dir.filePath(QStringLiteral("sunshine"))).isDir() &&
+        (QFileInfo::exists(dir.filePath(QStringLiteral("sunshine/CMakeLists.txt"))) ||
+         QFileInfo::exists(dir.filePath(QStringLiteral("sunshine/.git"))));
+    return hasSunshineTree &&
+           QFileInfo::exists(dir.filePath(QStringLiteral("FORKS.md"))) &&
            QFileInfo::exists(dir.filePath(QStringLiteral("installer/Cargo.toml")));
 }
 
@@ -72,7 +100,7 @@ bool hostMatchesSelectedKeys(const QVariantMap& host, const QStringList& selecte
     const QString uuid = host.value(QStringLiteral("uuid")).toString();
     const QString ip = host.value(QStringLiteral("hostIp")).toString();
     const QString name = host.value(QStringLiteral("name")).toString();
-    return selectedKeys.contains(primaryKey) ||
+    return (!primaryKey.isEmpty() && selectedKeys.contains(primaryKey)) ||
            (!uuid.isEmpty() && selectedKeys.contains(uuid)) ||
            (!ip.isEmpty() && selectedKeys.contains(ip)) ||
            (!name.isEmpty() && selectedKeys.contains(name));
@@ -81,40 +109,70 @@ bool hostMatchesSelectedKeys(const QVariantMap& host, const QStringList& selecte
 } // namespace
 
 UpdateManager::UpdateManager(QObject* parent)
-    : QObject(parent)
+    : QObject(parent),
+      m_StatusTimeoutTimer(new QTimer(this)),
+      m_SaveHostTimeoutTimer(new QTimer(this))
 {
+    m_StatusTimeoutTimer->setSingleShot(true);
+    m_StatusTimeoutTimer->setInterval(kStatusTimeoutMs);
+    connect(m_StatusTimeoutTimer, &QTimer::timeout, this, &UpdateManager::onStatusProcessTimeout);
+
+    m_SaveHostTimeoutTimer->setSingleShot(true);
+    m_SaveHostTimeoutTimer->setInterval(kSaveHostTimeoutMs);
+    connect(m_SaveHostTimeoutTimer, &QTimer::timeout, this, &UpdateManager::onSaveHostTimeout);
+
     refreshToolchainPaths();
 }
 
 UpdateManager::~UpdateManager()
 {
-    if (m_StatusProcess) {
-        m_StatusProcess->kill();
-        m_StatusProcess->waitForFinished(1000);
+    if (m_StatusTimeoutTimer) {
+        m_StatusTimeoutTimer->stop();
     }
-    if (m_UpdateProcess) {
-        m_UpdateProcess->kill();
-        m_UpdateProcess->waitForFinished(1000);
+    if (m_SaveHostTimeoutTimer) {
+        m_SaveHostTimeoutTimer->stop();
     }
-    if (m_SaveHostProcess) {
-        m_SaveHostProcess->kill();
-        m_SaveHostProcess->waitForFinished(1000);
-    }
+    stopProcessSafely(m_StatusProcess, true);
+    stopProcessSafely(m_UpdateProcess, true);
+    stopProcessSafely(m_SaveHostProcess, true);
 }
 
-void UpdateManager::stopProcessSafely(QProcess*& proc)
+void UpdateManager::configureProcessGroup(QProcess* proc)
+{
+#if defined(Q_OS_UNIX) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    if (proc) {
+        proc->setChildProcessModifier([]() {
+            ::setpgid(0, 0);
+        });
+    }
+#else
+    Q_UNUSED(proc);
+#endif
+}
+
+void UpdateManager::stopProcessSafely(QProcess*& proc, bool immediateDelete)
 {
     if (!proc) {
         return;
     }
     QProcess* stale = proc;
     proc = nullptr;
-    stale->disconnect(nullptr, nullptr, nullptr, nullptr);
+    stale->disconnect();
     if (stale->state() != QProcess::NotRunning) {
+#if defined(Q_OS_UNIX) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        const qint64 pid = stale->processId();
+        if (pid > 0) {
+            ::kill(-static_cast<pid_t>(pid), SIGKILL);
+        }
+#endif
         stale->kill();
-        stale->waitForFinished(500);
+        stale->waitForFinished(1000);
     }
-    stale->deleteLater();
+    if (immediateDelete) {
+        delete stale;
+    } else {
+        stale->deleteLater();
+    }
 }
 
 void UpdateManager::setComputerManager(QObject* computerManager)
@@ -132,9 +190,10 @@ void UpdateManager::setComputerManager(QObject* computerManager)
         if (slotIdx >= 0) {
             for (int i = 0; i < srcMeta->methodCount(); ++i) {
                 const QMetaMethod mm = srcMeta->method(i);
-                if (mm.methodType() == QMetaMethod::Signal && mm.name() == QByteArrayLiteral("computerStateChanged")) {
+                if (mm.methodType() == QMetaMethod::Signal &&
+                    (mm.name() == QByteArrayLiteral("computerStateChanged") ||
+                     mm.name() == QByteArrayLiteral("computerRemoved"))) {
                     QMetaObject::connect(m_ComputerManager.data(), i, this, slotIdx, Qt::QueuedConnection);
-                    break;
                 }
             }
         }
@@ -216,10 +275,7 @@ void UpdateManager::refreshToolchainPaths()
 QString UpdateManager::resolveRepoRoot(const QString& overrideRoot, const QString& startDir)
 {
     if (!overrideRoot.trimmed().isEmpty()) {
-        const QString found = climbToWorkspaceRoot(overrideRoot.trimmed());
-        if (!found.isEmpty()) {
-            return found;
-        }
+        return climbToWorkspaceRoot(overrideRoot.trimmed());
     }
 
     if (allowEnvOverrides()) {
@@ -244,7 +300,10 @@ QString UpdateManager::resolveRepoRoot(const QString& overrideRoot, const QStrin
     }
 
     // Bounded depth-2 scan under standard developer checkout directories when launched from Finder (/Applications)
-    const QString home = QDir::homePath();
+    const QString home = trustedUserHomePath();
+    if (home.isEmpty()) {
+        return {};
+    }
     for (const QString& baseName : {
              QStringLiteral("dev"),
              QStringLiteral("src"),
@@ -309,6 +368,31 @@ QString UpdateManager::detectCurrentMacAppBundlePath()
 #endif
 }
 
+QString UpdateManager::trustedUserHomePath()
+{
+#ifdef Q_OS_UNIX
+    if (StartupHardening::runningFromMacBundle()) {
+        long bufSize = ::sysconf(_SC_GETPW_R_SIZE_MAX);
+        if (bufSize <= 0) {
+            bufSize = 4096;
+        }
+        std::vector<char> buf(static_cast<size_t>(bufSize));
+        struct passwd pwd{};
+        struct passwd* result = nullptr;
+        int rc = 0;
+        while ((rc = ::getpwuid_r(::getuid(), &pwd, buf.data(), buf.size(), &result)) == ERANGE &&
+               buf.size() < 65536) {
+            buf.resize(buf.size() * 2);
+        }
+        if (rc == 0 && result != nullptr && result->pw_dir != nullptr && result->pw_dir[0] != '\0') {
+            return QDir::cleanPath(QString::fromLocal8Bit(result->pw_dir));
+        }
+        return {};
+    }
+#endif
+    return QDir::homePath();
+}
+
 QString UpdateManager::resolveInstallerExecutable(const QString& overridePath,
                                                   const QString& repoRoot,
                                                   bool includeSystemLocations)
@@ -326,6 +410,7 @@ QString UpdateManager::resolveInstallerExecutable(const QString& overridePath,
         if (isRunnable(fi.absoluteFilePath())) {
             return fi.absoluteFilePath();
         }
+        return {};
     }
 
     if (includeSystemLocations && allowEnvOverrides()) {
@@ -335,21 +420,49 @@ QString UpdateManager::resolveInstallerExecutable(const QString& overridePath,
         }
     }
 
+#ifdef Q_OS_WIN
+    const QString binName = QStringLiteral("sds-installer.exe");
+#else
+    const QString binName = QStringLiteral("sds-installer");
+#endif
+    const QString home = trustedUserHomePath();
+    const bool inMacBundle = StartupHardening::runningFromMacBundle();
+
     QStringList candidates;
     if (includeSystemLocations) {
         const QString appDir = QCoreApplication::applicationDirPath();
         if (!appDir.isEmpty()) {
+#ifdef Q_OS_DARWIN
             candidates.append(QDir::cleanPath(
                 appDir + QStringLiteral("/../../../Secure Desktop Stream Installer.app/Contents/MacOS/sds-installer")));
-            candidates.append(QDir::cleanPath(appDir + QStringLiteral("/sds-installer")));
+#endif
+            candidates.append(QDir::cleanPath(appDir + QLatin1Char('/') + binName));
         }
-        candidates.append(QDir::homePath() +
-                          QStringLiteral("/Applications/Secure Desktop Stream Installer.app/Contents/MacOS/sds-installer"));
-        candidates.append(QStringLiteral("/Applications/Secure Desktop Stream Installer.app/Contents/MacOS/sds-installer"));
+#ifdef Q_OS_DARWIN
+        const QString systemAppBin =
+            QStringLiteral("/Applications/Secure Desktop Stream Installer.app/Contents/MacOS/sds-installer");
+        const QString userAppBin =
+            home.isEmpty()
+                ? QString()
+                : (home + QStringLiteral("/Applications/Secure Desktop Stream Installer.app/Contents/MacOS/sds-installer"));
+        if (inMacBundle) {
+            candidates.append(systemAppBin);
+            if (!userAppBin.isEmpty()) {
+                candidates.append(userAppBin);
+            }
+        } else {
+            if (!userAppBin.isEmpty()) {
+                candidates.append(userAppBin);
+            }
+            candidates.append(systemAppBin);
+        }
+#else
+        Q_UNUSED(inMacBundle);
+#endif
     }
     if (!repoRoot.isEmpty()) {
-        candidates.append(repoRoot + QStringLiteral("/installer/target/release/sds-installer"));
-        candidates.append(repoRoot + QStringLiteral("/installer/target/debug/sds-installer"));
+        candidates.append(repoRoot + QStringLiteral("/installer/target/release/") + binName);
+        candidates.append(repoRoot + QStringLiteral("/installer/target/debug/") + binName);
     }
 
     for (const QString& cand : candidates) {
@@ -362,50 +475,142 @@ QString UpdateManager::resolveInstallerExecutable(const QString& overridePath,
         return {};
     }
 
-    const QStringList pathDirs = {
-        QStringLiteral("/opt/homebrew/bin"),
-        QStringLiteral("/usr/local/bin"),
-        QDir::homePath() + QStringLiteral("/.cargo/bin"),
-        QStringLiteral("/usr/bin"),
-        QStringLiteral("/bin"),
-    };
-    return QStandardPaths::findExecutable(QStringLiteral("sds-installer"), pathDirs);
+    QStringList pathDirs;
+#ifndef Q_OS_WIN
+#ifdef Q_OS_DARWIN
+    pathDirs << QStringLiteral("/opt/homebrew/bin")
+             << QStringLiteral("/usr/local/bin");
+#endif
+    if (!home.isEmpty()) {
+        pathDirs << (home + QStringLiteral("/.cargo/bin"));
+    }
+    pathDirs << QStringLiteral("/usr/bin")
+             << QStringLiteral("/bin");
+#else
+    if (!home.isEmpty()) {
+        pathDirs << QDir::toNativeSeparators(home + QStringLiteral("/.cargo/bin"));
+    }
+#endif
+    return QStandardPaths::findExecutable(binName, pathDirs);
 }
 
 QProcessEnvironment UpdateManager::buildCleanProcessEnvironment()
 {
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    const QString home = QDir::homePath();
-    const QStringList preferred = {
-        QStringLiteral("/opt/homebrew/bin"),
-        QStringLiteral("/usr/local/bin"),
-        home + QStringLiteral("/.cargo/bin"),
-        QStringLiteral("/usr/bin"),
-        QStringLiteral("/bin"),
-        QStringLiteral("/usr/sbin"),
-        QStringLiteral("/sbin"),
+    const QString home = trustedUserHomePath();
+    const QChar pathSep = QDir::listSeparator();
+
+#ifdef Q_OS_DARWIN
+    auto launchdSshAuthSock = []() -> QString {
+        static const QString cached = []() -> QString {
+            QProcess launchctl;
+            launchctl.start(QStringLiteral("/bin/launchctl"),
+                            {QStringLiteral("getenv"), QStringLiteral("SSH_AUTH_SOCK")});
+            if (launchctl.waitForFinished(kLaunchctlTimeoutMs) &&
+                launchctl.exitStatus() == QProcess::NormalExit &&
+                launchctl.exitCode() == 0) {
+                const QString sock = QString::fromUtf8(launchctl.readAllStandardOutput()).trimmed();
+                if (!sock.isEmpty() && !sock.contains(QLatin1Char('\n')) && !sock.contains(QLatin1Char('\r'))) {
+                    return sock;
+                }
+            }
+            return {};
+        }();
+        return cached;
     };
-    QStringList merged = preferred;
+#endif
+
+    if (StartupHardening::runningFromMacBundle()) {
+        const QProcessEnvironment sysEnv = QProcessEnvironment::systemEnvironment();
+        QProcessEnvironment env;
+        if (!home.isEmpty()) {
+            env.insert(QStringLiteral("HOME"), home);
+        }
+        for (const char* key : {
+                 "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
+             }) {
+            const QString k = QLatin1String(key);
+            const QString v = sysEnv.value(k);
+            if (!v.isEmpty()) {
+                env.insert(k, v);
+            }
+        }
+        QStringList safePath = {
+            QStringLiteral("/usr/bin"),
+            QStringLiteral("/bin"),
+            QStringLiteral("/usr/sbin"),
+            QStringLiteral("/sbin"),
+            QStringLiteral("/opt/homebrew/bin"),
+            QStringLiteral("/usr/local/bin"),
+        };
+        if (!home.isEmpty()) {
+            safePath.append(home + QStringLiteral("/.cargo/bin"));
+        }
+        env.insert(QStringLiteral("PATH"), safePath.join(pathSep));
+#ifdef Q_OS_DARWIN
+        const QString sock = launchdSshAuthSock();
+        if (!sock.isEmpty()) {
+            env.insert(QStringLiteral("SSH_AUTH_SOCK"), sock);
+        }
+#endif
+        return env;
+    }
+
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    const QStringList allKeys = env.keys();
+    for (const QString& key : allKeys) {
+        const QString upper = key.toUpper();
+        const bool isScrubbed =
+            upper.startsWith(QLatin1String("GIT_")) ||
+            upper.startsWith(QLatin1String("DYLD_")) ||
+            upper.startsWith(QLatin1String("LD_")) ||
+            upper.startsWith(QLatin1String("PYTHON")) ||
+            upper == QLatin1String("BASH_ENV") ||
+            upper == QLatin1String("ENV") ||
+            upper == QLatin1String("CDPATH") ||
+            upper == QLatin1String("RSYNC_RSH") ||
+            upper == QLatin1String("QMAKE") ||
+            upper == QLatin1String("MACDEPLOYQT") ||
+            upper == QLatin1String("MAC_CODESIGN_IDENTITY") ||
+            upper == QLatin1String("PERL5OPT") ||
+            (!allowEnvOverrides() && upper == QLatin1String("SDS_REPO_ROOT"));
+        if (isScrubbed) {
+            env.remove(key);
+        }
+    }
+
+    QStringList merged;
+#ifndef Q_OS_WIN
+    merged << QStringLiteral("/usr/bin")
+           << QStringLiteral("/bin")
+           << QStringLiteral("/usr/sbin")
+           << QStringLiteral("/sbin");
+#ifdef Q_OS_DARWIN
+    merged << QStringLiteral("/opt/homebrew/bin")
+           << QStringLiteral("/usr/local/bin");
+#endif
+    if (!home.isEmpty()) {
+        merged << (home + QStringLiteral("/.cargo/bin"));
+    }
+#else
+    if (!home.isEmpty()) {
+        merged << QDir::toNativeSeparators(home + QStringLiteral("/.cargo/bin"));
+    }
+#endif
     const QString existingPath = env.value(QStringLiteral("PATH"));
     if (!existingPath.isEmpty()) {
-        for (const QString& seg : existingPath.split(QLatin1Char(':'))) {
+        for (const QString& seg : existingPath.split(pathSep, Qt::SkipEmptyParts)) {
             if (!seg.isEmpty() && !merged.contains(seg)) {
                 merged.append(seg);
             }
         }
     }
-    env.insert(QStringLiteral("PATH"), merged.join(QLatin1Char(':')));
+    env.insert(QStringLiteral("PATH"), merged.join(pathSep));
 
 #ifdef Q_OS_DARWIN
     if (env.value(QStringLiteral("SSH_AUTH_SOCK")).trimmed().isEmpty()) {
-        QProcess launchctl;
-        launchctl.start(QStringLiteral("/bin/launchctl"),
-                        {QStringLiteral("getenv"), QStringLiteral("SSH_AUTH_SOCK")});
-        if (launchctl.waitForFinished(kLaunchctlTimeoutMs) && launchctl.exitCode() == 0) {
-            const QString sock = QString::fromUtf8(launchctl.readAllStandardOutput()).trimmed();
-            if (!sock.isEmpty()) {
-                env.insert(QStringLiteral("SSH_AUTH_SOCK"), sock);
-            }
+        const QString sock = launchdSshAuthSock();
+        if (!sock.isEmpty()) {
+            env.insert(QStringLiteral("SSH_AUTH_SOCK"), sock);
         }
     }
 #endif
@@ -471,7 +676,7 @@ bool UpdateManager::isSafeCommitHex(const QString& commit)
 bool UpdateManager::isSafeVersionToken(const QString& version)
 {
     const QString trimmed = version.trimmed();
-    if (trimmed.isEmpty() || trimmed.size() > 64) {
+    if (trimmed.isEmpty() || trimmed.size() > 64 || trimmed.startsWith(QLatin1Char('-'))) {
         return false;
     }
     for (const QChar c : trimmed) {
@@ -557,11 +762,26 @@ int UpdateManager::findHostIndexByKey(const QString& key) const
         return -1;
     }
     for (int i = 0; i < m_Hosts.size(); ++i) {
-        const QVariantMap map = m_Hosts.at(i).toMap();
-        if (map.value(QStringLiteral("uuid")).toString() == k ||
-            map.value(QStringLiteral("hostIp")).toString() == k ||
-            map.value(QStringLiteral("sshTarget")).toString() == k ||
-            map.value(QStringLiteral("name")).toString() == k) {
+        const QString val = m_Hosts.at(i).toMap().value(QStringLiteral("uuid")).toString().trimmed();
+        if (!val.isEmpty() && val == k) {
+            return i;
+        }
+    }
+    for (int i = 0; i < m_Hosts.size(); ++i) {
+        const QString val = m_Hosts.at(i).toMap().value(QStringLiteral("hostIp")).toString().trimmed();
+        if (!val.isEmpty() && val == k) {
+            return i;
+        }
+    }
+    for (int i = 0; i < m_Hosts.size(); ++i) {
+        const QString val = m_Hosts.at(i).toMap().value(QStringLiteral("sshTarget")).toString().trimmed();
+        if (!val.isEmpty() && val == k) {
+            return i;
+        }
+    }
+    for (int i = 0; i < m_Hosts.size(); ++i) {
+        const QString val = m_Hosts.at(i).toMap().value(QStringLiteral("name")).toString().trimmed();
+        if (!val.isEmpty() && val == k) {
             return i;
         }
     }
@@ -587,15 +807,43 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
     QVariantList updated = m_Hosts;
     QSet<QString> seenSnapshotUuids;
 
-    auto findIndex = [&updated](const QString& uuid, const QString& ip, const QString& name) -> int {
+    auto findIndex = [&updated](const QString& uuid, const QString& ip, int httpsPort, const QString& name) -> int {
+        if (!uuid.isEmpty()) {
+            for (int i = 0; i < updated.size(); ++i) {
+                const QString mUuid = updated.at(i).toMap().value(QStringLiteral("uuid")).toString();
+                if (!mUuid.isEmpty() && mUuid == uuid) {
+                    return i;
+                }
+            }
+        }
+        auto isLoopbackIp = [](const QString& addr) {
+            return addr == QStringLiteral("127.0.0.1") ||
+                   addr == QStringLiteral("::1") ||
+                   addr.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0;
+        };
         for (int i = 0; i < updated.size(); ++i) {
             const QVariantMap m = updated.at(i).toMap();
             const QString mUuid = m.value(QStringLiteral("uuid")).toString();
+            if (!uuid.isEmpty() && !mUuid.isEmpty() && mUuid != uuid) {
+                continue;
+            }
             const QString mIp = m.value(QStringLiteral("hostIp")).toString();
+            const int mPort = m.value(QStringLiteral("httpsPort"), 47984).toInt();
+            if (!ip.isEmpty() && mIp == ip) {
+                if (isLoopbackIp(ip) && mPort != httpsPort) {
+                    continue;
+                }
+                return i;
+            }
+        }
+        for (int i = 0; i < updated.size(); ++i) {
+            const QVariantMap m = updated.at(i).toMap();
+            const QString mUuid = m.value(QStringLiteral("uuid")).toString();
+            if (!uuid.isEmpty() && !mUuid.isEmpty() && mUuid != uuid) {
+                continue;
+            }
             const QString mName = m.value(QStringLiteral("name")).toString();
-            if ((!uuid.isEmpty() && mUuid == uuid) ||
-                (!ip.isEmpty() && mIp == ip) ||
-                (!name.isEmpty() && mName.compare(name, Qt::CaseInsensitive) == 0)) {
+            if (!name.isEmpty() && mName.compare(name, Qt::CaseInsensitive) == 0) {
                 return i;
             }
         }
@@ -606,6 +854,7 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
         const QVariantMap snap = snapVar.toMap();
         const QString uuid = snap.value(QStringLiteral("uuid")).toString();
         const QString ip = snap.value(QStringLiteral("hostIp")).toString().trimmed();
+        const int httpsPort = snap.value(QStringLiteral("httpsPort"), 47984).toInt();
         const QString name = snap.value(QStringLiteral("name")).toString();
         if (ip.isEmpty()) {
             continue;
@@ -614,12 +863,12 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
             seenSnapshotUuids.insert(uuid);
         }
 
-        const int idx = findIndex(uuid, ip, name);
+        const int idx = findIndex(uuid, ip, httpsPort > 0 ? httpsPort : 47984, name);
         QVariantMap entry = idx >= 0 ? updated.at(idx).toMap() : QVariantMap();
         entry.insert(QStringLiteral("uuid"), uuid);
         entry.insert(QStringLiteral("name"), name);
         entry.insert(QStringLiteral("hostIp"), ip);
-        entry.insert(QStringLiteral("httpsPort"), snap.value(QStringLiteral("httpsPort"), 47984).toInt());
+        entry.insert(QStringLiteral("httpsPort"), httpsPort > 0 ? httpsPort : 47984);
         entry.insert(QStringLiteral("fromComputerManager"), true);
         const QString certSha = snap.value(QStringLiteral("pinnedCertSha256")).toString();
         if (!certSha.isEmpty()) {
@@ -666,14 +915,16 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
         const QString uuid = m.value(QStringLiteral("uuid")).toString();
         if (m.value(QStringLiteral("fromComputerManager")).toBool() &&
             !uuid.isEmpty() &&
-            !seenSnapshotUuids.contains(uuid) &&
-            m.value(QStringLiteral("sshTarget")).toString().isEmpty()) {
+            !seenSnapshotUuids.contains(uuid)) {
             updated.removeAt(i);
         }
     }
 
-    m_Hosts = updated;
-    emit stateChanged();
+    if (m_Hosts != updated) {
+        m_Hosts = updated;
+        emit hostsChanged();
+        emit stateChanged();
+    }
 }
 
 void UpdateManager::onComputerStateChanged()
@@ -744,7 +995,7 @@ QByteArray UpdateManager::buildHostSpecsJson(const QStringList& selectedKeys, bo
 
 void UpdateManager::checkForUpdates()
 {
-    if (m_Checking || m_Updating) {
+    if (m_Checking || m_Updating || m_SavingHost) {
         return;
     }
 
@@ -754,19 +1005,29 @@ void UpdateManager::checkForUpdates()
     if (m_InstallerPath.isEmpty()) {
         m_LastError = tr("sds-installer binary not found. Install Secure Desktop Stream Installer or set SDS_INSTALLER_BIN.");
         m_CurrentStage = tr("Installer not found");
+        emit lastErrorChanged();
+        emit progressChanged();
         emit stateChanged();
         return;
     }
 
     m_Checking = true;
+    const bool hadError = !m_LastError.isEmpty();
     m_LastError.clear();
     m_CurrentStage = tr("Checking reviewed origin/main and inspecting hosts...");
     m_StatusStdoutBuffer.clear();
+    m_StatusStderrBuffer.clear();
+    m_StatusStdoutOverflow = false;
     emit checkingChanged();
+    if (hadError) {
+        emit lastErrorChanged();
+    }
+    emit progressChanged();
     emit stateChanged();
 
     stopProcessSafely(m_StatusProcess);
     m_StatusProcess = new QProcess(this);
+    configureProcessGroup(m_StatusProcess);
     m_StatusProcess->setProcessEnvironment(buildCleanProcessEnvironment());
     if (!m_RepoRoot.isEmpty()) {
         m_StatusProcess->setWorkingDirectory(m_RepoRoot);
@@ -786,8 +1047,21 @@ void UpdateManager::checkForUpdates()
     }
 
     connect(m_StatusProcess, &QProcess::readyReadStandardOutput, this, [this]() {
+        if (!m_StatusProcess) {
+            return;
+        }
+        const QByteArray chunk = m_StatusProcess->readAllStandardOutput();
+        if (chunk.isEmpty()) {
+            return;
+        }
+        if (m_StatusStdoutBuffer.size() + chunk.size() > kMaxStatusStdoutBytes) {
+            m_StatusStdoutOverflow = true;
+        }
+        appendCappedBytes(m_StatusStdoutBuffer, chunk, kMaxStatusStdoutBytes);
+    });
+    connect(m_StatusProcess, &QProcess::readyReadStandardError, this, [this]() {
         if (m_StatusProcess) {
-            m_StatusStdoutBuffer.append(m_StatusProcess->readAllStandardOutput());
+            appendCappedBytes(m_StatusStderrBuffer, m_StatusProcess->readAllStandardError(), kMaxProcessErrorBytes);
         }
     });
     connect(m_StatusProcess,
@@ -799,48 +1073,122 @@ void UpdateManager::checkForUpdates()
             appendLogLine(tr("Status check process warning (%1)").arg(static_cast<int>(err)));
             return;
         }
+        if (m_StatusTimeoutTimer) {
+            m_StatusTimeoutTimer->stop();
+        }
         if (m_Checking) {
             m_Checking = false;
+            m_StatusStdoutBuffer.clear();
+            m_StatusStderrBuffer.clear();
+            m_StatusStdoutOverflow = false;
+            stopProcessSafely(m_StatusProcess);
             m_LastError = tr("Failed starting sds-installer (%1)").arg(static_cast<int>(err));
             emit checkingChanged();
+            emit lastErrorChanged();
             emit stateChanged();
         }
     });
 
-    m_StatusProcess->start(m_InstallerPath, args);
+    if (m_StatusTimeoutTimer) {
+        m_StatusTimeoutTimer->start();
+    }
     const QByteArray payload = buildHostSpecsJson();
-    m_StatusProcess->write(payload);
-    m_StatusProcess->closeWriteChannel();
+    m_StatusProcess->start(m_InstallerPath, args);
+    if (m_StatusProcess) {
+        m_StatusProcess->write(payload);
+        m_StatusProcess->closeWriteChannel();
+    }
+}
+
+void UpdateManager::onStatusProcessTimeout()
+{
+    if (!m_Checking) {
+        return;
+    }
+    m_Checking = false;
+    stopProcessSafely(m_StatusProcess);
+    m_StatusStdoutBuffer.clear();
+    m_StatusStderrBuffer.clear();
+    m_StatusStdoutOverflow = false;
+    m_LastError = tr("Fleet status check timed out after 60 seconds.");
+    m_CurrentStage = tr("Status check timed out");
+    appendLogLine(m_LastError);
+    emit checkingChanged();
+    emit lastErrorChanged();
+    emit progressChanged();
+    emit stateChanged();
 }
 
 void UpdateManager::onStatusProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
-    if (m_StatusProcess) {
-        m_StatusStdoutBuffer.append(m_StatusProcess->readAllStandardOutput());
+    if (m_StatusTimeoutTimer) {
+        m_StatusTimeoutTimer->stop();
     }
-    const QByteArray errText = m_StatusProcess ? m_StatusProcess->readAllStandardError() : QByteArray();
+    if (m_StatusProcess) {
+        const QByteArray stdoutTail = m_StatusProcess->readAllStandardOutput();
+        if (!stdoutTail.isEmpty()) {
+            if (m_StatusStdoutBuffer.size() + stdoutTail.size() > kMaxStatusStdoutBytes) {
+                m_StatusStdoutOverflow = true;
+            }
+            appendCappedBytes(m_StatusStdoutBuffer, stdoutTail, kMaxStatusStdoutBytes);
+        }
+        appendCappedBytes(m_StatusStderrBuffer, m_StatusProcess->readAllStandardError(), kMaxProcessErrorBytes);
+    }
+    stopProcessSafely(m_StatusProcess);
 
+    const QByteArray stdoutBytes = m_StatusStdoutBuffer;
+    const QByteArray errText = m_StatusStderrBuffer;
+    const bool overflowed = m_StatusStdoutOverflow;
+    m_StatusStdoutBuffer.clear();
+    m_StatusStderrBuffer.clear();
+    m_StatusStdoutOverflow = false;
+
+    if (!m_Checking) {
+        return;
+    }
     m_Checking = false;
     emit checkingChanged();
 
-    const bool parsed = !m_StatusStdoutBuffer.trimmed().isEmpty() &&
-                        parseStatusReportJson(m_StatusStdoutBuffer);
+    const bool parsed = !overflowed &&
+                        !stdoutBytes.trimmed().isEmpty() &&
+                        parseStatusReportJson(stdoutBytes);
     if (!parsed) {
         const QString errStr = QString::fromUtf8(errText).trimmed();
-        m_LastError = !errStr.isEmpty()
-            ? errStr
-            : tr("Fleet status check failed (exit %1, status %2)")
-                  .arg(exitCode)
-                  .arg(static_cast<int>(exitStatus));
+        if (overflowed) {
+            m_LastError = tr("Fleet status output exceeded 2 MiB limit.");
+        } else {
+            m_LastError = !errStr.isEmpty()
+                ? errStr
+                : tr("Fleet status check failed (exit %1, status %2)")
+                      .arg(exitCode)
+                      .arg(static_cast<int>(exitStatus));
+        }
         m_CurrentStage = tr("Status check failed");
         appendLogLine(m_LastError);
+        emit lastErrorChanged();
+        emit progressChanged();
         emit stateChanged();
         return;
     }
 
-    m_CurrentStage = updateAvailable()
-        ? tr("Updates available from reviewed origin/main")
-        : tr("All hosts and client are up to date");
+    bool hasAnyError = !m_LastError.isEmpty() ||
+                       !m_ClientStatus.value(QStringLiteral("error")).toString().isEmpty();
+    if (!hasAnyError) {
+        for (const QVariant& v : std::as_const(m_Hosts)) {
+            if (!v.toMap().value(QStringLiteral("error")).toString().isEmpty()) {
+                hasAnyError = true;
+                break;
+            }
+        }
+    }
+    if (updateAvailable()) {
+        m_CurrentStage = tr("Updates available from reviewed origin/main");
+    } else if (hasAnyError) {
+        m_CurrentStage = tr("Status check completed with warnings");
+    } else {
+        m_CurrentStage = tr("All hosts and client are up to date");
+    }
+    emit progressChanged();
     emit stateChanged();
 }
 
@@ -851,6 +1199,10 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
     if (err.error != QJsonParseError::NoError || !doc.isObject()) {
         return false;
     }
+
+    const QVariantList prevHosts = m_Hosts;
+    const QVariantMap prevClient = m_ClientStatus;
+    const QString prevError = m_LastError;
 
     const QJsonObject root = doc.object();
     const QString reportedRepo = readJsonString(root, "repo_root");
@@ -921,9 +1273,9 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
         item.insert(QStringLiteral("paired"), prev.value(QStringLiteral("paired"), true));
         item.insert(QStringLiteral("streaming"), prev.value(QStringLiteral("streaming"), false));
         item.insert(QStringLiteral("selected"), prev.contains(QStringLiteral("selected")) ? prev.value(QStringLiteral("selected")) : QVariant(true));
-        item.insert(QStringLiteral("deployStatus"), prev.value(QStringLiteral("deployStatus"), QString()));
-        item.insert(QStringLiteral("deployProgress"), prev.value(QStringLiteral("deployProgress"), 0));
-        item.insert(QStringLiteral("deployMessage"), prev.value(QStringLiteral("deployMessage"), QString()));
+        item.insert(QStringLiteral("deployStatus"), QString());
+        item.insert(QStringLiteral("deployProgress"), 0);
+        item.insert(QStringLiteral("deployMessage"), QString());
 
         mergedHosts.append(item);
     }
@@ -944,9 +1296,9 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
     clientMap.insert(QStringLiteral("targetProtocolCommit"), readJsonString(clientObj, "target_protocol_commit"));
     clientMap.insert(QStringLiteral("updateAvailable"), clientObj.value(QStringLiteral("update_available")).toBool());
     clientMap.insert(QStringLiteral("error"), readJsonString(clientObj, "error"));
-    clientMap.insert(QStringLiteral("deployStatus"), m_ClientStatus.value(QStringLiteral("deployStatus"), QString()));
-    clientMap.insert(QStringLiteral("deployProgress"), m_ClientStatus.value(QStringLiteral("deployProgress"), 0));
-    clientMap.insert(QStringLiteral("deployMessage"), m_ClientStatus.value(QStringLiteral("deployMessage"), QString()));
+    clientMap.insert(QStringLiteral("deployStatus"), QString());
+    clientMap.insert(QStringLiteral("deployProgress"), 0);
+    clientMap.insert(QStringLiteral("deployMessage"), QString());
     m_ClientStatus = clientMap;
 
     const QJsonArray errArr = root.value(QStringLiteral("errors")).toArray();
@@ -962,6 +1314,15 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
         m_LastError.clear();
     }
 
+    if (m_Hosts != prevHosts) {
+        emit hostsChanged();
+    }
+    if (m_ClientStatus != prevClient) {
+        emit clientStatusChanged();
+    }
+    if (m_LastError != prevError) {
+        emit lastErrorChanged();
+    }
     emit stateChanged();
     return true;
 }
@@ -971,7 +1332,7 @@ void UpdateManager::startUpdate(bool includeHosts,
                                 const QStringList& selectedKeys,
                                 bool runHostTests)
 {
-    if (m_Updating || m_Checking) {
+    if (m_Updating || m_Checking || m_SavingHost) {
         return;
     }
 
@@ -996,6 +1357,7 @@ void UpdateManager::startUpdate(bool includeHosts,
     }
     if (!includeHosts && !includeClient) {
         m_LastError = tr("Select at least one host or client target to update.");
+        emit lastErrorChanged();
         emit stateChanged();
         return;
     }
@@ -1003,11 +1365,12 @@ void UpdateManager::startUpdate(bool includeHosts,
     refreshToolchainPaths();
     if (m_InstallerPath.isEmpty()) {
         m_LastError = tr("sds-installer binary not found.");
+        emit lastErrorChanged();
         emit stateChanged();
         return;
     }
 
-    // Reset per-target deployment status cleanly before launch
+    // Reset per-target deployment status and stale errors cleanly before launch
     for (int i = 0; i < m_Hosts.size(); ++i) {
         QVariantMap m = m_Hosts.at(i).toMap();
         const QString k = hostPrimaryKey(m);
@@ -1015,24 +1378,44 @@ void UpdateManager::startUpdate(bool includeHosts,
         m.insert(QStringLiteral("deployStatus"), active ? QStringLiteral("pending") : QString());
         m.insert(QStringLiteral("deployProgress"), 0);
         m.insert(QStringLiteral("deployMessage"), active ? tr("Queued...") : QString());
+        m.insert(QStringLiteral("error"), QString());
         m_Hosts[i] = m;
     }
     m_ClientStatus.insert(QStringLiteral("deployStatus"), includeClient ? QStringLiteral("pending") : QString());
     m_ClientStatus.insert(QStringLiteral("deployProgress"), 0);
     m_ClientStatus.insert(QStringLiteral("deployMessage"), includeClient ? tr("Queued...") : QString());
+    m_ClientStatus.insert(QStringLiteral("error"), QString());
 
+    const bool wasCancelling = m_Cancelling;
+    const bool hadError = !m_LastError.isEmpty();
     m_Updating = true;
+    m_Cancelling = false;
+    m_CancelRequested = false;
+    m_SawFinalResult = false;
     m_RestartEmitted = false;
     m_LastError.clear();
     m_StdoutBuffer.clear();
+    m_StderrBuffer.clear();
+    m_StdoutLineOverflow = false;
+    m_StderrLineOverflow = false;
     m_OverallProgress = 2;
     m_CurrentStage = tr("Starting fleet update...");
     appendLogLine(m_CurrentStage);
     emit updatingChanged();
+    if (wasCancelling) {
+        emit cancellingChanged();
+    }
+    if (hadError) {
+        emit lastErrorChanged();
+    }
+    emit hostsChanged();
+    emit clientStatusChanged();
+    emit progressChanged();
     emit stateChanged();
 
     stopProcessSafely(m_UpdateProcess);
     m_UpdateProcess = new QProcess(this);
+    configureProcessGroup(m_UpdateProcess);
     m_UpdateProcess->setProcessEnvironment(buildCleanProcessEnvironment());
     if (!m_RepoRoot.isEmpty()) {
         m_UpdateProcess->setWorkingDirectory(m_RepoRoot);
@@ -1074,18 +1457,30 @@ void UpdateManager::startUpdate(bool includeHosts,
             return;
         }
         if (m_Updating) {
+            const bool wasCancelling = m_Cancelling;
+            const bool cancelled = m_CancelRequested;
             m_Updating = false;
+            m_Cancelling = false;
+            m_CancelRequested = false;
+            stopProcessSafely(m_UpdateProcess);
             m_LastError = tr("Fleet update process error (%1)").arg(static_cast<int>(err));
             appendLogLine(m_LastError);
+            finalizeInProgressTargets(cancelled);
             emit updatingChanged();
+            if (wasCancelling) {
+                emit cancellingChanged();
+            }
+            emit lastErrorChanged();
             emit stateChanged();
             emit updateCompleted(false, m_LastError);
         }
     });
 
     m_UpdateProcess->start(m_InstallerPath, args);
-    m_UpdateProcess->write(payload);
-    m_UpdateProcess->closeWriteChannel();
+    if (m_UpdateProcess) {
+        m_UpdateProcess->write(payload);
+        m_UpdateProcess->closeWriteChannel();
+    }
 }
 
 void UpdateManager::onUpdateReadyReadStdout()
@@ -1093,14 +1488,37 @@ void UpdateManager::onUpdateReadyReadStdout()
     if (!m_UpdateProcess) {
         return;
     }
-    m_StdoutBuffer.append(m_UpdateProcess->readAllStandardOutput());
-    int nl = -1;
-    while ((nl = m_StdoutBuffer.indexOf('\n')) >= 0) {
-        const QByteArray line = m_StdoutBuffer.left(nl).trimmed();
-        m_StdoutBuffer.remove(0, nl + 1);
-        if (!line.isEmpty()) {
-            processNdjsonLine(line);
+    const QByteArray chunk = m_UpdateProcess->readAllStandardOutput();
+    if (chunk.isEmpty()) {
+        return;
+    }
+    qsizetype start = 0;
+    while (start < chunk.size()) {
+        const qsizetype nl = chunk.indexOf('\n', start);
+        const bool hasNewline = (nl >= 0);
+        const qsizetype end = hasNewline ? nl : chunk.size();
+        const qsizetype sliceLen = end - start;
+
+        if (m_StdoutLineOverflow) {
+            if (hasNewline) {
+                m_StdoutLineOverflow = false;
+                m_StdoutBuffer.clear();
+            }
+        } else if (m_StdoutBuffer.size() + sliceLen > kMaxUpdateStdoutLineBytes) {
+            m_StdoutLineOverflow = true;
+            m_StdoutBuffer.clear();
+            appendLogLine(tr("Dropped oversized stdout NDJSON line (>256 KiB)."));
+        } else {
+            m_StdoutBuffer.append(chunk.constData() + start, static_cast<int>(sliceLen));
+            if (hasNewline) {
+                const QByteArray line = m_StdoutBuffer.trimmed();
+                m_StdoutBuffer.clear();
+                if (!line.isEmpty()) {
+                    processNdjsonLine(line);
+                }
+            }
         }
+        start = hasNewline ? (nl + 1) : chunk.size();
     }
 }
 
@@ -1109,36 +1527,132 @@ void UpdateManager::onUpdateReadyReadStderr()
     if (!m_UpdateProcess) {
         return;
     }
-    const QString text = QString::fromUtf8(m_UpdateProcess->readAllStandardError());
-    for (const QString& line : text.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-        const QString trimmed = line.trimmed();
-        if (!trimmed.isEmpty()) {
-            appendLogLine(QStringLiteral("[stderr] ") + trimmed);
+    const QByteArray chunk = m_UpdateProcess->readAllStandardError();
+    if (chunk.isEmpty()) {
+        return;
+    }
+    qsizetype start = 0;
+    while (start < chunk.size()) {
+        const qsizetype nl = chunk.indexOf('\n', start);
+        const bool hasNewline = (nl >= 0);
+        const qsizetype end = hasNewline ? nl : chunk.size();
+        const qsizetype sliceLen = end - start;
+
+        if (m_StderrLineOverflow) {
+            if (hasNewline) {
+                m_StderrLineOverflow = false;
+                m_StderrBuffer.clear();
+            }
+        } else if (m_StderrBuffer.size() + sliceLen > kMaxUpdateStderrLineBytes) {
+            const qsizetype take = qMax<qsizetype>(0, kMaxUpdateStderrLineBytes - m_StderrBuffer.size());
+            if (take > 0) {
+                m_StderrBuffer.append(chunk.constData() + start, static_cast<int>(take));
+            }
+            const QString partial = QString::fromUtf8(m_StderrBuffer).trimmed();
+            m_StderrBuffer.clear();
+            m_StderrLineOverflow = !hasNewline;
+            if (!partial.isEmpty()) {
+                appendLogLine(QStringLiteral("[stderr] ") + partial + QStringLiteral(" [truncated]"));
+            }
+        } else {
+            m_StderrBuffer.append(chunk.constData() + start, static_cast<int>(sliceLen));
+            if (hasNewline) {
+                const QString trimmed = QString::fromUtf8(m_StderrBuffer).trimmed();
+                m_StderrBuffer.clear();
+                if (!trimmed.isEmpty()) {
+                    appendLogLine(QStringLiteral("[stderr] ") + trimmed);
+                }
+            }
         }
+        start = hasNewline ? (nl + 1) : chunk.size();
+    }
+}
+
+void UpdateManager::finalizeInProgressTargets(bool cancelled)
+{
+    const QString terminalStatus = cancelled ? QStringLiteral("cancelled") : QStringLiteral("failed");
+    bool hostsChangedFlag = false;
+    for (int i = 0; i < m_Hosts.size(); ++i) {
+        QVariantMap m = m_Hosts.at(i).toMap();
+        const QString ds = m.value(QStringLiteral("deployStatus")).toString();
+        if (ds == QStringLiteral("pending") || ds == QStringLiteral("running") || ds == QStringLiteral("info")) {
+            m.insert(QStringLiteral("deployStatus"), terminalStatus);
+            if (cancelled) {
+                m.insert(QStringLiteral("deployMessage"), tr("Cancelled"));
+            }
+            m_Hosts[i] = m;
+            hostsChangedFlag = true;
+        }
+    }
+    if (hostsChangedFlag) {
+        emit hostsChanged();
+    }
+
+    const QString cds = m_ClientStatus.value(QStringLiteral("deployStatus")).toString();
+    if (cds == QStringLiteral("pending") || cds == QStringLiteral("running") || cds == QStringLiteral("info")) {
+        m_ClientStatus.insert(QStringLiteral("deployStatus"), terminalStatus);
+        if (cancelled) {
+            m_ClientStatus.insert(QStringLiteral("deployMessage"), tr("Cancelled"));
+        }
+        emit clientStatusChanged();
     }
 }
 
 void UpdateManager::onUpdateProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
     onUpdateReadyReadStdout();
+    onUpdateReadyReadStderr();
     const QByteArray tail = m_StdoutBuffer.trimmed();
     m_StdoutBuffer.clear();
+    m_StdoutLineOverflow = false;
     if (!tail.isEmpty()) {
         processNdjsonLine(tail);
     }
+    const QString errTail = QString::fromUtf8(m_StderrBuffer).trimmed();
+    m_StderrBuffer.clear();
+    m_StderrLineOverflow = false;
+    if (!errTail.isEmpty()) {
+        appendLogLine(QStringLiteral("[stderr] ") + errTail);
+    }
+    stopProcessSafely(m_UpdateProcess);
 
     if (!m_Updating) {
         return;
     }
+    const bool wasCancelled = m_CancelRequested;
+    const bool wasCancelling = m_Cancelling;
     m_Updating = false;
+    m_Cancelling = false;
+    m_CancelRequested = false;
     emit updatingChanged();
+    if (wasCancelling) {
+        emit cancellingChanged();
+    }
 
-    const bool ok = (exitStatus == QProcess::NormalExit && exitCode == 0 && m_LastError.isEmpty());
-    if (!ok && m_LastError.isEmpty()) {
+    const QString prevError = m_LastError;
+    const QString prevStage = m_CurrentStage;
+    const int prevProgress = m_OverallProgress;
+
+    const bool ok = !wasCancelled &&
+                    (exitStatus == QProcess::NormalExit && exitCode == 0 && m_LastError.isEmpty());
+    if (wasCancelled) {
+        m_LastError = tr("Fleet update cancelled.");
+        m_CurrentStage = tr("Update cancelled");
+    } else if (!ok && m_LastError.isEmpty()) {
         m_LastError = tr("Fleet update finished with exit code %1").arg(exitCode);
+        m_CurrentStage = tr("Update failed");
+    }
+    if (!ok || wasCancelled || !m_SawFinalResult) {
+        finalizeInProgressTargets(wasCancelled);
     }
     if (ok && m_OverallProgress < 100) {
         m_OverallProgress = 100;
+    }
+    if (m_LastError != prevError) {
+        emit lastErrorChanged();
+    }
+    if (m_CurrentStage != prevStage || m_OverallProgress != prevProgress) {
+        emit progressChanged();
     }
     emit stateChanged();
     emit updateCompleted(ok, ok ? m_CurrentStage : m_LastError);
@@ -1152,8 +1666,16 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
         return false;
     }
     const QJsonObject obj = doc.object();
+    const QString type = readJsonString(obj, "type");
 
-    if (readJsonString(obj, "type") == QStringLiteral("final_result")) {
+    if (type == QStringLiteral("final_result")) {
+        m_SawFinalResult = true;
+        const QVariantList prevHosts = m_Hosts;
+        const QVariantMap prevClient = m_ClientStatus;
+        const QString prevError = m_LastError;
+        const QString prevStage = m_CurrentStage;
+        const int prevProgress = m_OverallProgress;
+
         const QJsonObject res = obj.value(QStringLiteral("result")).toObject();
         const bool ok = res.value(QStringLiteral("ok")).toBool();
         const QString summary = readJsonString(res, "summary");
@@ -1190,12 +1712,14 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
                 m_Hosts[idx] = item;
             }
         }
-        if (ok && (res.value(QStringLiteral("client_swap_spawned")).toBool() ||
-                   !m_ClientStatus.value(QStringLiteral("deployStatus")).toString().isEmpty())) {
+        if (ok &&
+            !res.value(QStringLiteral("dry_run")).toBool() &&
+            res.value(QStringLiteral("client_swap_spawned")).toBool()) {
             if (!m_TargetClientCommit.isEmpty()) {
                 m_ClientStatus.insert(QStringLiteral("currentCommit"), m_TargetClientCommit);
                 m_ClientStatus.insert(QStringLiteral("currentCommitShort"), shortCommit(m_TargetClientCommit));
             }
+            m_ClientStatus.insert(QStringLiteral("clientDirty"), false);
             m_ClientStatus.insert(QStringLiteral("updateAvailable"), false);
         }
         if (!ok && m_LastError.isEmpty()) {
@@ -1208,7 +1732,21 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
             }
             m_LastError = errList.isEmpty() ? summary : errList.join(QStringLiteral("; "));
         }
-        m_OverallProgress = 100;
+        if (ok) {
+            m_OverallProgress = 100;
+        }
+        if (m_Hosts != prevHosts) {
+            emit hostsChanged();
+        }
+        if (m_ClientStatus != prevClient) {
+            emit clientStatusChanged();
+        }
+        if (m_LastError != prevError) {
+            emit lastErrorChanged();
+        }
+        if (m_CurrentStage != prevStage || m_OverallProgress != prevProgress) {
+            emit progressChanged();
+        }
         emit stateChanged();
         return true;
     }
@@ -1219,7 +1757,17 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
     const int pct = qBound(0, obj.value(QStringLiteral("progress_pct")).toInt(m_OverallProgress), 100);
     const QString message = readJsonString(obj, "message");
 
-    if (pct >= m_OverallProgress || status == QStringLiteral("ok")) {
+    const QString prevStage = m_CurrentStage;
+    const int prevProgress = m_OverallProgress;
+    const QString prevError = m_LastError;
+
+    const bool isTerminalSummary =
+        (phase == QStringLiteral("summary") || type == QStringLiteral("summary")) &&
+        status != QStringLiteral("error") &&
+        status != QStringLiteral("failed");
+    if (isTerminalSummary && pct == 100) {
+        m_OverallProgress = 100;
+    } else if (pct > m_OverallProgress && pct < 100) {
         m_OverallProgress = pct;
     }
     if (!message.isEmpty()) {
@@ -1227,55 +1775,75 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
         appendLogLine(QStringLiteral("[%1] %2").arg(target.isEmpty() ? phase : target, message));
     }
 
-    if (target == QStringLiteral("client")) {
-        m_ClientStatus.insert(QStringLiteral("deployStatus"), status);
-        m_ClientStatus.insert(QStringLiteral("deployProgress"), pct);
-        m_ClientStatus.insert(QStringLiteral("deployMessage"), message);
-        if (status == QStringLiteral("restarting_client")) {
-            if (!m_TargetClientCommit.isEmpty()) {
-                m_ClientStatus.insert(QStringLiteral("currentCommit"), m_TargetClientCommit);
-                m_ClientStatus.insert(QStringLiteral("currentCommitShort"), shortCommit(m_TargetClientCommit));
+    bool hostsModified = false;
+    bool clientModified = false;
+    bool emitRestart = false;
+
+    const bool isInfoOnly = (status == QStringLiteral("info") && !obj.contains(QStringLiteral("host_result")));
+    if (!isInfoOnly) {
+        if (target == QStringLiteral("client")) {
+            QVariantMap updatedClient = m_ClientStatus;
+            if (!status.isEmpty() && status != QStringLiteral("info")) {
+                updatedClient.insert(QStringLiteral("deployStatus"), status);
             }
-            m_ClientStatus.insert(QStringLiteral("updateAvailable"), false);
-            if (!m_RestartEmitted) {
-                m_RestartEmitted = true;
-                emit stateChanged();
-                QTimer::singleShot(150, this, &UpdateManager::restartingForClientUpdate);
-            } else {
-                emit stateChanged();
-            }
-            return true;
-        }
-    } else if (!target.isEmpty() && target != QStringLiteral("fleet")) {
-        const int idx = findHostIndexByKey(target);
-        if (idx >= 0) {
-            QVariantMap item = m_Hosts.at(idx).toMap();
-            item.insert(QStringLiteral("deployStatus"), status);
-            item.insert(QStringLiteral("deployProgress"), pct);
+            updatedClient.insert(QStringLiteral("deployProgress"), pct);
             if (!message.isEmpty()) {
-                item.insert(QStringLiteral("deployMessage"), message);
+                updatedClient.insert(QStringLiteral("deployMessage"), message);
             }
-            if (obj.contains(QStringLiteral("host_result")) && obj.value(QStringLiteral("host_result")).isObject()) {
-                const QJsonObject hr = obj.value(QStringLiteral("host_result")).toObject();
-                const QString hrStatus = readJsonString(hr, "status");
-                if (!hrStatus.isEmpty()) {
-                    item.insert(QStringLiteral("deployStatus"), hrStatus);
+            if (status == QStringLiteral("restarting_client")) {
+                if (!m_TargetClientCommit.isEmpty()) {
+                    updatedClient.insert(QStringLiteral("currentCommit"), m_TargetClientCommit);
+                    updatedClient.insert(QStringLiteral("currentCommitShort"), shortCommit(m_TargetClientCommit));
                 }
-                const QString newCommit = readJsonString(hr, "new_commit").trimmed().toLower();
-                if (isSafeCommitHex(newCommit) &&
-                    (hrStatus == QStringLiteral("updated") || hrStatus == QStringLiteral("up_to_date"))) {
-                    item.insert(QStringLiteral("currentCommit"), newCommit);
-                    item.insert(QStringLiteral("currentCommitShort"), shortCommit(newCommit));
-                    item.insert(QStringLiteral("deployedCommit"), newCommit);
-                    item.insert(QStringLiteral("updateAvailable"), false);
+                updatedClient.insert(QStringLiteral("updateAvailable"), false);
+                if (!m_RestartEmitted) {
+                    m_RestartEmitted = true;
+                    emitRestart = true;
                 }
-                const QString hrErr = readJsonString(hr, "error");
-                if (!hrErr.isEmpty()) {
-                    item.insert(QStringLiteral("error"), hrErr);
-                }
-                item.insert(QStringLiteral("pqTlsOk"), hr.value(QStringLiteral("pq_tls_verified")).toBool());
             }
-            m_Hosts[idx] = item;
+            if (updatedClient != m_ClientStatus) {
+                m_ClientStatus = updatedClient;
+                clientModified = true;
+            }
+        } else if (!target.isEmpty() &&
+                   target != QStringLiteral("fleet") &&
+                   phase != QStringLiteral("build-host")) {
+            const int idx = findHostIndexByKey(target);
+            if (idx >= 0) {
+                const QVariantMap prevItem = m_Hosts.at(idx).toMap();
+                QVariantMap item = prevItem;
+                if (!status.isEmpty() && status != QStringLiteral("info")) {
+                    item.insert(QStringLiteral("deployStatus"), status);
+                }
+                item.insert(QStringLiteral("deployProgress"), pct);
+                if (!message.isEmpty()) {
+                    item.insert(QStringLiteral("deployMessage"), message);
+                }
+                if (obj.contains(QStringLiteral("host_result")) && obj.value(QStringLiteral("host_result")).isObject()) {
+                    const QJsonObject hr = obj.value(QStringLiteral("host_result")).toObject();
+                    const QString hrStatus = readJsonString(hr, "status");
+                    if (!hrStatus.isEmpty() && hrStatus != QStringLiteral("info")) {
+                        item.insert(QStringLiteral("deployStatus"), hrStatus);
+                    }
+                    const QString newCommit = readJsonString(hr, "new_commit").trimmed().toLower();
+                    if (isSafeCommitHex(newCommit) &&
+                        (hrStatus == QStringLiteral("updated") || hrStatus == QStringLiteral("up_to_date"))) {
+                        item.insert(QStringLiteral("currentCommit"), newCommit);
+                        item.insert(QStringLiteral("currentCommitShort"), shortCommit(newCommit));
+                        item.insert(QStringLiteral("deployedCommit"), newCommit);
+                        item.insert(QStringLiteral("updateAvailable"), false);
+                    }
+                    const QString hrErr = readJsonString(hr, "error");
+                    if (!hrErr.isEmpty()) {
+                        item.insert(QStringLiteral("error"), hrErr);
+                    }
+                    item.insert(QStringLiteral("pqTlsOk"), hr.value(QStringLiteral("pq_tls_verified")).toBool());
+                }
+                if (item != prevItem) {
+                    m_Hosts[idx] = item;
+                    hostsModified = true;
+                }
+            }
         }
     }
 
@@ -1283,7 +1851,24 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
         m_LastError = message;
     }
 
-    emit stateChanged();
+    if (hostsModified) {
+        emit hostsChanged();
+    }
+    if (clientModified) {
+        emit clientStatusChanged();
+    }
+    if (m_LastError != prevError) {
+        emit lastErrorChanged();
+    }
+    if (m_CurrentStage != prevStage || m_OverallProgress != prevProgress) {
+        emit progressChanged();
+    }
+    if (hostsModified || clientModified || m_LastError != prevError) {
+        emit stateChanged();
+    }
+    if (emitRestart) {
+        QTimer::singleShot(150, this, &UpdateManager::restartingForClientUpdate);
+    }
     return true;
 }
 
@@ -1299,34 +1884,57 @@ void UpdateManager::setHostSelected(const QString& key, bool selected)
     }
     item.insert(QStringLiteral("selected"), selected);
     m_Hosts[idx] = item;
+    emit hostsChanged();
     emit stateChanged();
 }
 
-void UpdateManager::saveHostSshTarget(const QString& uuid,
+bool UpdateManager::saveHostSshTarget(const QString& uuid,
                                       const QString& hostIp,
                                       const QString& sshTarget)
 {
-    if (m_Updating || m_Checking ||
+    if (m_Updating || m_Checking || m_SavingHost ||
         (m_SaveHostProcess && m_SaveHostProcess->state() != QProcess::NotRunning)) {
-        return;
+        return false;
     }
+
+    if (!m_LastError.isEmpty()) {
+        m_LastError.clear();
+        emit lastErrorChanged();
+        emit stateChanged();
+    }
+
     const QString cleanUuid = uuid.trimmed();
     const QString cleanIp = hostIp.trimmed();
     const QString cleanSsh = sshTarget.trimmed();
+    const QString hostKey = !cleanUuid.isEmpty() ? cleanUuid : cleanIp;
     if (!isSafeUuid(cleanUuid) || !isSafeHostIpOrName(cleanIp) || !isSafeSshTarget(cleanSsh)) {
         m_LastError = tr("Invalid host or SSH target (must be non-empty, no leading '-', shell-safe characters only).");
+        emit lastErrorChanged();
         emit stateChanged();
-        return;
+        emit saveHostCompleted(false, hostKey);
+        return false;
     }
     refreshToolchainPaths();
     if (m_InstallerPath.isEmpty()) {
         m_LastError = tr("sds-installer binary not found.");
+        emit lastErrorChanged();
         emit stateChanged();
-        return;
+        emit saveHostCompleted(false, hostKey);
+        return false;
     }
+
+    m_PendingSaveUuid = cleanUuid;
+    m_PendingSaveHostIp = cleanIp;
+    m_PendingSaveSshTarget = cleanSsh;
+    m_SaveHostStdoutBuffer.clear();
+    m_SaveHostStderrBuffer.clear();
+    m_SavingHost = true;
+    emit savingHostChanged();
+    emit stateChanged();
 
     stopProcessSafely(m_SaveHostProcess);
     m_SaveHostProcess = new QProcess(this);
+    configureProcessGroup(m_SaveHostProcess);
     m_SaveHostProcess->setProcessEnvironment(buildCleanProcessEnvironment());
     QStringList args = {
         QStringLiteral("fleet-save-host"),
@@ -1337,6 +1945,16 @@ void UpdateManager::saveHostSshTarget(const QString& uuid,
         QStringLiteral("--ssh"),
         cleanSsh,
     };
+    connect(m_SaveHostProcess, &QProcess::readyReadStandardOutput, this, [this]() {
+        if (m_SaveHostProcess) {
+            appendCappedBytes(m_SaveHostStdoutBuffer, m_SaveHostProcess->readAllStandardOutput(), kMaxProcessErrorBytes);
+        }
+    });
+    connect(m_SaveHostProcess, &QProcess::readyReadStandardError, this, [this]() {
+        if (m_SaveHostProcess) {
+            appendCappedBytes(m_SaveHostStderrBuffer, m_SaveHostProcess->readAllStandardError(), kMaxProcessErrorBytes);
+        }
+    });
     connect(m_SaveHostProcess,
             QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this,
@@ -1346,36 +1964,145 @@ void UpdateManager::saveHostSshTarget(const QString& uuid,
             appendLogLine(tr("Save SSH target process warning (%1)").arg(static_cast<int>(err)));
             return;
         }
+        if (m_SaveHostTimeoutTimer) {
+            m_SaveHostTimeoutTimer->stop();
+        }
+        const QString failedKey = !m_PendingSaveUuid.isEmpty() ? m_PendingSaveUuid : m_PendingSaveHostIp;
+        m_PendingSaveUuid.clear();
+        m_PendingSaveHostIp.clear();
+        m_PendingSaveSshTarget.clear();
+        m_SaveHostStdoutBuffer.clear();
+        m_SaveHostStderrBuffer.clear();
+        stopProcessSafely(m_SaveHostProcess);
+        if (m_SavingHost) {
+            m_SavingHost = false;
+            emit savingHostChanged();
+        }
         m_LastError = tr("Failed starting fleet-save-host (%1)").arg(static_cast<int>(err));
+        emit lastErrorChanged();
         emit stateChanged();
+        emit saveHostCompleted(false, failedKey);
     });
+    if (m_SaveHostTimeoutTimer) {
+        m_SaveHostTimeoutTimer->start();
+    }
     m_SaveHostProcess->start(m_InstallerPath, args);
+    if (m_SaveHostProcess) {
+        m_SaveHostProcess->closeWriteChannel();
+    }
+    return m_SavingHost;
+}
+
+void UpdateManager::onSaveHostTimeout()
+{
+    if (!m_SavingHost) {
+        return;
+    }
+    const QString hostKey = !m_PendingSaveUuid.isEmpty() ? m_PendingSaveUuid : m_PendingSaveHostIp;
+    m_PendingSaveUuid.clear();
+    m_PendingSaveHostIp.clear();
+    m_PendingSaveSshTarget.clear();
+    m_SaveHostStdoutBuffer.clear();
+    m_SaveHostStderrBuffer.clear();
+    m_SavingHost = false;
+    stopProcessSafely(m_SaveHostProcess);
+    m_LastError = tr("Saving SSH target timed out after 15 seconds.");
+    appendLogLine(m_LastError);
+    emit savingHostChanged();
+    emit lastErrorChanged();
+    emit stateChanged();
+    emit saveHostCompleted(false, hostKey);
 }
 
 void UpdateManager::onSaveHostFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
-    const QByteArray errText = m_SaveHostProcess ? m_SaveHostProcess->readAllStandardError() : QByteArray();
+    if (m_SaveHostTimeoutTimer) {
+        m_SaveHostTimeoutTimer->stop();
+    }
+    if (m_SaveHostProcess) {
+        appendCappedBytes(m_SaveHostStdoutBuffer, m_SaveHostProcess->readAllStandardOutput(), kMaxProcessErrorBytes);
+        appendCappedBytes(m_SaveHostStderrBuffer, m_SaveHostProcess->readAllStandardError(), kMaxProcessErrorBytes);
+    }
+    stopProcessSafely(m_SaveHostProcess);
+
+    const QByteArray errText = m_SaveHostStderrBuffer;
+    const QString pendingUuid = m_PendingSaveUuid;
+    const QString pendingIp = m_PendingSaveHostIp;
+    const QString pendingSsh = m_PendingSaveSshTarget;
+    m_PendingSaveUuid.clear();
+    m_PendingSaveHostIp.clear();
+    m_PendingSaveSshTarget.clear();
+    m_SaveHostStdoutBuffer.clear();
+    m_SaveHostStderrBuffer.clear();
+
+    if (!m_SavingHost) {
+        return;
+    }
+    m_SavingHost = false;
+    emit savingHostChanged();
+
+    const QString hostKey = !pendingUuid.isEmpty() ? pendingUuid : pendingIp;
     if (exitStatus != QProcess::NormalExit || exitCode != 0) {
         m_LastError = QString::fromUtf8(errText).trimmed();
         if (m_LastError.isEmpty()) {
             m_LastError = tr("Failed saving SSH target (exit %1)").arg(exitCode);
         }
+        emit lastErrorChanged();
         emit stateChanged();
+        emit saveHostCompleted(false, hostKey);
         return;
     }
+
+    const int idx = findHostIndexByKey(hostKey);
+    if (idx >= 0) {
+        QVariantMap item = m_Hosts.at(idx).toMap();
+        item.insert(QStringLiteral("sshTarget"), pendingSsh);
+        item.insert(QStringLiteral("installDir"), QString());
+        item.insert(QStringLiteral("serviceName"), QString());
+        item.insert(QStringLiteral("error"), QString());
+        item.insert(QStringLiteral("deployStatus"), QString());
+        item.insert(QStringLiteral("deployProgress"), 0);
+        item.insert(QStringLiteral("deployMessage"), QString());
+        m_Hosts[idx] = item;
+        emit hostsChanged();
+        emit stateChanged();
+    }
+    emit saveHostCompleted(true, hostKey);
     checkForUpdates();
 }
 
 void UpdateManager::cancelUpdate()
 {
-    if (!m_Updating || !m_UpdateProcess) {
+    if (!m_Updating || m_Cancelling) {
         return;
     }
+    if (!m_UpdateProcess) {
+        return;
+    }
+    m_Cancelling = true;
+    m_CancelRequested = true;
+    m_CurrentStage = tr("Cancelling update...");
     appendLogLine(tr("Cancelling active update..."));
-    m_UpdateProcess->terminate();
-    QProcess* proc = m_UpdateProcess;
-    QTimer::singleShot(3000, proc, [proc]() {
-        if (proc->state() != QProcess::NotRunning) {
+    emit cancellingChanged();
+    emit progressChanged();
+    emit stateChanged();
+
+    QPointer<QProcess> proc(m_UpdateProcess);
+#if defined(Q_OS_UNIX) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    const qint64 pid = proc->processId();
+    if (pid > 0) {
+        ::kill(-static_cast<pid_t>(pid), SIGTERM);
+    }
+#endif
+    proc->terminate();
+    QTimer::singleShot(3000, this, [proc]() {
+        if (proc && proc->state() != QProcess::NotRunning) {
+#if defined(Q_OS_UNIX) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            const qint64 killPid = proc->processId();
+            if (killPid > 0) {
+                ::kill(-static_cast<pid_t>(killPid), SIGKILL);
+            }
+#endif
             proc->kill();
         }
     });

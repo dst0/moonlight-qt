@@ -125,11 +125,12 @@ private:
             }
 
             // Check if we failed after all retry attempts
-            // Note: we don't need to acquire the read lock here,
-            // because we're on the writing thread.
             if (!online && m_Computer->state != NvComputer::CS_OFFLINE) {
                 qInfo() << m_Computer->name << "is now offline";
-                m_Computer->state = NvComputer::CS_OFFLINE;
+                {
+                    QWriteLocker writeLocker(&m_Computer->lock);
+                    m_Computer->state = NvComputer::CS_OFFLINE;
+                }
                 stateChanged = true;
             }
 
@@ -543,7 +544,9 @@ QVariantList ComputerManager::sdsFleetHosts() const
             continue;
         }
         QReadLocker pcLock(&pc->lock);
-        if (pc->pairState != NvComputer::PS_PAIRED) {
+        const bool isPaired = (pc->pairState == NvComputer::PS_PAIRED) ||
+                              (pc->pairState == NvComputer::PS_UNKNOWN && !pc->serverCert.isNull());
+        if (!isPaired) {
             continue;
         }
         QString ip = pc->activeAddress.address().trimmed();
@@ -552,6 +555,9 @@ QVariantList ComputerManager::sdsFleetHosts() const
         }
         if (ip.isEmpty()) {
             ip = pc->manualAddress.address().trimmed();
+        }
+        if (ip.isEmpty()) {
+            ip = pc->ipv6Address.address().trimmed();
         }
         if (ip.isEmpty()) {
             continue;
@@ -596,19 +602,28 @@ public:
     void run()
     {
         ComputerPollingEntry* pollingEntry;
+        QString removedUuid;
 
         // Only do the minimum amount of work while holding the writer lock.
         // We must release it before calling saveHosts().
         {
             QWriteLocker lock(&m_ComputerManager->m_Lock);
+            {
+                QReadLocker pcLock(&m_Computer->lock);
+                removedUuid = m_Computer->uuid;
+            }
 
-            pollingEntry = m_ComputerManager->m_PollEntries.take(m_Computer->uuid);
+            pollingEntry = m_ComputerManager->m_PollEntries.take(removedUuid);
 
-            m_ComputerManager->m_KnownHosts.remove(m_Computer->uuid);
+            m_ComputerManager->m_KnownHosts.remove(removedUuid);
         }
 
         // Persist the new host list with this computer deleted
         m_ComputerManager->saveHosts();
+        QMetaObject::invokeMethod(m_ComputerManager,
+                                  "computerRemoved",
+                                  Qt::QueuedConnection,
+                                  Q_ARG(QString, removedUuid));
 
         // Delete the polling entry first. This will stop all polling threads too.
         delete pollingEntry;
@@ -711,25 +726,44 @@ private:
     {
         NvPairingManager pairingManager(m_Computer);
 
+        QString appVersion;
+        QSslCertificate serverCert;
+        {
+            QReadLocker readLock(&m_Computer->lock);
+            appVersion = m_Computer->appVersion;
+            serverCert = m_Computer->serverCert;
+        }
+
         try {
-           NvPairingManager::PairState result = pairingManager.pair(m_Computer->appVersion, m_Pin, m_Computer->serverCert);
+           NvPairingManager::PairState result = pairingManager.pair(appVersion, m_Pin, serverCert);
            switch (result)
            {
            case NvPairingManager::PairState::PIN_WRONG:
                emit pairingCompleted(m_Computer, tr("The PIN from the PC didn't match. Please try again."));
                break;
            case NvPairingManager::PairState::FAILED:
-               if (m_Computer->currentGameId != 0) {
+           {
+               int currentGameId = 0;
+               {
+                   QReadLocker readLock(&m_Computer->lock);
+                   currentGameId = m_Computer->currentGameId;
+               }
+               if (currentGameId != 0) {
                    emit pairingCompleted(m_Computer, tr("You cannot pair while a previous session is still running on the host PC. Quit any running games or reboot the host PC, then try pairing again."));
                }
                else {
                    emit pairingCompleted(m_Computer, tr("Pairing failed. Please try again."));
                }
                break;
+           }
            case NvPairingManager::PairState::ALREADY_IN_PROGRESS:
                emit pairingCompleted(m_Computer, tr("Another pairing attempt is already in progress."));
                break;
            case NvPairingManager::PairState::PAIRED:
+               {
+                   QWriteLocker writeLock(&m_Computer->lock);
+                   m_Computer->serverCert = serverCert;
+               }
                // Persist the newly pinned server certificate for this host
                m_ComputerManager->saveHost(m_Computer);
 

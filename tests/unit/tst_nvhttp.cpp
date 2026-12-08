@@ -1,3 +1,4 @@
+#include "backend/computermanager.h"
 #include "backend/nvcomputer.h"
 #include "backend/nvhttp.h"
 #include "backend/sdslaunchparams.h"
@@ -10,6 +11,7 @@
 #include <QMutex>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QSignalSpy>
 #include <QSslServer>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -566,6 +568,18 @@ private slots:
         QVERIFY(badPc.sdsBuildCommit.isEmpty());
         QVERIFY(badPc.sdsBuildVersion.isEmpty());
 
+        const QString leadingDashVerInfo = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<hostname>host-a</hostname>"
+            "<uniqueid>01234567-89ab-cdef-0123-456789abcdef</uniqueid>"
+            "<mac>00:11:22:33:44:55</mac>"
+            "<PairStatus>1</PairStatus>"
+            "<sdsVersion>1</sdsVersion>"
+            "<sdsBuildVersion>-1.0.0</sdsBuildVersion>"
+            "</root>");
+        NvComputer dashVerPc(http, leadingDashVerInfo);
+        QVERIFY(dashVerPc.sdsBuildVersion.isEmpty());
+
         // NvComputer::update propagates changed sdsBuildCommit and sdsBuildVersion
         const QString updatedServerInfo = QStringLiteral(
             "<root status_code=\"200\">"
@@ -581,6 +595,65 @@ private slots:
         QVERIFY(pc.update(nextPc));
         QCOMPARE(pc.sdsBuildCommit, QStringLiteral("deadbeef00112233445566778899aabbccddeeff"));
         QCOMPARE(pc.sdsBuildVersion, QStringLiteral("2026.1207.220000"));
+    }
+
+    void sdsFleetHostsIncludesUnknownPairStateWithServerCertAndIpv6Fallback()
+    {
+        const TestCert pinned = TestCerts::makeSelfSigned("IPv6 Fleet Host");
+        {
+            QSettings settings;
+            settings.remove(QStringLiteral("hosts"));
+            settings.remove(QStringLiteral("hostsbackup"));
+            settings.beginWriteArray(QStringLiteral("hosts"));
+
+            // Host 0: PS_UNKNOWN (persisted, not polled yet) with pinned serverCert and only IPv6 address
+            settings.setArrayIndex(0);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("ipv6-host"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("11111111-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("ipv6address"), QStringLiteral("fd00::1234"));
+            settings.setValue(QStringLiteral("ipv6port"), 47989);
+            settings.setValue(QStringLiteral("srvcert"), pinned.cert().toPem());
+
+            // Host 1: PS_UNKNOWN without serverCert -> must NOT be included
+            settings.setArrayIndex(1);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("unpaired-host"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("22222222-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.99"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+
+            settings.endArray();
+            settings.sync();
+        }
+
+        ComputerManager cm(nullptr);
+        const QVariantList fleet = cm.sdsFleetHosts();
+        QCOMPARE(fleet.size(), 1);
+        const QVariantMap item = fleet.at(0).toMap();
+        QCOMPARE(item.value(QStringLiteral("uuid")).toString(), QStringLiteral("11111111-2222-3333-4444-555555555555"));
+        QCOMPARE(item.value(QStringLiteral("hostIp")).toString(), QStringLiteral("fd00::1234"));
+        QCOMPARE(item.value(QStringLiteral("paired")).toBool(), true);
+        QVERIFY(!item.value(QStringLiteral("pinnedCertSha256")).toString().isEmpty());
+
+        // Deleting host signals computerRemoved after removing from m_KnownHosts
+        QSignalSpy removedSpy(&cm, &ComputerManager::computerRemoved);
+        const QVector<NvComputer*> computers = cm.getComputers();
+        NvComputer* ipv6Pc = nullptr;
+        for (NvComputer* pc : computers) {
+            if (pc && pc->uuid == QStringLiteral("11111111-2222-3333-4444-555555555555")) {
+                ipv6Pc = pc;
+                break;
+            }
+        }
+        QVERIFY(ipv6Pc != nullptr);
+        cm.deleteHost(ipv6Pc);
+        QTRY_COMPARE_WITH_TIMEOUT(removedSpy.count(), 1, 5000);
+        QCOMPARE(removedSpy.at(0).at(0).toString(), QStringLiteral("11111111-2222-3333-4444-555555555555"));
+        QVERIFY(cm.sdsFleetHosts().isEmpty());
+
+        QSettings settings;
+        settings.remove(QStringLiteral("hosts"));
+        settings.remove(QStringLiteral("hostsbackup"));
+        settings.sync();
     }
 
 private:
