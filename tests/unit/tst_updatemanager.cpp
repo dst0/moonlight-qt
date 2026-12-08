@@ -629,6 +629,26 @@ private slots:
         QCOMPARE(mgr.clientStatus().value(QStringLiteral("currentCommitShort")).toString(), QStringLiteral("cafe1234"));
         QTRY_COMPARE_WITH_TIMEOUT(restartSpy.count(), 1, 2000);
 
+        // Already up-to-date client ("ok") must NOT flip to "failed" when only a host fails
+        UpdateManager mgrHostFailOnly;
+        mgrHostFailOnly.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        mgrHostFailOnly.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(mgrHostFailOnly.parseStatusReportJson(R"({
+            "target_sunshine_commit": "deadbeef12345678",
+            "target_client_commit": "cafe1234567890abcdef1234567890abcdef1234",
+            "hosts": [{"uuid": "u1", "name": "pc1", "host_ip": "192.168.8.10", "update_available": true}],
+            "client": {
+                "current_commit": "cafe1234567890abcdef1234567890abcdef1234",
+                "target_commit": "cafe1234567890abcdef1234567890abcdef1234",
+                "update_available": false
+            }
+        })"));
+        QVERIFY(mgrHostFailOnly.processNdjsonLine(
+            R"({"timestamp_unix":1,"phase":"build-client","target":"client","status":"ok","progress_pct":100,"message":"Mac client is already at cafe1234"})"));
+        QVERIFY(mgrHostFailOnly.processNdjsonLine(
+            R"({"type":"final_result","result":{"ok":false,"dry_run":false,"summary":"Host 1 failed","host_results":[{"uuid":"u1","host_ip":"192.168.8.10","status":"failed","error":"SSH timeout"}],"client_swap_spawned":false,"errors":["Host pc1 failed: SSH timeout"]}})"));
+        QCOMPARE(mgrHostFailOnly.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("ok"));
+
         // final_result with ok=true and client_swap_spawned=true also updates commit & clears updateAvailable
         UpdateManager mgr2;
         mgr2.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
@@ -1062,40 +1082,69 @@ private slots:
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
         QDir dir(tmp.path());
-        QVERIFY(createSyntheticWorkspace(dir));
+        const QString statusRepoPath = dir.filePath(QStringLiteral("status-repo"));
+        QVERIFY(dir.mkpath(QStringLiteral("status-repo")));
+        QVERIFY(createSyntheticWorkspace(QDir(statusRepoPath)));
+        const QString canonStatusRepo = QFileInfo(statusRepoPath).canonicalFilePath();
+
+        const QByteArray prevHome = qgetenv("HOME");
+        const bool hadHome = qEnvironmentVariableIsSet("HOME");
+        const QByteArray prevSdsRepo = qgetenv("SDS_REPO_ROOT");
+        const bool hadSdsRepo = qEnvironmentVariableIsSet("SDS_REPO_ROOT");
+        auto restoreEnv = qScopeGuard([&]() {
+            if (hadHome) qputenv("HOME", prevHome); else qunsetenv("HOME");
+            if (hadSdsRepo) qputenv("SDS_REPO_ROOT", prevSdsRepo); else qunsetenv("SDS_REPO_ROOT");
+        });
+        qputenv("HOME", tmp.path().toUtf8());
+        qunsetenv("SDS_REPO_ROOT");
 
         const QString argsLog = dir.filePath(QStringLiteral("args.log"));
         const QString scriptPath = dir.filePath(QStringLiteral("force-check.sh"));
         QFile script(scriptPath);
         QVERIFY(script.open(QIODevice::WriteOnly));
-        const QByteArray sh = QByteArrayLiteral("#!/bin/sh\necho \"$@\" >> \"") + argsLog.toUtf8() +
-                              QByteArrayLiteral("\"\ncat >/dev/null || true\n"
-                                                "printf '%s\\n' '{\"type\":\"final_result\",\"result\":{\"ok\":true,\"dry_run\":false,\"summary\":\"Done\",\"host_results\":[],\"client_swap_spawned\":false,\"errors\":[]}}'\n"
-                                                "exit 0\n");
+        const QByteArray sh =
+            QByteArrayLiteral("#!/bin/sh\necho \"$@\" >> \"") + argsLog.toUtf8() +
+            QByteArrayLiteral("\"\ncat >/dev/null || true\n"
+                              "case \"$1\" in\n"
+                              "  fleet-status)\n"
+                              "    printf '%s\\n' '{\"repo_root\":\"") + canonStatusRepo.toUtf8() +
+            QByteArrayLiteral("\",\"hosts\":[{\"uuid\":\"u1\",\"name\":\"pc1\",\"host_ip\":\"192.168.8.10\",\"update_available\":false,\"target_commit\":\"abcdef1234567890\",\"current_commit\":\"abcdef1234567890\"}],\"client\":{}}'\n"
+                              "    exit 0\n"
+                              "    ;;\n"
+                              "  fleet-update)\n"
+                              "    printf '%s\\n' '{\"type\":\"final_result\",\"result\":{\"ok\":true,\"dry_run\":false,\"summary\":\"Done\",\"host_results\":[],\"client_swap_spawned\":false,\"errors\":[]}}'\n"
+                              "    exit 0\n"
+                              "    ;;\n"
+                              "esac\n");
         script.write(sh);
         script.close();
         QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
 
+        // Do NOT call setRepoRootOverride: verify fleet-status-reported repo_root is preserved
+        // across startUpdate() and passed via --repo-root alongside --force.
         UpdateManager mgr;
-        mgr.setRepoRootOverride(tmp.path());
         mgr.setInstallerPathOverride(scriptPath);
-        QVERIFY(mgr.parseStatusReportJson(R"({
-            "hosts": [{"uuid": "u1", "name": "pc1", "host_ip": "192.168.8.10", "update_available": false, "target_commit": "abcdef1234567890", "current_commit": "abcdef1234567890"}],
-            "client": {}
-        })"));
+        QSignalSpy checkSpy(&mgr, &UpdateManager::checkingChanged);
+        mgr.checkForUpdates();
+        QTRY_VERIFY_WITH_TIMEOUT(!mgr.checking() && checkSpy.count() >= 2, 5000);
+        QCOMPARE(QFileInfo(mgr.repoRoot()).canonicalFilePath(), canonStatusRepo);
 
         QSignalSpy doneSpy(&mgr, &UpdateManager::updateCompleted);
         mgr.startUpdate(true, false, {QStringLiteral("u1")}, false, false);
         QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 5000);
         mgr.startUpdate(true, false, {QStringLiteral("u1")}, false, true);
         QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 2, 5000);
+        QCOMPARE(QFileInfo(mgr.repoRoot()).canonicalFilePath(), canonStatusRepo);
 
         QFile f(argsLog);
         QVERIFY(f.open(QIODevice::ReadOnly));
         const QList<QByteArray> lines = f.readAll().trimmed().split('\n');
-        QCOMPARE(lines.size(), 2);
-        QVERIFY(!lines.at(0).contains("--force"));
-        QVERIFY(lines.at(1).contains("--force"));
+        QCOMPARE(lines.size(), 3);
+        // lines[0] = fleet-status; lines[1] = fleet-update (no --force); lines[2] = fleet-update (--force)
+        QVERIFY(lines.at(1).contains("--repo-root " + canonStatusRepo.toUtf8()));
+        QVERIFY(!lines.at(1).contains("--force"));
+        QVERIFY(lines.at(2).contains("--repo-root " + canonStatusRepo.toUtf8()));
+        QVERIFY(lines.at(2).contains("--force"));
     }
 
     void cancelAndWaitForShutdownSendsSigtermCleanly()
@@ -1280,8 +1329,27 @@ private slots:
             f.close();
         }
 
-        // fleet-hosts.json repo_root wins over startDir
+        // fleet-hosts.json repo_root wins over startDir, and explicit Refresh re-reads edited fleet-hosts.json
         QCOMPARE(QFileInfo(UpdateManager::resolveRepoRoot(QString(), startRepoPath)).canonicalFilePath(),
+                 QFileInfo(savedRepoPath).canonicalFilePath());
+
+        UpdateManager refreshMgr;
+        refreshMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QCOMPARE(QFileInfo(refreshMgr.repoRoot()).canonicalFilePath(),
+                 QFileInfo(savedRepoPath).canonicalFilePath());
+        {
+            QFile f(cfgFile);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(QJsonDocument(QJsonObject{{QStringLiteral("repo_root"), startRepoPath}}).toJson(QJsonDocument::Compact));
+            f.close();
+        }
+        refreshMgr.checkForUpdates();
+        QCOMPARE(QFileInfo(refreshMgr.repoRoot()).canonicalFilePath(),
+                 QFileInfo(startRepoPath).canonicalFilePath());
+        // With setRepoRootOverride active, parseStatusReportJson must NOT overwrite m_RepoRoot
+        refreshMgr.setRepoRootOverride(savedRepoPath);
+        QVERIFY(refreshMgr.parseStatusReportJson(QStringLiteral("{\"repo_root\":\"%1\",\"hosts\":[],\"client\":{}}").arg(startRepoPath).toUtf8()));
+        QCOMPARE(QFileInfo(refreshMgr.repoRoot()).canonicalFilePath(),
                  QFileInfo(savedRepoPath).canonicalFilePath());
 
         // Without fleet-hosts.json, sorted dev scan deterministically picks a-repo before z-repo.
@@ -1322,9 +1390,16 @@ private slots:
         if (QQuickStyle::name() != QLatin1String("Material")) {
             QQuickStyle::setStyle(QStringLiteral("Material"));
         }
-        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Software) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Software &&
+            QQuickWindow::sceneGraphBackend() != QLatin1String("software")) {
             QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
         }
+#else
+        if (QQuickWindow::sceneGraphBackend() != QLatin1String("software")) {
+            QQuickWindow::setSceneGraphBackend(QSGRendererInterface::Software);
+        }
+#endif
 
         static UpdateManager s_QmlUpdateMgr;
         s_QmlUpdateMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));

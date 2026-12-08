@@ -145,8 +145,9 @@ private slots:
     void onSaveHostTimeout();
 
 private:
-    void ensureToolchainPathsResolved(bool refreshInstaller = false) const;
-    void refreshToolchainPaths();
+    void ensureToolchainPathsResolved(bool refreshInstaller = false,
+                                      bool refreshConfigRepo = false) const;
+    void refreshToolchainPaths(bool refreshConfigRepo = false);
     void refreshKnownHostsFromComputerManager(bool preserveAuthoritativeCommits = false,
                                               bool emitSignals = true);
     void appendLogLine(const QString& line);
@@ -206,6 +207,7 @@ private:
     mutable bool m_ToolchainResolved = false;
     mutable bool m_RepoRootResolved = false;
     mutable bool m_PassRepoRoot = false;
+    mutable bool m_RepoRootFromStatus = false;
     bool m_StdoutLineOverflow = false;
     bool m_StderrLineOverflow = false;
     bool m_StatusStdoutOverflow = false;

@@ -80,6 +80,21 @@ NavigableDialog {
         return keys
     }
 
+    function selectedTargetsHaveUpdate() {
+        var list = UpdateManager.hosts
+        for (var i = 0; i < list.length; ++i) {
+            var h = list[i]
+            if (h.selected !== false && h.updateAvailable === true) {
+                return true
+            }
+        }
+        if (dialog.isMacOs && includeClientBox.checked &&
+                UpdateManager.clientStatus && UpdateManager.clientStatus.updateAvailable === true) {
+            return true
+        }
+        return false
+    }
+
     function primaryKeyForHost(hostObj) {
         if (hostObj.uuid && hostObj.uuid.length > 0) return hostObj.uuid
         if (hostObj.hostIp && hostObj.hostIp.length > 0) return hostObj.hostIp
@@ -1078,7 +1093,7 @@ NavigableDialog {
             rightPadding: 16
             text: UpdateManager.updating
                   ? qsTr("Updating...")
-                  : (UpdateManager.updateAvailable ? qsTr("Update All") : qsTr("Rebuild & Deploy"))
+                  : (dialog.selectedTargetsHaveUpdate() ? qsTr("Update All") : qsTr("Rebuild & Deploy"))
             enabled: !UpdateManager.checking &&
                      !UpdateManager.updating &&
                      !UpdateManager.savingHost &&
@@ -1112,11 +1127,12 @@ NavigableDialog {
                 dialog.editingHostKey = ""
                 dialog.editingSshDraft = ""
                 var selectedHosts = dialog.selectedHostKeysList()
+                var forceRebuild = !dialog.selectedTargetsHaveUpdate()
                 UpdateManager.startUpdate(selectedHosts.length > 0,
                                           dialog.isMacOs && includeClientBox.checked,
                                           selectedHosts,
                                           runHostTestsBox.checked,
-                                          !UpdateManager.updateAvailable)
+                                          forceRebuild)
             }
         }
     }
