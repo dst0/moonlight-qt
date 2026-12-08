@@ -378,7 +378,11 @@ int openWindowsVerifiedSourceFile(const QString& path,
     }
 
     QStringList components;
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
     const auto inputComponents = normalizedPath.mid(3).split(QLatin1Char('\\'), Qt::SkipEmptyParts);
+#else
+    const auto inputComponents = normalizedPath.mid(3).split(QLatin1Char('\\'), QString::SkipEmptyParts);
+#endif
     for (const auto& component : inputComponents) {
         if (component == QLatin1String(".")) {
             continue;
@@ -602,7 +606,11 @@ int openVerifiedSourceFile(const QString& path,
     if (!path.startsWith(QLatin1Char('/')) || path.contains(QChar(0))) {
         return fail(QStringLiteral("Invalid local file path"));
     }
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
     const auto parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+#else
+    const auto parts = path.split(QLatin1Char('/'), QString::SkipEmptyParts);
+#endif
     if (parts.isEmpty()) {
         return fail(QStringLiteral("Invalid local file path"));
     }

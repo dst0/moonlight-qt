@@ -93,34 +93,39 @@ void tearDownEngineLocked(CaptureState& st)
 // Runs on AVAudioEngine's tap thread (not the real-time IO thread)
 void convertAndDeliver(CaptureState& st, AVAudioPCMBuffer* buffer)
 {
-    if (!st.running.load() || buffer == nil || buffer.frameLength == 0 || buffer.format.sampleRate <= 0) {
-        return;
+    @autoreleasepool {
+        if (!st.running.load() || buffer == nil || buffer.frameLength == 0 || buffer.format.sampleRate <= 0) {
+            return;
+        }
+
+        double ratio = st.outputFormat.sampleRate / buffer.format.sampleRate;
+        AVAudioFrameCount capacity = (AVAudioFrameCount)std::ceil(buffer.frameLength * ratio) + 64;
+        AVAudioPCMBuffer* converted = [[AVAudioPCMBuffer alloc] initWithPCMFormat:st.outputFormat frameCapacity:capacity];
+        if (converted == nil) {
+            return;
+        }
+
+        __block BOOL consumed = NO;
+        NSError* error = nil;
+        AVAudioConverterOutputStatus status =
+            [st.converter convertToBuffer:converted
+                                    error:&error
+                       withInputFromBlock:^AVAudioBuffer*(AVAudioPacketCount packetCount, AVAudioConverterInputStatus* inputStatus) {
+                           (void)packetCount;
+                           if (consumed) {
+                               *inputStatus = AVAudioConverterInputStatus_NoDataNow;
+                               return nil;
+                           }
+                           consumed = YES;
+                           *inputStatus = AVAudioConverterInputStatus_HaveData;
+                           return buffer;
+                       }];
+
+        if (status != AVAudioConverterOutputStatus_Error && converted.frameLength > 0 && st.callback) {
+            st.callback(converted.floatChannelData[0], (int)converted.frameLength);
+        }
+        [converted release];
     }
-
-    double ratio = st.outputFormat.sampleRate / buffer.format.sampleRate;
-    AVAudioFrameCount capacity = (AVAudioFrameCount)std::ceil(buffer.frameLength * ratio) + 64;
-    AVAudioPCMBuffer* converted = [[AVAudioPCMBuffer alloc] initWithPCMFormat:st.outputFormat frameCapacity:capacity];
-
-    __block BOOL consumed = NO;
-    NSError* error = nil;
-    AVAudioConverterOutputStatus status =
-        [st.converter convertToBuffer:converted
-                                error:&error
-                   withInputFromBlock:^AVAudioBuffer*(AVAudioPacketCount packetCount, AVAudioConverterInputStatus* inputStatus) {
-                       (void)packetCount;
-                       if (consumed) {
-                           *inputStatus = AVAudioConverterInputStatus_NoDataNow;
-                           return nil;
-                       }
-                       consumed = YES;
-                       *inputStatus = AVAudioConverterInputStatus_HaveData;
-                       return buffer;
-                   }];
-
-    if (status != AVAudioConverterOutputStatus_Error && converted.frameLength > 0 && st.callback) {
-        st.callback(converted.floatChannelData[0], (int)converted.frameLength);
-    }
-    [converted release];
 }
 
 void scheduleRestart(std::weak_ptr<CaptureState> weakSt, uint64_t expectedGen, int attempt, int delayMs);
@@ -129,11 +134,10 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
 // Must be called with st->lock held inside an @autoreleasepool.
 bool tearDownAndFallbackToRawLocked(const std::shared_ptr<CaptureState>& st,
                                     bool allowVoiceProcessing,
-                                    bool voiceProcessingActive,
                                     uint64_t* expectedGen)
 {
     tearDownEngineLocked(*st);
-    if (allowVoiceProcessing && voiceProcessingActive) {
+    if (allowVoiceProcessing) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                     "Microphone: voice-processed capture failed; falling back to raw capture");
         // Invalidate any config-change restart queued during the failed VPIO attempt
@@ -182,7 +186,7 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
     AVAudioFormat* inputFormat = [input outputFormatForBus:0];
     if (inputFormat.sampleRate <= 0 || inputFormat.channelCount == 0) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Microphone: no input device available");
-        return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
+        return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, expectedGen);
     }
 
     st->outputFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
@@ -194,7 +198,7 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
     if (st->converter == nil) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Microphone: no converter from %.0f Hz / %u ch",
                     inputFormat.sampleRate, (unsigned)inputFormat.channelCount);
-        return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
+        return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, expectedGen);
     }
 
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -216,7 +220,7 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                         "Microphone: couldn't install the input tap: %s",
                         tapError.localizedDescription.UTF8String);
-            return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
+            return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, expectedGen);
         }
     }
     else
@@ -232,27 +236,10 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                         "Microphone: input tap threw exception (%s): %s",
                         ex.name.UTF8String, ex.reason.UTF8String);
-            return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
+            return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, expectedGen);
         }
     }
     st->tapInstalled = true;
-
-    std::weak_ptr<CaptureState> weakSt = st;
-    st->configObserver = [[[NSNotificationCenter defaultCenter]
-        addObserverForName:AVAudioEngineConfigurationChangeNotification
-                    object:st->engine
-                     queue:nil
-                usingBlock:^(NSNotification* note) {
-                    (void)note;
-                    auto s = weakSt.lock();
-                    if (!s || s->stopping.load()) {
-                        return;
-                    }
-                    const uint64_t gen = s->restartGeneration.fetch_add(1) + 1;
-                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                                "Microphone: audio configuration changed; scheduling capture restart");
-                    scheduleRestart(weakSt, gen, 0, 150);
-                }] retain];
 
     [st->engine prepare];
     NSError* error = nil;
@@ -266,8 +253,29 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                         "Microphone: AVAudioEngine did not enter running state");
         }
-        return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, voiceProcessingActive, expectedGen);
+        return tearDownAndFallbackToRawLocked(st, allowVoiceProcessing, expectedGen);
     }
+
+    std::weak_ptr<CaptureState> weakSt = st;
+    const uint64_t observerGen = st->restartGeneration.load();
+    st->configObserver = [[[NSNotificationCenter defaultCenter]
+        addObserverForName:AVAudioEngineConfigurationChangeNotification
+                    object:st->engine
+                     queue:nil
+                usingBlock:^(NSNotification* note) {
+                    (void)note;
+                    auto s = weakSt.lock();
+                    if (!s || s->stopping.load()) {
+                        return;
+                    }
+                    uint64_t currentGen = observerGen;
+                    if (!s->restartGeneration.compare_exchange_strong(currentGen, observerGen + 1)) {
+                        return;
+                    }
+                    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                                "Microphone: audio configuration changed; scheduling capture restart");
+                    scheduleRestart(weakSt, observerGen + 1, 0, 150);
+                }] retain];
 
     st->running.store(true);
     return true;

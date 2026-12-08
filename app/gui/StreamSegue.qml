@@ -1,62 +1,102 @@
 import QtQuick 2.0
 import QtQuick.Controls 2.2
 import QtQuick.Window 2.2
-import QtQuick.Dialogs
 
 import SdlGamepadKeyNavigation 1.0
 import Session 1.0
 import SystemProperties 1.0
 
 Item {
+    id: streamSegueRoot
     property Session session
     property string appName
     property string stageText : isResume ? qsTr("Resuming %1...").arg(appName) :
                                            qsTr("Starting %1...").arg(appName)
     property bool isResume : false
     property bool quitAfter : false
+    property var sdsSendFileDialog: null
+
+    function ensureSendFileDialog()
+    {
+        if (sdsSendFileDialog) {
+            return sdsSendFileDialog
+        }
+
+        var dlg = null
+        // Qt 6 QtQuick.Dialogs (kept in a separate QML file so qmlimportscanner detects QtQuick.Dialogs statically)
+        var comp = Qt.createComponent("StreamSegueFileDialogQt6.qml")
+        if (comp.status === Component.Ready) {
+            dlg = comp.createObject(streamSegueRoot)
+        } else if (comp.status === Component.Error) {
+            comp.destroy()
+        }
+
+        if (!dlg) {
+            try {
+                // Qt 5.14 / 5.15 QtQuick.Dialogs 1.2 fallback
+                dlg = Qt.createQmlObject(
+                    'import QtQuick.Dialogs 1.2; FileDialog { selectMultiple: true }',
+                    streamSegueRoot,
+                    'StreamSegue.FileDialogQt5')
+            }
+            catch (e2) {
+                dlg = null
+            }
+        }
+
+        if (!dlg) {
+            return null
+        }
+
+        dlg.title = Qt.binding(function() {
+            return (session && session.computerName)
+                   ? qsTr("Send files to %1").arg(session.computerName)
+                   : qsTr("Send files to the host")
+        })
+        dlg.nameFilters = [qsTr("All files (*)")]
+        dlg.accepted.connect(function() {
+            var selected = (typeof dlg.selectedFiles !== "undefined") ? dlg.selectedFiles : dlg.fileUrls
+            if (selected && selected.length > 0 && session) {
+                session.sendFilesToHost(selected)
+            }
+            if (session) {
+                session.finishSdsFilePicker()
+            }
+            window.visible = false
+        })
+        dlg.rejected.connect(function() {
+            if (session) {
+                session.finishSdsFilePicker()
+            }
+            window.visible = false
+        })
+
+        sdsSendFileDialog = dlg
+        return dlg
+    }
+
+    Component.onCompleted: ensureSendFileDialog()
 
     Connections {
         target: session
         onSdsFilePickerRequested: {
             window.visible = true
-            sdsSendFileDialog.open()
+            var dlg = ensureSendFileDialog()
+            if (dlg) {
+                dlg.open()
+            }
+            else {
+                if (session) {
+                    session.finishSdsFilePicker()
+                }
+                window.visible = false
+            }
         }
 
         onSessionFinished: {
-            sdsSendFileDialog.close()
-        }
-    }
-
-    FileDialog {
-        id: sdsSendFileDialog
-        title: (session && session.computerName)
-               ? qsTr("Send files to %1").arg(session.computerName)
-               : qsTr("Send files to the host")
-        nameFilters: [qsTr("All files (*)")]
-
-        Component.onCompleted: {
-            if (typeof sdsSendFileDialog.fileMode !== "undefined") {
-                sdsSendFileDialog.fileMode = FileDialog.OpenFiles
-                sdsSendFileDialog.options = FileDialog.DontResolveSymlinks
+            if (sdsSendFileDialog) {
+                sdsSendFileDialog.close()
             }
-            else if (typeof sdsSendFileDialog.selectMultiple !== "undefined") {
-                sdsSendFileDialog["selectMultiple"] = true
-            }
-        }
-
-        onAccepted: {
-            var selected = typeof sdsSendFileDialog.selectedFiles !== "undefined" ?
-                        sdsSendFileDialog["selectedFiles"] : sdsSendFileDialog["fileUrls"]
-            if (selected && selected.length > 0) {
-                session.sendFilesToHost(selected)
-            }
-            session.finishSdsFilePicker()
-            window.visible = false
-        }
-
-        onRejected: {
-            session.finishSdsFilePicker()
-            window.visible = false
         }
     }
 

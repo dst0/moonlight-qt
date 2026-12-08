@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -48,6 +49,8 @@ private slots:
     void tmpCanonicalParentAndLazyProvider();
     void lazyImagePublishesOnlyValidatedMemoryPng();
     void retiredStageCleansUpLateCreatedFiles();
+    void sweepPreservesLivePidAndSameProcessStages();
+    void lazyProviderDeallocatesWithoutLeak();
 };
 
 void TestFileClipboard::codecRoundTrip()
@@ -716,6 +719,127 @@ void TestFileClipboard::retiredStageCleansUpLateCreatedFiles()
     QVERIFY2(!QFileInfo::exists(stageDir), "Stage directory was left behind (ENOTEMPTY)");
 #else
     QSKIP("macOS FileStage only");
+#endif
+}
+
+void TestFileClipboard::sweepPreservesLivePidAndSameProcessStages()
+{
+#ifdef Q_OS_DARWIN
+    flushRetiredFileStagesForTest();
+
+    const QString rootPath = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) +
+                             QStringLiteral("/file-clipboard");
+    QVERIFY(QDir().mkpath(rootPath));
+    const QString canonicalRoot = QFileInfo(rootPath).canonicalFilePath();
+    QVERIFY(!canonicalRoot.isEmpty());
+
+    QProcess liveChild;
+    liveChild.start(QStringLiteral("/bin/sleep"), {QStringLiteral("30")});
+    QVERIFY2(liveChild.waitForStarted(5000), "Failed to start live helper process");
+    struct ChildGuard {
+        QProcess* proc;
+        QString liveDir;
+        ~ChildGuard() {
+            if (!liveDir.isEmpty()) {
+                QDir(liveDir).removeRecursively();
+            }
+            if (proc != nullptr && proc->state() != QProcess::NotRunning) {
+                proc->kill();
+                proc->waitForFinished(3000);
+            }
+        }
+    } guard{&liveChild, QString()};
+
+    const qint64 livePid = liveChild.processId();
+    QVERIFY(livePid > 0);
+
+    const QString liveStage = canonicalRoot + QStringLiteral("/.sds-file-clipboard-p%1-test").arg(livePid);
+    const QString liveFile = liveStage + QStringLiteral("/active.txt");
+    QVERIFY(QDir().mkpath(liveStage));
+    guard.liveDir = liveStage;
+    {
+        QFile f(liveFile);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write("live"), qint64(4));
+    }
+
+    const QString deadStage = canonicalRoot + QStringLiteral("/.sds-file-clipboard-p99999999-test");
+    const QString deadFile = deadStage + QStringLiteral("/stale.txt");
+    QVERIFY(QDir().mkpath(deadStage));
+    {
+        QFile f(deadFile);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write("dead"), qint64(4));
+    }
+
+    const QString pb1 = QStringLiteral("SDS-sweep-1-") + QUuid::createUuid().toString();
+    auto backend1 = createPlatformClipboard(pb1);
+    QString err;
+    const QString sameProcessStage = backend1->createLazyStageDir(&err);
+    QVERIFY2(!sameProcessStage.isEmpty(), qPrintable(err));
+    QVERIFY2(QFileInfo(sameProcessStage).fileName().startsWith(
+                 QStringLiteral(".sds-file-clipboard-p%1-").arg(static_cast<long long>(::getpid()))),
+             qPrintable(sameProcessStage));
+
+    // Constructing a second MacClipboard runs sweepLeftoverFileStages()
+    const QString pb2 = QStringLiteral("SDS-sweep-2-") + QUuid::createUuid().toString();
+    auto backend2 = createPlatformClipboard(pb2);
+
+    QVERIFY2(QFileInfo::exists(liveStage), "Live-PID stage directory was unexpectedly swept");
+    QVERIFY2(QFileInfo::exists(liveFile), "Live-PID stage file was unexpectedly swept");
+    QVERIFY2(QFileInfo::exists(sameProcessStage), "Same-process active stage directory was unexpectedly swept");
+    QVERIFY2(!QFileInfo::exists(deadStage), "Dead-PID stage directory was not swept");
+
+    backend2.reset();
+    backend1.reset();
+    flushRetiredFileStagesForTest();
+#else
+    QSKIP("macOS FileStage only");
+#endif
+}
+
+void TestFileClipboard::lazyProviderDeallocatesWithoutLeak()
+{
+#ifdef Q_OS_DARWIN
+    flushRetiredFileStagesForTest();
+    const QString pbName = QStringLiteral("SDS-lazy-dealloc-") + QUuid::createUuid().toString();
+    auto backend = createPlatformClipboard(pbName);
+
+    LazyClipboardOffer fileOffer;
+    fileOffer.offerId = QStringLiteral("offer_leak_files");
+    fileOffer.kind = QStringLiteral("files");
+    fileOffer.fromHost = true;
+    fileOffer.entries.append({QStringLiteral("e0"), QStringLiteral("doc.txt"), 5, QString()});
+
+    auto fileTransfer = std::make_shared<LazyTransferResult>();
+    std::weak_ptr<LazyTransferResult> weakFileTransfer = fileTransfer;
+    QString err;
+    QVERIFY2(backend->writeLazyOffer(fileOffer, fileTransfer, [](const QString&) {}, &err) >= 0,
+             qPrintable(err));
+    fileTransfer.reset();
+    QVERIFY(!weakFileTransfer.expired());
+
+    backend->retireFiles();
+    QVERIFY2(weakFileTransfer.expired(), "SdsLazyPasteboardProvider leaked file LazyTransferResult after retireFiles");
+
+    LazyClipboardOffer imgOffer;
+    imgOffer.offerId = QStringLiteral("offer_leak_img");
+    imgOffer.kind = QStringLiteral("image");
+    imgOffer.mime = QStringLiteral("image/png");
+    imgOffer.fromHost = true;
+    imgOffer.entries.append({QStringLiteral("img0"), QStringLiteral("clipboard.png"), 64, QString()});
+
+    auto imgTransfer = std::make_shared<LazyTransferResult>();
+    std::weak_ptr<LazyTransferResult> weakImgTransfer = imgTransfer;
+    QVERIFY2(backend->writeLazyOffer(imgOffer, imgTransfer, [](const QString&) {}, &err) >= 0,
+             qPrintable(err));
+    imgTransfer.reset();
+    QVERIFY(!weakImgTransfer.expired());
+
+    backend.reset();
+    QVERIFY2(weakImgTransfer.expired(), "SdsLazyPasteboardProvider leaked image LazyTransferResult after backend destruction");
+#else
+    QSKIP("macOS named pasteboard only");
 #endif
 }
 
