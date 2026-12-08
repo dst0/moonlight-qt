@@ -13,6 +13,7 @@ SOURCE_ROOT = $$clean_path($$PWD/../..)
 INCLUDEPATH += $$APP_DIR
 INCLUDEPATH += $$SOURCE_ROOT/moonlight-common-c/moonlight-common-c/src
 INCLUDEPATH += $$SOURCE_ROOT/qmdnsengine/qmdnsengine/src/include $$SOURCE_ROOT/qmdnsengine
+QMDNSE_DIR = $$SOURCE_ROOT/qmdnsengine/qmdnsengine/src
 
 # Test-only seams in the app sources compiled into this binary (e.g. failing lossless
 # receive-buffer allocations); never defined for the app itself.
@@ -46,15 +47,32 @@ SOURCES += \
     test_lossless_codec.cpp \
     test_packed444.cpp \
     $$APP_DIR/backend/boxartmanager.cpp \
+    $$APP_DIR/backend/computermanager.cpp \
     $$APP_DIR/backend/nvcomputer.cpp \
     $$APP_DIR/backend/updatemanager.cpp \
     $$APP_DIR/backend/nvapp.cpp \
     $$APP_DIR/backend/nvhttp.cpp \
+    $$APP_DIR/backend/nvpairingmanager.cpp \
     $$APP_DIR/backend/nvaddress.cpp \
     $$APP_DIR/backend/certpinning.cpp \
     $$APP_DIR/backend/lanpolicy.cpp \
     $$APP_DIR/backend/wakeplan.cpp \
     $$APP_DIR/backend/identitymanager.cpp \
+    $$QMDNSE_DIR/src/abstractserver.cpp \
+    $$QMDNSE_DIR/src/bitmap.cpp \
+    $$QMDNSE_DIR/src/browser.cpp \
+    $$QMDNSE_DIR/src/cache.cpp \
+    $$QMDNSE_DIR/src/dns.cpp \
+    $$QMDNSE_DIR/src/hostname.cpp \
+    $$QMDNSE_DIR/src/mdns.cpp \
+    $$QMDNSE_DIR/src/message.cpp \
+    $$QMDNSE_DIR/src/prober.cpp \
+    $$QMDNSE_DIR/src/provider.cpp \
+    $$QMDNSE_DIR/src/query.cpp \
+    $$QMDNSE_DIR/src/record.cpp \
+    $$QMDNSE_DIR/src/resolver.cpp \
+    $$QMDNSE_DIR/src/server.cpp \
+    $$QMDNSE_DIR/src/service.cpp \
     $$APP_DIR/gui/qmlnetworkpolicy.cpp \
     $$APP_DIR/backend/processmetrics.cpp \
     $$APP_DIR/backend/streamsessionmanager.cpp \
@@ -74,9 +92,38 @@ SOURCES += \
 
 HEADERS += \
     $$APP_DIR/backend/boxartmanager.h \
+    $$APP_DIR/backend/computermanager.h \
     $$APP_DIR/backend/nvcomputer.h \
     $$APP_DIR/backend/updatemanager.h \
     $$APP_DIR/backend/nvhttp.h \
+    $$APP_DIR/backend/nvpairingmanager.h \
+    $$QMDNSE_DIR/include/qmdnsengine/abstractserver.h \
+    $$QMDNSE_DIR/include/qmdnsengine/bitmap.h \
+    $$QMDNSE_DIR/include/qmdnsengine/browser.h \
+    $$QMDNSE_DIR/include/qmdnsengine/cache.h \
+    $$QMDNSE_DIR/include/qmdnsengine/dns.h \
+    $$QMDNSE_DIR/include/qmdnsengine/hostname.h \
+    $$QMDNSE_DIR/include/qmdnsengine/mdns.h \
+    $$QMDNSE_DIR/include/qmdnsengine/message.h \
+    $$QMDNSE_DIR/include/qmdnsengine/prober.h \
+    $$QMDNSE_DIR/include/qmdnsengine/provider.h \
+    $$QMDNSE_DIR/include/qmdnsengine/query.h \
+    $$QMDNSE_DIR/include/qmdnsengine/record.h \
+    $$QMDNSE_DIR/include/qmdnsengine/resolver.h \
+    $$QMDNSE_DIR/include/qmdnsengine/server.h \
+    $$QMDNSE_DIR/include/qmdnsengine/service.h \
+    $$QMDNSE_DIR/src/bitmap_p.h \
+    $$QMDNSE_DIR/src/browser_p.h \
+    $$QMDNSE_DIR/src/cache_p.h \
+    $$QMDNSE_DIR/src/hostname_p.h \
+    $$QMDNSE_DIR/src/message_p.h \
+    $$QMDNSE_DIR/src/prober_p.h \
+    $$QMDNSE_DIR/src/provider_p.h \
+    $$QMDNSE_DIR/src/query_p.h \
+    $$QMDNSE_DIR/src/record_p.h \
+    $$QMDNSE_DIR/src/resolver_p.h \
+    $$QMDNSE_DIR/src/server_p.h \
+    $$QMDNSE_DIR/src/service_p.h \
     $$APP_DIR/gui/qmlnetworkpolicy.h \
     $$APP_DIR/backend/processmetrics.h \
     $$APP_DIR/backend/streamsessionmanager.h \

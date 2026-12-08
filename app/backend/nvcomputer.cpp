@@ -394,7 +394,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
 
         const QString rawBuildVersion = NvHTTP::getXmlString(serverInfo, "sdsBuildVersion").trimmed();
         auto isValidVersionToken = [](const QString& v) -> bool {
-            if (v.isEmpty() || v.size() > 64) {
+            if (v.isEmpty() || v.size() > 64 || v.startsWith(QLatin1Char('-'))) {
                 return false;
             }
             for (const QChar ch : v) {
