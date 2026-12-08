@@ -19,11 +19,14 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits>
 #include <mutex>
 #include <sys/acl.h>
 #include <sys/stat.h>
@@ -44,14 +47,20 @@ constexpr qint64 kMaxTiffDecodedBytes = 128LL * 1024 * 1024;
 constexpr qint64 kFileReadGraceMs = 60000;
 struct FileStage;
 void trackStageDirectoryEntries(FileStage& stage);
+void unregisterActiveFileStage(const FileStage* stage);
 
 struct FileStage {
     QString path;
     int directory = -1;
     struct stat identity{};
     QList<QPair<QByteArray, struct stat>> entries;
+    bool registered = false;
     ~FileStage()
     {
+        if (registered) {
+            unregisterActiveFileStage(this);
+            registered = false;
+        }
         if (directory < 0) return;
         trackStageDirectoryEntries(*this);
         for (const auto& entry : entries) {
@@ -72,10 +81,91 @@ struct FileStage {
 // number of grace-period caches. Accessed only on the main thread.
 using StageDeadline = std::chrono::steady_clock::time_point;
 
+struct FileStageRegistry {
+    std::mutex activeMutex;
+    QList<const FileStage*> active;
+    // Declared LAST so ~FileStageRegistry() destroys retired stages FIRST while
+    // activeMutex and active remain valid for ~FileStage() unregistration.
+    QList<QPair<StageDeadline, std::shared_ptr<FileStage>>> retired;
+};
+
+FileStageRegistry& fileStageRegistry()
+{
+    static FileStageRegistry registry;
+    return registry;
+}
+
 QList<QPair<StageDeadline, std::shared_ptr<FileStage>>>& retiredFileStages()
 {
-    static QList<QPair<StageDeadline, std::shared_ptr<FileStage>>> stages;
-    return stages;
+    return fileStageRegistry().retired;
+}
+
+std::mutex& activeFileStagesMutex()
+{
+    return fileStageRegistry().activeMutex;
+}
+
+QList<const FileStage*>& activeFileStages()
+{
+    return fileStageRegistry().active;
+}
+
+void registerActiveFileStage(FileStage* stage)
+{
+    std::lock_guard<std::mutex> lock(activeFileStagesMutex());
+    activeFileStages().append(stage);
+    stage->registered = true;
+}
+
+void unregisterActiveFileStage(const FileStage* stage)
+{
+    std::lock_guard<std::mutex> lock(activeFileStagesMutex());
+    activeFileStages().removeOne(stage);
+}
+
+QPointer<QTimer>& fileStageReapTimer()
+{
+    static QPointer<QTimer> timer;
+    return timer;
+}
+
+bool parsePidFromStageDirName(const char* name, pid_t& outPid)
+{
+    constexpr const char kPidPrefix[] = ".sds-file-clipboard-p";
+    constexpr size_t kPidPrefixLen = sizeof(kPidPrefix) - 1;
+    if (name == nullptr || std::strncmp(name, kPidPrefix, kPidPrefixLen) != 0) {
+        return false;
+    }
+
+    const char* p = name + kPidPrefixLen;
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+
+    long long parsed = 0;
+    while (*p >= '0' && *p <= '9') {
+        const int digit = *p - '0';
+        if (parsed > (static_cast<long long>(std::numeric_limits<pid_t>::max()) - digit) / 10) {
+            return false;
+        }
+        parsed = parsed * 10 + digit;
+        ++p;
+    }
+
+    if (*p != '-' || p[1] == '\0' || parsed <= 0) {
+        return false;
+    }
+
+    outPid = static_cast<pid_t>(parsed);
+    return true;
+}
+
+bool isPidAlive(pid_t pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    return ::kill(pid, 0) == 0 || errno == EPERM;
 }
 
 bool makePrivate(int fd, mode_t mode)
@@ -105,7 +195,7 @@ void reapFileStages()
         return;
     }
 
-    static QPointer<QTimer> timer;
+    QPointer<QTimer>& timer = fileStageReapTimer();
     if (stages.isEmpty()) {
         if (timer) {
             timer->stop();
@@ -204,7 +294,24 @@ void sweepLeftoverFileStages()
                 break;
             }
         }
+        if (!inUse) {
+            std::lock_guard<std::mutex> lock(activeFileStagesMutex());
+            for (const FileStage* active : activeFileStages()) {
+                if (active != nullptr && active->identity.st_dev == st.st_dev &&
+                        active->identity.st_ino == st.st_ino) {
+                    inUse = true;
+                    break;
+                }
+            }
+        }
         if (inUse) {
+            continue;
+        }
+
+        // Preserve stage directories belonging to other live Moonlight processes (multi-stream)
+        pid_t ownerPid = 0;
+        if (parsePidFromStageDirName(ent->d_name, ownerPid) &&
+                ownerPid != ::getpid() && isPidAlive(ownerPid)) {
             continue;
         }
 
@@ -256,7 +363,8 @@ bool createPrivateStage(std::shared_ptr<FileStage>& out, QString* error)
         return false;
     }
 
-    QTemporaryDir temporary(rootPath + QStringLiteral("/.sds-file-clipboard-XXXXXX"));
+    const long long pid = static_cast<long long>(::getpid());
+    QTemporaryDir temporary(rootPath + QStringLiteral("/.sds-file-clipboard-p%1-XXXXXX").arg(pid));
     if (!temporary.isValid()) {
         ::close(rootFd);
         if (error) *error = QStringLiteral("Cannot stage clipboard files");
@@ -278,6 +386,7 @@ bool createPrivateStage(std::shared_ptr<FileStage>& out, QString* error)
         return false;
     }
 
+    registerActiveFileStage(stage.get());
     temporary.setAutoRemove(false);
     out = std::move(stage);
     return true;
@@ -856,9 +965,6 @@ public:
                     SdsLazyPasteboardProvider* provider =
                             [[SdsLazyPasteboardProvider alloc] initWithBinding:binding
                                                                     entryIndex:static_cast<NSUInteger>(i)];
-#if !__has_feature(objc_arc)
-                    [provider retain];
-#endif
                     m_LazyProviders.push_back(provider);
                     NSPasteboardItem* item = [[[NSPasteboardItem alloc] init] autorelease];
                     [item setDataProvider:provider forTypes:@[NSPasteboardTypeFileURL]];
@@ -868,9 +974,6 @@ public:
             else if (offer.kind == QLatin1String("image")) {
                 SdsLazyPasteboardProvider* provider =
                         [[SdsLazyPasteboardProvider alloc] initWithBinding:binding entryIndex:0];
-#if !__has_feature(objc_arc)
-                [provider retain];
-#endif
                 m_LazyProviders.push_back(provider);
                 NSPasteboardItem* item = [[[NSPasteboardItem alloc] init] autorelease];
                 [item setDataProvider:provider forTypes:@[NSPasteboardTypePNG]];
@@ -1120,6 +1223,9 @@ std::unique_ptr<IClipboardBackend> createPlatformClipboard(const QString& privat
 
 void flushRetiredFileStagesForTest()
 {
+    if (QPointer<QTimer>& timer = fileStageReapTimer()) {
+        timer->stop();
+    }
     retiredFileStages().clear();
 }
 

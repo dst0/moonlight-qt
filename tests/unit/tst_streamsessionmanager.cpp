@@ -1375,7 +1375,11 @@ private slots:
         QVERIFY2(QFile::exists(doneFile), "Child did not complete graceful teardown (second SIGTERM likely killed it)");
         QFile f(termLog);
         QVERIFY(f.open(QIODevice::ReadOnly));
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
         const QStringList lines = QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
+#else
+        const QStringList lines = QString::fromUtf8(f.readAll()).split('\n', QString::SkipEmptyParts);
+#endif
         QCOMPARE(lines, QStringList{QStringLiteral("1")});
     }
 #endif
@@ -1434,7 +1438,11 @@ private slots:
             if (!f.open(QIODevice::ReadOnly)) {
                 return {};
             }
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
             return QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
+#else
+            return QString::fromUtf8(f.readAll()).split('\n', QString::SkipEmptyParts);
+#endif
         };
 
         QVERIFY(manager.focusStream(uuid2));
@@ -1518,6 +1526,79 @@ private slots:
 
         manager.stopAllStreams();
         QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+    }
+
+    void stopStreamSafeWhenStoppingSignalMutatesMap()
+    {
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+        const QString ready = readyDir.path() + QStringLiteral("/stop.ready");
+        const QString tmp = readyDir.path() + QStringLiteral("/stop.tmp");
+
+        StreamSessionManager manager;
+        manager.setStopKillEscalationMsForTest(200);
+        configureTestLaunchCommand(
+            manager,
+            QStringLiteral("trap '' TERM; printf ok > '%1' && mv '%1' '%2'; exec sleep 30").arg(tmp, ready));
+
+        const QString uuidTarget = QStringLiteral("uuid-stop-mutate-target");
+        QVERIFY(manager.launchStream(uuidTarget, QStringLiteral("TargetPC"), QStringLiteral("Desktop")));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(ready), 5000);
+
+        bool mutated = false;
+        connect(&manager, &StreamSessionManager::streamStoppingChanged, &manager, [&]() {
+            if (mutated) {
+                return;
+            }
+            mutated = true;
+            configureTestLaunchCommand(manager, QStringLiteral("exec sleep 30"));
+            // Launch many extra streams inside the signal handler to force QHash rehash
+            for (int i = 0; i < 32; ++i) {
+                manager.launchStream(QStringLiteral("uuid-rehash-%1").arg(i),
+                                     QStringLiteral("RehashPC %1").arg(i),
+                                     QStringLiteral("Desktop"));
+            }
+        });
+
+        QVERIFY(manager.stopStream(uuidTarget));
+        QVERIFY(mutated);
+        // Both target (via escalation timer) and rehash streams must exit cleanly without UAF
+        QTRY_COMPARE_WITH_TIMEOUT(manager.isComputerStopping(uuidTarget), false, 5000);
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
+    }
+
+    void destructorParallelizesHungChildren()
+    {
+#ifndef Q_OS_WIN
+        QTemporaryDir readyDir;
+        QVERIFY(readyDir.isValid());
+
+        auto manager = std::make_unique<StreamSessionManager>();
+        manager->setStopKillEscalationMsForTest(60000);
+        constexpr int kChildCount = 4;
+        for (int i = 0; i < kChildCount; ++i) {
+            const QString ready = readyDir.path() + QStringLiteral("/hung-%1.ready").arg(i);
+            const QString tmp = readyDir.path() + QStringLiteral("/hung-%1.tmp").arg(i);
+            configureTestLaunchCommand(
+                *manager,
+                QStringLiteral("trap '' TERM; printf ok > '%1' && mv '%1' '%2'; exec sleep 30").arg(tmp, ready));
+            QVERIFY(manager->launchStream(QStringLiteral("uuid-hung-%1").arg(i),
+                                          QStringLiteral("HungPC %1").arg(i),
+                                          QStringLiteral("Desktop")));
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(ready), 5000);
+        }
+
+        QElapsedTimer elapsed;
+        elapsed.start();
+        manager.reset();
+        const qint64 ms = elapsed.elapsed();
+        // Sequential teardown of 4 SIGTERM-ignoring children would take >= 12000 ms;
+        // parallel teardown shares one 3000 ms TERM + 1000 ms KILL deadline (~3000-4000 ms total).
+        QVERIFY2(ms < 7000, qPrintable(QStringLiteral("Destructor took too long: %1 ms").arg(ms)));
+#else
+        QSKIP("POSIX SIGTERM-ignoring teardown timing test");
+#endif
     }
 };
 
