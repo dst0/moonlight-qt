@@ -10,6 +10,7 @@
 #include <QVariantMap>
 
 class ComputerManager;
+class QTimer;
 
 /**
  * Coordinates one-click fleet updates of Linux Sunshine hosts and the macOS Moonlight
@@ -21,6 +22,8 @@ class UpdateManager : public QObject
 
     Q_PROPERTY(bool checking READ checking NOTIFY checkingChanged)
     Q_PROPERTY(bool updating READ updating NOTIFY updatingChanged)
+    Q_PROPERTY(bool savingHost READ savingHost NOTIFY savingHostChanged)
+    Q_PROPERTY(bool cancelling READ cancelling NOTIFY cancellingChanged)
     Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY stateChanged)
     Q_PROPERTY(bool installerAvailable READ installerAvailable NOTIFY stateChanged)
     Q_PROPERTY(QString installerPath READ installerPath NOTIFY stateChanged)
@@ -32,12 +35,12 @@ class UpdateManager : public QObject
     Q_PROPERTY(QString targetSunshineSubject READ targetSunshineSubject NOTIFY stateChanged)
     Q_PROPERTY(QString targetClientCommit READ targetClientCommit NOTIFY stateChanged)
     Q_PROPERTY(QString targetClientCommitShort READ targetClientCommitShort NOTIFY stateChanged)
-    Q_PROPERTY(QVariantList hosts READ hosts NOTIFY stateChanged)
-    Q_PROPERTY(QVariantMap clientStatus READ clientStatus NOTIFY stateChanged)
-    Q_PROPERTY(int overallProgress READ overallProgress NOTIFY stateChanged)
-    Q_PROPERTY(QString currentStage READ currentStage NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList hosts READ hosts NOTIFY hostsChanged)
+    Q_PROPERTY(QVariantMap clientStatus READ clientStatus NOTIFY clientStatusChanged)
+    Q_PROPERTY(int overallProgress READ overallProgress NOTIFY progressChanged)
+    Q_PROPERTY(QString currentStage READ currentStage NOTIFY progressChanged)
     Q_PROPERTY(QStringList logLines READ logLines NOTIFY logLinesChanged)
-    Q_PROPERTY(QString lastError READ lastError NOTIFY stateChanged)
+    Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
     Q_PROPERTY(bool hasRunningStream READ hasRunningStream NOTIFY stateChanged)
     Q_PROPERTY(int outdatedHostCount READ outdatedHostCount NOTIFY stateChanged)
 
@@ -50,6 +53,8 @@ public:
 
     bool checking() const { return m_Checking; }
     bool updating() const { return m_Updating; }
+    bool savingHost() const { return m_SavingHost; }
+    bool cancelling() const { return m_Cancelling; }
     bool updateAvailable() const;
     bool installerAvailable() const { return !m_InstallerPath.isEmpty(); }
     QString installerPath() const { return m_InstallerPath; }
@@ -76,7 +81,7 @@ public:
                                  const QStringList& selectedKeys = QStringList(),
                                  bool runHostTests = false);
     Q_INVOKABLE void setHostSelected(const QString& key, bool selected);
-    Q_INVOKABLE void saveHostSshTarget(const QString& uuid,
+    Q_INVOKABLE bool saveHostSshTarget(const QString& uuid,
                                        const QString& hostIp,
                                        const QString& sshTarget);
     Q_INVOKABLE void cancelUpdate();
@@ -92,6 +97,7 @@ public:
     bool parseStatusReportJson(const QByteArray& jsonBytes);
     bool processNdjsonLine(const QByteArray& line);
 
+    static QString trustedUserHomePath();
     static QString detectCurrentMacAppBundlePath();
     static QString detectMacAppBundleFromExecutable(const QString& executablePath);
     static QString resolveInstallerExecutable(const QString& overridePath,
@@ -111,31 +117,44 @@ public:
 signals:
     void checkingChanged();
     void updatingChanged();
+    void savingHostChanged();
+    void cancellingChanged();
+    void hostsChanged();
+    void clientStatusChanged();
+    void progressChanged();
+    void lastErrorChanged();
     void stateChanged();
     void logLinesChanged();
+    void saveHostCompleted(bool ok, const QString& hostKey);
     void updateCompleted(bool ok, const QString& summary);
     void restartingForClientUpdate();
 
 private slots:
     void onComputerStateChanged();
     void onStatusProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
+    void onStatusProcessTimeout();
     void onUpdateReadyReadStdout();
     void onUpdateReadyReadStderr();
     void onUpdateProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
     void onSaveHostFinished(int exitCode, QProcess::ExitStatus exitStatus);
+    void onSaveHostTimeout();
 
 private:
     void refreshToolchainPaths();
     void refreshKnownHostsFromComputerManager(bool preserveAuthoritativeCommits = false);
     void appendLogLine(const QString& line);
     int findHostIndexByKey(const QString& key) const;
+    void finalizeInProgressTargets(bool cancelled);
     static QString hostPrimaryKey(const QVariantMap& host);
-    static void stopProcessSafely(QProcess*& proc);
+    static void stopProcessSafely(QProcess*& proc, bool immediateDelete = false);
+    static void configureProcessGroup(QProcess* proc);
 
     QPointer<QObject> m_ComputerManager;
     QProcess* m_StatusProcess = nullptr;
     QProcess* m_UpdateProcess = nullptr;
     QProcess* m_SaveHostProcess = nullptr;
+    QTimer* m_StatusTimeoutTimer = nullptr;
+    QTimer* m_SaveHostTimeoutTimer = nullptr;
 
     QString m_InstallerOverride;
     QString m_RepoRootOverride;
@@ -153,14 +172,29 @@ private:
     QVariantList m_Hosts;
     QVariantMap m_ClientStatus;
     QByteArray m_StdoutBuffer;
+    QByteArray m_StderrBuffer;
     QByteArray m_StatusStdoutBuffer;
+    QByteArray m_StatusStderrBuffer;
+    QByteArray m_SaveHostStdoutBuffer;
+    QByteArray m_SaveHostStderrBuffer;
     QStringList m_LogLines;
     QString m_CurrentStage;
     QString m_LastError;
+
+    QString m_PendingSaveUuid;
+    QString m_PendingSaveHostIp;
+    QString m_PendingSaveSshTarget;
 
     int m_OverallProgress = 0;
     int m_ActiveStreamOverride = -1;
     bool m_Checking = false;
     bool m_Updating = false;
+    bool m_SavingHost = false;
+    bool m_Cancelling = false;
+    bool m_CancelRequested = false;
+    bool m_SawFinalResult = false;
     bool m_RestartEmitted = false;
+    bool m_StdoutLineOverflow = false;
+    bool m_StderrLineOverflow = false;
+    bool m_StatusStdoutOverflow = false;
 };
