@@ -56,9 +56,9 @@ public:
     bool savingHost() const { return m_SavingHost; }
     bool cancelling() const { return m_Cancelling; }
     bool updateAvailable() const;
-    bool installerAvailable() const { return !m_InstallerPath.isEmpty(); }
-    QString installerPath() const { return m_InstallerPath; }
-    QString repoRoot() const { return m_RepoRoot; }
+    bool installerAvailable() const;
+    QString installerPath() const;
+    QString repoRoot() const;
     QString buildHostSsh() const { return m_BuildHostSsh; }
     QString targetSunshineCommit() const { return m_TargetSunshineCommit; }
     QString targetSunshineCommitShort() const { return m_TargetSunshineCommitShort; }
@@ -79,12 +79,14 @@ public:
     Q_INVOKABLE void startUpdate(bool includeHosts = true,
                                  bool includeClient = true,
                                  const QStringList& selectedKeys = QStringList(),
-                                 bool runHostTests = false);
+                                 bool runHostTests = false,
+                                 bool forceRebuild = false);
     Q_INVOKABLE void setHostSelected(const QString& key, bool selected);
     Q_INVOKABLE bool saveHostSshTarget(const QString& uuid,
                                        const QString& hostIp,
                                        const QString& sshTarget);
     Q_INVOKABLE void cancelUpdate();
+    Q_INVOKABLE void cancelAndWaitForShutdown();
     Q_INVOKABLE void clearLogs();
 
     // Testability & path discovery helpers
@@ -103,8 +105,11 @@ public:
     static QString resolveInstallerExecutable(const QString& overridePath,
                                               const QString& repoRoot,
                                               bool includeSystemLocations = true);
+    static QString resolveInstallerInPathDirs(const QString& home,
+                                              bool includeSystemBins = true);
     static QString resolveRepoRoot(const QString& overrideRoot,
-                                   const QString& startDir = QString());
+                                   const QString& startDir = QString(),
+                                   bool includeProcessDirs = true);
     static QProcessEnvironment buildCleanProcessEnvironment();
     static bool isSafeSshTarget(const QString& target);
     static bool isSafeCommitHex(const QString& commit);
@@ -140,8 +145,10 @@ private slots:
     void onSaveHostTimeout();
 
 private:
+    void ensureToolchainPathsResolved(bool refreshInstaller = false) const;
     void refreshToolchainPaths();
-    void refreshKnownHostsFromComputerManager(bool preserveAuthoritativeCommits = false);
+    void refreshKnownHostsFromComputerManager(bool preserveAuthoritativeCommits = false,
+                                              bool emitSignals = true);
     void appendLogLine(const QString& line);
     int findHostIndexByKey(const QString& key) const;
     void finalizeInProgressTargets(bool cancelled);
@@ -158,8 +165,8 @@ private:
 
     QString m_InstallerOverride;
     QString m_RepoRootOverride;
-    QString m_InstallerPath;
-    QString m_RepoRoot;
+    mutable QString m_InstallerPath;
+    mutable QString m_RepoRoot;
     QString m_BuildHostSsh;
 
     QString m_TargetSunshineCommit;
@@ -193,7 +200,12 @@ private:
     bool m_Cancelling = false;
     bool m_CancelRequested = false;
     bool m_SawFinalResult = false;
+    bool m_FinalResultOk = false;
+    bool m_UpdateRequestedClient = false;
     bool m_RestartEmitted = false;
+    mutable bool m_ToolchainResolved = false;
+    mutable bool m_RepoRootResolved = false;
+    mutable bool m_PassRepoRoot = false;
     bool m_StdoutLineOverflow = false;
     bool m_StderrLineOverflow = false;
     bool m_StatusStdoutOverflow = false;

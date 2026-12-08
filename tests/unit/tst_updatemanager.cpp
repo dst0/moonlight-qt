@@ -1,15 +1,56 @@
 #include "backend/updatemanager.h"
+#include "gui/qmlnetworkpolicy.h"
 
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QQmlComponent>
+#include <QQmlEngine>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QSGRendererInterface>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <memory>
+
 namespace {
+
+bool createSyntheticWorkspace(const QDir& root)
+{
+    if (!root.mkpath(QStringLiteral("sunshine")) ||
+        !root.mkpath(QStringLiteral("moonlight-qt")) ||
+        !root.mkpath(QStringLiteral("installer"))) {
+        return false;
+    }
+    auto writeFile = [&root](const QString& rel, const QByteArray& data) {
+        QFile f(root.filePath(rel));
+        if (!f.open(QIODevice::WriteOnly)) {
+            return false;
+        }
+        const qint64 n = f.write(data);
+        f.close();
+        return n == data.size();
+    };
+    return writeFile(QStringLiteral("sunshine/CMakeLists.txt"), "project(Sunshine)\n") &&
+           writeFile(QStringLiteral("moonlight-qt/moonlight-qt.pro"), "TEMPLATE = subdirs\n") &&
+           writeFile(QStringLiteral("FORKS.md"), "forks\n") &&
+           writeFile(QStringLiteral("installer/Cargo.toml"), "[package]\nname = \"sds-installer\"\n");
+}
+
+QString testSourceRoot()
+{
+    const QString root = qEnvironmentVariable("SDS_SOURCE_ROOT");
+    if (!root.isEmpty()) {
+        return root;
+    }
+    const QString source = QFINDTESTDATA("tst_updatemanager.cpp");
+    return source.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(source).absolutePath() + QStringLiteral("/../.."));
+}
 
 class MockComputerManager : public QObject
 {
@@ -37,12 +78,23 @@ private slots:
     {
         QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("mini-pc")));
         QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("dst@192.168.8.167")));
+        QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("[::1]")));
+        QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("user@[fd00::1]")));
+        QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("::1")));
+        QVERIFY(UpdateManager::isSafeSshTarget(QStringLiteral("user@fd00::1")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("fe80::1%en0")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("[fe80::1%eth0]")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("user@[fe80::1%eth0]")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("[host]")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("[192.168.1.1]")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("host:22")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("dst@mini-pc:22")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("-oProxyCommand=sh")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("user@-oProxyCommand=sh")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("@")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("user@")));
+        QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("@host")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("a@b@c")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral("..")));
         QVERIFY(!UpdateManager::isSafeSshTarget(QStringLiteral(":::")));
@@ -95,6 +147,15 @@ private slots:
         QVERIFY(cmakelists.open(QIODevice::WriteOnly));
         cmakelists.write("project(Sunshine)\n");
         cmakelists.close();
+
+        // Missing moonlight-qt/ must NOT match as workspace root
+        QCOMPARE(UpdateManager::resolveRepoRoot(wtPath), QString());
+
+        QVERIFY(root.mkpath(QStringLiteral("moonlight-qt")));
+        QFile mqtPro(root.filePath(QStringLiteral("moonlight-qt/moonlight-qt.pro")));
+        QVERIFY(mqtPro.open(QIODevice::WriteOnly));
+        mqtPro.write("TEMPLATE = subdirs\n");
+        mqtPro.close();
 
         const QString fakeBin = root.filePath(QStringLiteral("installer/target/release/sds-installer"));
         QFile bin(fakeBin);
@@ -247,25 +308,13 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(restartSpy.count(), 1, 2000);
     }
 
+#ifdef Q_OS_UNIX
     void executesFakeInstallerProcessForStatusAndUpdate()
     {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
         QDir dir(tmp.path());
-        QVERIFY(dir.mkpath(QStringLiteral("sunshine")));
-        QVERIFY(dir.mkpath(QStringLiteral("installer")));
-        QFile cmake(dir.filePath(QStringLiteral("sunshine/CMakeLists.txt")));
-        QVERIFY(cmake.open(QIODevice::WriteOnly));
-        cmake.write("project(Sunshine)\n");
-        cmake.close();
-        QFile forks(dir.filePath(QStringLiteral("FORKS.md")));
-        QVERIFY(forks.open(QIODevice::WriteOnly));
-        forks.write("forks\n");
-        forks.close();
-        QFile cargo(dir.filePath(QStringLiteral("installer/Cargo.toml")));
-        QVERIFY(cargo.open(QIODevice::WriteOnly));
-        cargo.write("[package]\nname = \"sds-installer\"\n");
-        cargo.close();
+        QVERIFY(createSyntheticWorkspace(dir));
 
         const QString argsLog = dir.filePath(QStringLiteral("invocations.log"));
         const QString scriptPath = dir.filePath(QStringLiteral("fake-sds-installer.sh"));
@@ -329,20 +378,7 @@ private slots:
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
         QDir dir(tmp.path());
-        QVERIFY(dir.mkpath(QStringLiteral("sunshine")));
-        QVERIFY(dir.mkpath(QStringLiteral("installer")));
-        QFile cmake(dir.filePath(QStringLiteral("sunshine/CMakeLists.txt")));
-        QVERIFY(cmake.open(QIODevice::WriteOnly));
-        cmake.write("project(Sunshine)\n");
-        cmake.close();
-        QFile forks(dir.filePath(QStringLiteral("FORKS.md")));
-        QVERIFY(forks.open(QIODevice::WriteOnly));
-        forks.write("forks\n");
-        forks.close();
-        QFile cargo(dir.filePath(QStringLiteral("installer/Cargo.toml")));
-        QVERIFY(cargo.open(QIODevice::WriteOnly));
-        cargo.write("[package]\nname = \"sds-installer\"\n");
-        cargo.close();
+        QVERIFY(createSyntheticWorkspace(dir));
 
         const QString argsLog = dir.filePath(QStringLiteral("invocations.log"));
         const QString stdinLog = dir.filePath(QStringLiteral("stdin.log"));
@@ -413,20 +449,7 @@ private slots:
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
         QDir dir(tmp.path());
-        QVERIFY(dir.mkpath(QStringLiteral("sunshine")));
-        QVERIFY(dir.mkpath(QStringLiteral("installer")));
-        QFile cmake(dir.filePath(QStringLiteral("sunshine/CMakeLists.txt")));
-        QVERIFY(cmake.open(QIODevice::WriteOnly));
-        cmake.write("project(Sunshine)\n");
-        cmake.close();
-        QFile forks(dir.filePath(QStringLiteral("FORKS.md")));
-        QVERIFY(forks.open(QIODevice::WriteOnly));
-        forks.write("forks\n");
-        forks.close();
-        QFile cargo(dir.filePath(QStringLiteral("installer/Cargo.toml")));
-        QVERIFY(cargo.open(QIODevice::WriteOnly));
-        cargo.write("[package]\nname = \"sds-installer\"\n");
-        cargo.close();
+        QVERIFY(createSyntheticWorkspace(dir));
 
         const QString argsLog = dir.filePath(QStringLiteral("invocations.log"));
         const QString stdinLog = dir.filePath(QStringLiteral("stdin.log"));
@@ -488,20 +511,7 @@ private slots:
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
         QDir dir(tmp.path());
-        QVERIFY(dir.mkpath(QStringLiteral("sunshine")));
-        QVERIFY(dir.mkpath(QStringLiteral("installer")));
-        QFile cmake(dir.filePath(QStringLiteral("sunshine/CMakeLists.txt")));
-        QVERIFY(cmake.open(QIODevice::WriteOnly));
-        cmake.write("project(Sunshine)\n");
-        cmake.close();
-        QFile forks(dir.filePath(QStringLiteral("FORKS.md")));
-        QVERIFY(forks.open(QIODevice::WriteOnly));
-        forks.write("forks\n");
-        forks.close();
-        QFile cargo(dir.filePath(QStringLiteral("installer/Cargo.toml")));
-        QVERIFY(cargo.open(QIODevice::WriteOnly));
-        cargo.write("[package]\nname = \"sds-installer\"\n");
-        cargo.close();
+        QVERIFY(createSyntheticWorkspace(dir));
 
         // Child closes stdin immediately before reading the large host payload (triggering EPIPE / WriteError),
         // then completes normally with final_result and exit 0.
@@ -544,6 +554,7 @@ private slots:
         QCOMPARE(doneSpy.at(0).at(0).toBool(), true);
         QVERIFY(!mgr.updating());
     }
+#endif // Q_OS_UNIX
 
     void detectsMacAppBundlePathFromBundleExecutable()
     {
@@ -602,11 +613,13 @@ private slots:
         QCOMPARE(mgr.clientStatus().value(QStringLiteral("updateAvailable")).toBool(), true);
         QCOMPARE(mgr.clientStatus().value(QStringLiteral("currentCommitShort")).toString(), QStringLiteral("04c50f7b"));
 
-        // Failed final_result must keep updateAvailable=true
+        // Failed final_result must keep updateAvailable=true and mark client deployStatus failed (not green "ok")
         QVERIFY(mgr.processNdjsonLine(
-            R"({"type":"final_result","result":{"ok":false,"dry_run":false,"summary":"Client swap failed","host_results":[],"client_swap_spawned":false,"errors":["swap failed"]}})"));
+            R"({"type":"final_result","result":{"ok":false,"dry_run":false,"summary":"Client swap failed","host_results":[],"client_swap_spawned":false,"errors":["build failed","swap failed"]}})"));
         QCOMPARE(mgr.clientStatus().value(QStringLiteral("updateAvailable")).toBool(), true);
         QCOMPARE(mgr.clientStatus().value(QStringLiteral("currentCommitShort")).toString(), QStringLiteral("04c50f7b"));
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("failed"));
+        QCOMPARE(mgr.lastError(), QStringLiteral("build failed; swap failed"));
 
         // restarting_client updates commit and clears updateAvailable
         QSignalSpy restartSpy(&mgr, &UpdateManager::restartingForClientUpdate);
@@ -760,25 +773,13 @@ private slots:
                  QStringLiteral("22222222-2222-2222-2222-222222222222"));
     }
 
+#ifdef Q_OS_UNIX
     void saveHostSshTargetUpdatesHostsAndEnforcesSavingHostLock()
     {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
         QDir dir(tmp.path());
-        QVERIFY(dir.mkpath(QStringLiteral("sunshine")));
-        QVERIFY(dir.mkpath(QStringLiteral("installer")));
-        QFile cmake(dir.filePath(QStringLiteral("sunshine/CMakeLists.txt")));
-        QVERIFY(cmake.open(QIODevice::WriteOnly));
-        cmake.write("project(Sunshine)\n");
-        cmake.close();
-        QFile forks(dir.filePath(QStringLiteral("FORKS.md")));
-        QVERIFY(forks.open(QIODevice::WriteOnly));
-        forks.write("forks\n");
-        forks.close();
-        QFile cargo(dir.filePath(QStringLiteral("installer/Cargo.toml")));
-        QVERIFY(cargo.open(QIODevice::WriteOnly));
-        cargo.write("[package]\nname = \"sds-installer\"\n");
-        cargo.close();
+        QVERIFY(createSyntheticWorkspace(dir));
 
         const QString uuid = QStringLiteral("11111111-2222-3333-4444-555555555555");
         const QString scriptPath = dir.filePath(QStringLiteral("fake-save-host.sh"));
@@ -836,20 +837,7 @@ private slots:
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
         QDir dir(tmp.path());
-        QVERIFY(dir.mkpath(QStringLiteral("sunshine")));
-        QVERIFY(dir.mkpath(QStringLiteral("installer")));
-        QFile cmake(dir.filePath(QStringLiteral("sunshine/CMakeLists.txt")));
-        QVERIFY(cmake.open(QIODevice::WriteOnly));
-        cmake.write("project(Sunshine)\n");
-        cmake.close();
-        QFile forks(dir.filePath(QStringLiteral("FORKS.md")));
-        QVERIFY(forks.open(QIODevice::WriteOnly));
-        forks.write("forks\n");
-        forks.close();
-        QFile cargo(dir.filePath(QStringLiteral("installer/Cargo.toml")));
-        QVERIFY(cargo.open(QIODevice::WriteOnly));
-        cargo.write("[package]\nname = \"sds-installer\"\n");
-        cargo.close();
+        QVERIFY(createSyntheticWorkspace(dir));
 
         const QString scriptPath = dir.filePath(QStringLiteral("fake-cancel.sh"));
         QFile script(scriptPath);
@@ -918,6 +906,7 @@ private slots:
         QCOMPARE(mgr.clientStatus().value(QStringLiteral("deployStatus")).toString(),
                  QStringLiteral("failed"));
     }
+#endif // Q_OS_UNIX
 
     void hostMatchesSelectedKeysRejectsEmptyKey()
     {
@@ -934,8 +923,23 @@ private slots:
         mgr.startUpdate(true, false, {QStringLiteral("")}, false);
         QVERIFY(!mgr.updating());
         QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(), QString());
+
+        // UUID-bearing hosts sharing an IP/name must match strictly by UUID
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "hosts": [
+                {"uuid": "uuid-a", "name": "dup-host", "host_ip": "127.0.0.1"},
+                {"uuid": "uuid-b", "name": "dup-host", "host_ip": "127.0.0.1"}
+            ],
+            "client": {}
+        })"));
+        QCOMPARE(mgr.buildHostSpecsJson({QStringLiteral("127.0.0.1")}, true), QByteArray("[]"));
+        QCOMPARE(mgr.buildHostSpecsJson({QStringLiteral("dup-host")}, true), QByteArray("[]"));
+        const QJsonArray onlyA = QJsonDocument::fromJson(mgr.buildHostSpecsJson({QStringLiteral("uuid-a")}, true)).array();
+        QCOMPARE(onlyA.size(), 1);
+        QCOMPARE(onlyA.at(0).toObject().value(QStringLiteral("uuid")).toString(), QStringLiteral("uuid-a"));
     }
 
+#ifdef Q_OS_UNIX
     void cancelOverridesSigtermSummaryAndStartFailureIsSafe()
     {
         QTemporaryDir dir;
@@ -948,7 +952,8 @@ private slots:
                         "trap 'printf \"%s\\n\" \"{\\\"phase\\\":\\\"summary\\\",\\\"target\\\":\\\"fleet\\\",\\\"status\\\":\\\"error\\\",\\\"progress_pct\\\":100,\\\"message\\\":\\\"Fleet update terminated by SIGTERM\\\"}\"; exit 1' TERM\n"
                         "cat >/dev/null || true\n"
                         "printf '%s\\n' '{\"timestamp_unix\":1,\"phase\":\"deploy-host\",\"target\":\"u1\",\"status\":\"running\",\"progress_pct\":20,\"message\":\"Running\"}'\n"
-                        "sleep 10\n");
+                        "sleep 10 &\n"
+                        "wait $!\n");
         sigScript.close();
         QVERIFY(sigScript.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
 
@@ -961,26 +966,410 @@ private slots:
         })"));
         QSignalSpy doneSpy(&mgr, &UpdateManager::updateCompleted);
         mgr.startUpdate(true, false, {QStringLiteral("u1")}, false);
-        QTRY_VERIFY_WITH_TIMEOUT(!mgr.logLines().isEmpty(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(mgr.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(),
+                                  QStringLiteral("running"), 5000);
         mgr.cancelUpdate();
         QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 6000);
         QCOMPARE(mgr.lastError(), QStringLiteral("Fleet update cancelled."));
         QCOMPARE(mgr.currentStage(), QStringLiteral("Update cancelled"));
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("cancelled"));
 
-        // Synchronous FailedToStart guard (unwritable/nonexistent executable) must never dereference nulled QProcess
-        const QString notExePath = dir.filePath(QStringLiteral("not-executable"));
-        QFile notExe(notExePath);
-        QVERIFY(notExe.open(QIODevice::WriteOnly));
-        notExe.write("x");
-        notExe.close();
+        // Actual QProcess::FailedToStart test: 0755 script with nonexistent interpreter passes
+        // resolveInstallerExecutable() and fails inside QProcess::start().
+        const QString badInterpPath = dir.filePath(QStringLiteral("bad-interp-installer.sh"));
+        QFile badInterp(badInterpPath);
+        QVERIFY(badInterp.open(QIODevice::WriteOnly));
+        badInterp.write("#!/nonexistent/sds-bad-interpreter\n");
+        badInterp.close();
+        QVERIFY(badInterp.setPermissions(
+            QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+            QFileDevice::ReadGroup | QFileDevice::ExeGroup |
+            QFileDevice::ReadOther | QFileDevice::ExeOther));
+
         UpdateManager mgrFail;
         mgrFail.setRepoRootOverride(dir.path());
-        mgrFail.setInstallerPathOverride(notExePath);
-        QCOMPARE(mgrFail.saveHostSshTarget(QString(), QStringLiteral("192.168.8.10"), QStringLiteral("h1")), false);
+        mgrFail.setInstallerPathOverride(badInterpPath);
+        QVERIFY(mgrFail.installerAvailable());
+
+        QSignalSpy saveFailSpy(&mgrFail, &UpdateManager::saveHostCompleted);
+        mgrFail.saveHostSshTarget(QString(), QStringLiteral("192.168.8.10"), QStringLiteral("h1"));
+        QTRY_VERIFY_WITH_TIMEOUT(!mgrFail.savingHost() && saveFailSpy.count() == 1, 5000);
+        QCOMPARE(saveFailSpy.at(0).at(0).toBool(), false);
+        QVERIFY(mgrFail.lastError().contains(QStringLiteral("Failed starting fleet-save-host")));
+
+        QSignalSpy checkStageSpy(&mgrFail, &UpdateManager::progressChanged);
         mgrFail.checkForUpdates();
-        QVERIFY(!mgrFail.checking());
+        QTRY_VERIFY_WITH_TIMEOUT(!mgrFail.checking() && mgrFail.lastError().contains(QStringLiteral("Failed starting sds-installer")), 5000);
+        QCOMPARE(mgrFail.currentStage(), QStringLiteral("Status check failed to start"));
+        QVERIFY(checkStageSpy.count() >= 1);
+
+        QSignalSpy updateFailSpy(&mgrFail, &UpdateManager::updateCompleted);
+        QSignalSpy updateStageSpy(&mgrFail, &UpdateManager::progressChanged);
         mgrFail.startUpdate(false, true, {}, false);
+        QTRY_COMPARE_WITH_TIMEOUT(updateFailSpy.count(), 1, 5000);
         QVERIFY(!mgrFail.updating());
+        QCOMPARE(updateFailSpy.at(0).at(0).toBool(), false);
+        QVERIFY(mgrFail.lastError().contains(QStringLiteral("Fleet update process error")));
+        QCOMPARE(mgrFail.currentStage(), QStringLiteral("Update failed to start"));
+        QCOMPARE(mgrFail.overallProgress(), 0);
+        QCOMPARE(mgrFail.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("failed"));
+        QCOMPARE(mgrFail.clientStatus().value(QStringLiteral("deployMessage")).toString(), QStringLiteral("Failed before starting."));
+        QVERIFY(updateStageSpy.count() >= 1);
+
+        // Link-local % zone rejection in saveHostSshTarget gives clear rejection
+        QVERIFY(!mgrFail.saveHostSshTarget(QString(), QStringLiteral("192.168.8.10"), QStringLiteral("user@[fe80::1%en0]")));
+        QVERIFY(mgrFail.lastError().contains(QStringLiteral("zone IDs")));
+    }
+
+    void exitZeroWithoutFinalResultFailsAndFinalizesPending()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QDir dir(tmp.path());
+        QVERIFY(createSyntheticWorkspace(dir));
+
+        const QString scriptPath = dir.filePath(QStringLiteral("no-final-result.sh"));
+        QFile script(scriptPath);
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        script.write("#!/bin/sh\n"
+                     "cat >/dev/null || true\n"
+                     "printf '%s\\n' '{\"timestamp_unix\":1,\"phase\":\"deploy-host\",\"target\":\"u1\",\"status\":\"running\",\"progress_pct\":40,\"message\":\"Running\"}'\n"
+                     "exit 0\n");
+        script.close();
+        QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(tmp.path());
+        mgr.setInstallerPathOverride(scriptPath);
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "hosts": [{"uuid": "u1", "name": "pc1", "host_ip": "192.168.8.10", "update_available": true}],
+            "client": {"update_available": true}
+        })"));
+
+        QSignalSpy doneSpy(&mgr, &UpdateManager::updateCompleted);
+        mgr.startUpdate(true, true, {QStringLiteral("u1")}, false);
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 5000);
+        QCOMPARE(doneSpy.at(0).at(0).toBool(), false);
+        QCOMPARE(mgr.lastError(), QStringLiteral("Installer exited without a final result."));
+        QCOMPARE(mgr.currentStage(), QStringLiteral("Update failed"));
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("failed"));
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("failed"));
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("deployMessage")).toString(), QStringLiteral("Failed before starting."));
+    }
+
+    void forceRebuildPassesForceFlagAndPreservesStatusRepoRoot()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QDir dir(tmp.path());
+        QVERIFY(createSyntheticWorkspace(dir));
+
+        const QString argsLog = dir.filePath(QStringLiteral("args.log"));
+        const QString scriptPath = dir.filePath(QStringLiteral("force-check.sh"));
+        QFile script(scriptPath);
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        const QByteArray sh = QByteArrayLiteral("#!/bin/sh\necho \"$@\" >> \"") + argsLog.toUtf8() +
+                              QByteArrayLiteral("\"\ncat >/dev/null || true\n"
+                                                "printf '%s\\n' '{\"type\":\"final_result\",\"result\":{\"ok\":true,\"dry_run\":false,\"summary\":\"Done\",\"host_results\":[],\"client_swap_spawned\":false,\"errors\":[]}}'\n"
+                                                "exit 0\n");
+        script.write(sh);
+        script.close();
+        QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(tmp.path());
+        mgr.setInstallerPathOverride(scriptPath);
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "hosts": [{"uuid": "u1", "name": "pc1", "host_ip": "192.168.8.10", "update_available": false, "target_commit": "abcdef1234567890", "current_commit": "abcdef1234567890"}],
+            "client": {}
+        })"));
+
+        QSignalSpy doneSpy(&mgr, &UpdateManager::updateCompleted);
+        mgr.startUpdate(true, false, {QStringLiteral("u1")}, false, false);
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 5000);
+        mgr.startUpdate(true, false, {QStringLiteral("u1")}, false, true);
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 2, 5000);
+
+        QFile f(argsLog);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QList<QByteArray> lines = f.readAll().trimmed().split('\n');
+        QCOMPARE(lines.size(), 2);
+        QVERIFY(!lines.at(0).contains("--force"));
+        QVERIFY(lines.at(1).contains("--force"));
+    }
+
+    void cancelAndWaitForShutdownSendsSigtermCleanly()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QDir dir(tmp.path());
+        QVERIFY(createSyntheticWorkspace(dir));
+
+        const QString termMarker = dir.filePath(QStringLiteral("saw-sigterm"));
+        const QString scriptPath = dir.filePath(QStringLiteral("shutdown-sigterm.sh"));
+        QFile script(scriptPath);
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        const QByteArray sh = QByteArrayLiteral("#!/bin/sh\n"
+                                                "trap 'touch \"") + termMarker.toUtf8() +
+                              QByteArrayLiteral("\"; exit 0' TERM\n"
+                                                "cat >/dev/null || true\n"
+                                                "printf '%s\\n' '{\"timestamp_unix\":1,\"phase\":\"deploy-host\",\"target\":\"u1\",\"status\":\"running\",\"progress_pct\":20,\"message\":\"Running\"}'\n"
+                                                "sleep 10 &\n"
+                                                "wait $!\n");
+        script.write(sh);
+        script.close();
+        QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(tmp.path());
+        mgr.setInstallerPathOverride(scriptPath);
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "hosts": [{"uuid":"u1","name":"h1","host_ip":"192.168.8.10","update_available":true}],
+            "client": {}
+        })"));
+
+        mgr.startUpdate(true, false, {QStringLiteral("u1")}, false);
+        QTRY_COMPARE_WITH_TIMEOUT(mgr.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(),
+                                  QStringLiteral("running"), 5000);
+        mgr.cancelAndWaitForShutdown();
+        QVERIFY(!mgr.updating());
+        QVERIFY(QFile::exists(termMarker));
+    }
+#endif // Q_OS_UNIX
+
+    void nullTargetCommitLeavesUpdateAvailableUnsetAndHealthIssuesNotOverwritten()
+    {
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        mgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+
+        MockComputerManager cm;
+        QVariantMap pc;
+        pc.insert(QStringLiteral("uuid"), QStringLiteral("11111111-2222-3333-4444-555555555555"));
+        pc.insert(QStringLiteral("name"), QStringLiteral("mini-pc"));
+        pc.insert(QStringLiteral("hostIp"), QStringLiteral("192.168.8.167"));
+        pc.insert(QStringLiteral("online"), true);
+        pc.insert(QStringLiteral("paired"), true);
+        pc.insert(QStringLiteral("currentCommit"), QStringLiteral("abcdef1234567890abcdef1234567890abcdef12"));
+        cm.hosts.append(pc);
+        mgr.setComputerManager(&cm);
+
+        // target_commit: null with update_available: false must leave updateAvailable unset
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": null,
+            "target_client_commit": null,
+            "hosts": [{
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "name": "mini-pc",
+                "host_ip": "192.168.8.167",
+                "reachable": true,
+                "service_active": true,
+                "pq_tls_ok": true,
+                "current_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "target_commit": null,
+                "update_available": false
+            }],
+            "client": {
+                "current_commit": "04c50f7b93c1a7e51b7ff0d6ee1a1919721444b2",
+                "target_commit": null,
+                "update_available": false
+            }
+        })"));
+        QVERIFY(!mgr.hosts().at(0).toMap().contains(QStringLiteral("updateAvailable")));
+        QVERIFY(!mgr.clientStatus().contains(QStringLiteral("updateAvailable")));
+        QVERIFY(!mgr.updateAvailable());
+
+        // Host with matching commit but update_available: true + !pq_tls_ok must NOT be overwritten to false on CM poll
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "hosts": [{
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "name": "mini-pc",
+                "host_ip": "192.168.8.167",
+                "reachable": true,
+                "service_active": false,
+                "pq_tls_ok": false,
+                "current_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "target_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "update_available": true,
+                "error": "PQ TLS check failed"
+            }],
+            "client": {}
+        })"));
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), true);
+        emit cm.computerStateChanged();
+        QCoreApplication::processEvents();
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), true);
+
+        // Unchanged parseStatusReportJson must not emit duplicate hostsChanged / stateChanged
+        QSignalSpy hostsSpy(&mgr, &UpdateManager::hostsChanged);
+        QSignalSpy stateSpy(&mgr, &UpdateManager::stateChanged);
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "hosts": [{
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "name": "mini-pc",
+                "host_ip": "192.168.8.167",
+                "reachable": true,
+                "service_active": false,
+                "pq_tls_ok": false,
+                "current_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "target_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "update_available": true,
+                "error": "PQ TLS check failed"
+            }],
+            "client": {}
+        })"));
+        QCOMPARE(hostsSpy.count(), 0);
+        QCOMPARE(stateSpy.count(), 0);
+    }
+
+    void fleetHostsJsonPrecedenceSortedScanAndLocalBinDiscovery()
+    {
+        QTemporaryDir homeTmp;
+        QVERIFY(homeTmp.isValid());
+        const QDir homeDir(homeTmp.path());
+
+        const QByteArray prevHome = qgetenv("HOME");
+        const bool hadHome = qEnvironmentVariableIsSet("HOME");
+        const QByteArray prevSdsRepo = qgetenv("SDS_REPO_ROOT");
+        const bool hadSdsRepo = qEnvironmentVariableIsSet("SDS_REPO_ROOT");
+        const QByteArray prevSdsBin = qgetenv("SDS_INSTALLER_BIN");
+        const bool hadSdsBin = qEnvironmentVariableIsSet("SDS_INSTALLER_BIN");
+        const QByteArray prevXdg = qgetenv("XDG_CONFIG_HOME");
+        const bool hadXdg = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+
+        auto restoreEnv = qScopeGuard([&]() {
+            if (hadHome) qputenv("HOME", prevHome); else qunsetenv("HOME");
+            if (hadSdsRepo) qputenv("SDS_REPO_ROOT", prevSdsRepo); else qunsetenv("SDS_REPO_ROOT");
+            if (hadSdsBin) qputenv("SDS_INSTALLER_BIN", prevSdsBin); else qunsetenv("SDS_INSTALLER_BIN");
+            if (hadXdg) qputenv("XDG_CONFIG_HOME", prevXdg); else qunsetenv("XDG_CONFIG_HOME");
+        });
+
+        qputenv("HOME", homeTmp.path().toUtf8());
+        qunsetenv("SDS_REPO_ROOT");
+        qunsetenv("SDS_INSTALLER_BIN");
+        qunsetenv("XDG_CONFIG_HOME");
+
+        // Create sorted dev/ checkouts: a-repo and z-repo
+        QVERIFY(homeDir.mkpath(QStringLiteral("dev/a-repo")));
+        QVERIFY(homeDir.mkpath(QStringLiteral("dev/z-repo")));
+        QVERIFY(createSyntheticWorkspace(QDir(homeDir.filePath(QStringLiteral("dev/a-repo")))));
+        QVERIFY(createSyntheticWorkspace(QDir(homeDir.filePath(QStringLiteral("dev/z-repo")))));
+
+        // Create another valid workspace for fleet-hosts.json repo_root and startDir
+        QVERIFY(homeDir.mkpath(QStringLiteral("custom/saved-repo")));
+        QVERIFY(homeDir.mkpath(QStringLiteral("custom/start-repo")));
+        const QString savedRepoPath = homeDir.filePath(QStringLiteral("custom/saved-repo"));
+        const QString startRepoPath = homeDir.filePath(QStringLiteral("custom/start-repo"));
+        QVERIFY(createSyntheticWorkspace(QDir(savedRepoPath)));
+        QVERIFY(createSyntheticWorkspace(QDir(startRepoPath)));
+
+        // Write fleet-hosts.json pointing to saved-repo
+#ifdef Q_OS_DARWIN
+        const QString cfgDirRel = QStringLiteral("Library/Application Support/SecureDesktopStream");
+#else
+        const QString cfgDirRel = QStringLiteral(".config/sds-installer");
+#endif
+        QVERIFY(homeDir.mkpath(cfgDirRel));
+        const QString cfgFile = homeDir.filePath(cfgDirRel + QStringLiteral("/fleet-hosts.json"));
+        {
+            QFile f(cfgFile);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QJsonDocument(QJsonObject{{QStringLiteral("repo_root"), savedRepoPath}}).toJson(QJsonDocument::Compact));
+            f.close();
+        }
+
+        // fleet-hosts.json repo_root wins over startDir
+        QCOMPARE(QFileInfo(UpdateManager::resolveRepoRoot(QString(), startRepoPath)).canonicalFilePath(),
+                 QFileInfo(savedRepoPath).canonicalFilePath());
+
+        // Without fleet-hosts.json, sorted dev scan deterministically picks a-repo before z-repo.
+        QVERIFY(QFile::remove(cfgFile));
+        const QString scanned = UpdateManager::resolveRepoRoot(QString(), homeTmp.path(), false);
+        QCOMPARE(QFileInfo(scanned).canonicalFilePath(),
+                 QFileInfo(homeDir.filePath(QStringLiteral("dev/a-repo"))).canonicalFilePath());
+
+        // ~/.local/bin/sds-installer discovery
+        QVERIFY(homeDir.mkpath(QStringLiteral(".local/bin")));
+#ifdef Q_OS_WIN
+        const QString localBinPath = homeDir.filePath(QStringLiteral(".local/bin/sds-installer.exe"));
+#else
+        const QString localBinPath = homeDir.filePath(QStringLiteral(".local/bin/sds-installer"));
+#endif
+        {
+            QFile bin(localBinPath);
+            QVERIFY(bin.open(QIODevice::WriteOnly));
+            bin.write("#!/bin/sh\nexit 0\n");
+            bin.close();
+            QVERIFY(bin.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        }
+        const QString foundLocalBin = UpdateManager::resolveInstallerInPathDirs(homeTmp.path(), false);
+        QCOMPARE(QFileInfo(foundLocalBin).canonicalFilePath(), QFileInfo(localBinPath).canonicalFilePath());
+        const QString foundBin = UpdateManager::resolveInstallerExecutable(QString(), QString(), true);
+        QVERIFY(!foundBin.isEmpty());
+        QVERIFY(QFileInfo(foundBin).isExecutable());
+    }
+
+    void loadsFleetUpdateDialogQmlCleanly()
+    {
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
+        QVERIFY2(QFile::exists(guiDir + QStringLiteral("/FleetUpdateDialog.qml")), qPrintable(guiDir));
+
+        if (QQuickStyle::name() != QLatin1String("Material")) {
+            QQuickStyle::setStyle(QStringLiteral("Material"));
+        }
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Software) {
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+        }
+
+        static UpdateManager s_QmlUpdateMgr;
+        s_QmlUpdateMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        s_QmlUpdateMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(s_QmlUpdateMgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "target_sunshine_short": "abcdef12",
+            "hosts": [
+                {"uuid": "u1", "name": "pc1", "host_ip": "192.168.8.10", "ssh_target": "pc1", "current_commit": "abcdef1234567890abcdef1234567890abcdef12", "target_commit": "abcdef1234567890abcdef1234567890abcdef12", "update_available": false},
+                {"uuid": "u2", "name": "pc2", "host_ip": "192.168.8.11", "target_commit": null, "update_available": false}
+            ],
+            "client": {"current_commit": "04c50f7b", "target_commit": null, "update_available": false}
+        })"));
+        qmlRegisterSingletonInstance("UpdateManager", 1, 0, "UpdateManager", &s_QmlUpdateMgr);
+
+        QQmlEngine engine;
+        QmlNetworkPolicy::install(engine);
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral(
+            "import QtQuick 2.9\n"
+            "import QtQuick.Window 2.2\n"
+            "Window {\n"
+            "    id: window\n"
+            "    width: 960; height: 800; visible: true\n"
+            "    property Item stackView: Item {}\n"
+            "    readonly property QtObject theme: QtObject {\n"
+            "        readonly property bool isDark: false\n"
+            "        readonly property color bgSurface: \"#ffffff\"\n"
+            "        readonly property color warningText: \"#9a6700\"\n"
+            "        readonly property color textSecondary: \"#59636e\"\n"
+            "        readonly property color infoText: \"#0550ae\"\n"
+            "    }\n"
+            "    property alias fleetDialog: dlg\n"
+            "    FleetUpdateDialog { id: dlg }\n"
+            "}\n"),
+            QUrl::fromLocalFile(guiDir + QStringLiteral("/SdsFleetUpdateDialogProbe.qml")));
+
+        std::unique_ptr<QObject> win(component.create());
+        QVERIFY2(win, qPrintable(component.errorString()));
+        QObject* dlg = win->property("fleetDialog").value<QObject*>();
+        QVERIFY(dlg);
+        QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+        QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
+        QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
     }
 };
 

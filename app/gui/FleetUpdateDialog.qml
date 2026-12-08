@@ -26,6 +26,7 @@ NavigableDialog {
                                          ? Overlay.overlay.height
                                          : (parent && parent.height > 0 ? parent.height : 720)
 
+    readonly property bool isMacOs: Qt.platform.os === "osx"
     property bool showLogs: false
     property bool extraActiveStream: false
     property string editingHostKey: ""
@@ -133,12 +134,19 @@ NavigableDialog {
     closePolicy: UpdateManager.updating ? Popup.NoAutoClose : (Popup.CloseOnEscape | Popup.CloseOnPressOutside)
 
     onOpened: {
-        UpdateManager.checkForUpdates()
-        if (updateAllBtn.enabled) {
-            updateAllBtn.forceActiveFocus(Qt.TabFocus)
-        } else {
-            cancelOrCloseBtn.forceActiveFocus(Qt.TabFocus)
+        if (!UpdateManager.updating && !UpdateManager.checking) {
+            UpdateManager.checkForUpdates()
         }
+        Qt.callLater(function() {
+            if (!dialog.opened) {
+                return
+            }
+            if (updateAllBtn.enabled) {
+                updateAllBtn.forceActiveFocus(Qt.TabFocus)
+            } else if (cancelOrCloseBtn.enabled) {
+                cancelOrCloseBtn.forceActiveFocus(Qt.TabFocus)
+            }
+        })
     }
 
     onClosed: {
@@ -415,15 +423,24 @@ NavigableDialog {
                                 }
 
                                 Label {
+                                    readonly property bool hasTargetAndCurrent: !!(modelData.targetCommit && modelData.targetCommit.length > 0 &&
+                                                                                   modelData.currentCommit && modelData.currentCommit.length > 0)
+                                    readonly property bool hasHostError: !!(modelData.error && modelData.error.length > 0)
+                                    readonly property bool isUpToDate: modelData.updateAvailable === false && hasTargetAndCurrent && !hasHostError
+                                    readonly property bool isOffline: !modelData.online && !modelData.reachable
                                     text: modelData.updateAvailable === true
                                           ? qsTr("Update available")
-                                          : (modelData.updateAvailable === false
+                                          : (isUpToDate
                                              ? qsTr("Up to date")
-                                             : (UpdateManager.checking ? qsTr("Checking...") : qsTr("Unknown")))
+                                             : (UpdateManager.checking
+                                                ? qsTr("Checking...")
+                                                : (hasHostError
+                                                   ? qsTr("Error")
+                                                   : (isOffline ? qsTr("Offline") : qsTr("Unknown")))))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 11
                                     font.bold: true
-                                    color: modelData.updateAvailable === false
+                                    color: isUpToDate
                                            ? dialog.successColor
                                            : (modelData.updateAvailable === true ? dialog.accentColor : dialog.textMuted)
                                     horizontalAlignment: Text.AlignRight
@@ -438,16 +455,22 @@ NavigableDialog {
 
                                 Label {
                                     readonly property bool hasSshTarget: !!(modelData.sshTarget && modelData.sshTarget.length > 0)
+                                    readonly property bool sshAutoMatchFailed: !hasSshTarget &&
+                                                                               UpdateManager.installerAvailable &&
+                                                                               !UpdateManager.checking &&
+                                                                               modelData.statusChecked === true
                                     visible: !hostCard.editingSsh || UpdateManager.updating
                                     text: hasSshTarget
                                           ? qsTr("SSH: %1").arg(modelData.sshTarget)
-                                          : (UpdateManager.checking ? qsTr("SSH: checking...") : qsTr("SSH: (auto-match failed)"))
+                                          : (UpdateManager.checking
+                                             ? qsTr("SSH: checking...")
+                                             : (!UpdateManager.installerAvailable
+                                                ? qsTr("SSH: installer unavailable")
+                                                : (sshAutoMatchFailed ? qsTr("SSH: (auto-match failed)") : qsTr("SSH: not checked"))))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 12
                                     font.family: dialog.monoFontFamily
-                                    color: hasSshTarget
-                                           ? dialog.textMuted
-                                           : (UpdateManager.checking ? dialog.textMuted : dialog.dangerColor)
+                                    color: sshAutoMatchFailed ? dialog.dangerColor : dialog.textMuted
                                     elide: Text.ElideRight
                                     Layout.minimumWidth: 0
                                     Layout.maximumWidth: 260
@@ -475,9 +498,10 @@ NavigableDialog {
                                         verticalAlignment: Text.AlignVCenter
                                     }
                                     onClicked: {
-                                        dialog.editingSshDraft = modelData.sshTarget || ""
+                                        var initial = modelData.sshTarget || ""
+                                        dialog.editingSshDraft = initial
+                                        sshInput.text = initial
                                         dialog.editingHostKey = hostCard.hostKey
-                                        sshInput.text = dialog.editingSshDraft
                                         sshInput.forceActiveFocus()
                                     }
                                 }
@@ -496,13 +520,14 @@ NavigableDialog {
                                     Component.onCompleted: {
                                         if (hostCard.editingSsh) {
                                             text = dialog.editingSshDraft
+                                            cursorPosition = text.length
                                             forceActiveFocus()
                                         }
                                     }
                                     onTextEdited: dialog.editingSshDraft = text
                                     Keys.onReturnPressed: if (saveSshBtn.enabled) saveSshBtn.clicked()
                                     Keys.onEnterPressed: if (saveSshBtn.enabled) saveSshBtn.clicked()
-                                    Keys.onEscapePressed: function(event) {
+                                    Keys.onEscapePressed: {
                                         event.accepted = true
                                         cancelSshBtn.clicked()
                                     }
@@ -539,6 +564,7 @@ NavigableDialog {
                                     onClicked: {
                                         dialog.editingHostKey = ""
                                         dialog.editingSshDraft = ""
+                                        sshInput.text = ""
                                     }
                                 }
 
@@ -588,6 +614,7 @@ NavigableDialog {
                 }
 
                 Label {
+                    visible: dialog.isMacOs
                     text: qsTr("Local Mac Client")
                     textFormat: Text.PlainText
                     font.bold: true
@@ -600,6 +627,7 @@ NavigableDialog {
                     id: clientCard
                     readonly property string clientDeployStatus: UpdateManager.clientStatus.deployStatus || ""
 
+                    visible: dialog.isMacOs
                     Layout.fillWidth: true
                     implicitHeight: clientInner.implicitHeight + 14
                     radius: 8
@@ -625,8 +653,8 @@ NavigableDialog {
 
                             CheckBox {
                                 id: includeClientBox
-                                checked: true
-                                enabled: !UpdateManager.updating
+                                checked: dialog.isMacOs
+                                enabled: dialog.isMacOs && !UpdateManager.updating
                                 padding: 0
                                 topPadding: 0
                                 bottomPadding: 0
@@ -708,15 +736,21 @@ NavigableDialog {
                             }
 
                             Label {
+                                readonly property bool hasTargetAndCurrent: !!(UpdateManager.clientStatus.targetCommit && UpdateManager.clientStatus.targetCommit.length > 0 &&
+                                                                               UpdateManager.clientStatus.currentCommit && UpdateManager.clientStatus.currentCommit.length > 0)
+                                readonly property bool hasClientError: !!(UpdateManager.clientStatus.error && UpdateManager.clientStatus.error.length > 0)
+                                readonly property bool isUpToDate: UpdateManager.clientStatus.updateAvailable === false && hasTargetAndCurrent && !hasClientError
                                 text: UpdateManager.clientStatus.updateAvailable === true
                                       ? qsTr("Update available")
-                                      : (UpdateManager.clientStatus.updateAvailable === false
+                                      : (isUpToDate
                                          ? qsTr("Up to date")
-                                         : (UpdateManager.checking ? qsTr("Checking...") : qsTr("Unknown")))
+                                         : (UpdateManager.checking
+                                            ? qsTr("Checking...")
+                                            : (hasClientError ? qsTr("Error") : qsTr("Unknown"))))
                                 textFormat: Text.PlainText
                                 font.pixelSize: 11
                                 font.bold: true
-                                color: UpdateManager.clientStatus.updateAvailable === false
+                                color: isUpToDate
                                        ? dialog.successColor
                                        : (UpdateManager.clientStatus.updateAvailable === true ? dialog.accentColor : dialog.textMuted)
                                 horizontalAlignment: Text.AlignRight
@@ -1049,7 +1083,7 @@ NavigableDialog {
                      !UpdateManager.updating &&
                      !UpdateManager.savingHost &&
                      UpdateManager.installerAvailable &&
-                     (dialog.selectedHostKeysList().length > 0 || includeClientBox.checked)
+                     (dialog.selectedHostKeysList().length > 0 || (dialog.isMacOs && includeClientBox.checked))
             Keys.onReturnPressed: if (enabled) clicked()
             Keys.onEnterPressed: if (enabled) clicked()
             Keys.onRightPressed: nextItemInFocusChain(true).forceActiveFocus(Qt.TabFocus)
@@ -1079,9 +1113,10 @@ NavigableDialog {
                 dialog.editingSshDraft = ""
                 var selectedHosts = dialog.selectedHostKeysList()
                 UpdateManager.startUpdate(selectedHosts.length > 0,
-                                          includeClientBox.checked,
+                                          dialog.isMacOs && includeClientBox.checked,
                                           selectedHosts,
-                                          runHostTestsBox.checked)
+                                          runHostTestsBox.checked,
+                                          !UpdateManager.updateAvailable)
             }
         }
     }

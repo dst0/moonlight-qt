@@ -109,6 +109,12 @@ ApplicationWindow {
         }
     }
 
+    function handleRestartingForClientUpdate() {
+        forceCloseConfirmed = true
+        StreamSessionManager.stopAllStreams()
+        Qt.quit()
+    }
+
     Component.onCompleted: {
         applyToolTipStyle(ToolTip.toolTip)
 
@@ -139,7 +145,8 @@ ApplicationWindow {
         if (isGuiLaunch) {
             StreamSessionManager.setComputerManager(ComputerManager)
             UpdateManager.setComputerManager(ComputerManager)
-            if (isGuiLaunch && UpdateManager.installerAvailable) {
+            UpdateManager.restartingForClientUpdate.connect(window.handleRestartingForClientUpdate)
+            if (UpdateManager.installerAvailable) {
                 startupUpdateCheckTimer.start()
             }
 
@@ -151,6 +158,12 @@ ApplicationWindow {
             SystemProperties.hasHardwareAccelerationChanged.connect(hasHardwareAccelerationChanged)
             SystemProperties.unmappedGamepadsChanged.connect(hasUnmappedGamepadsChanged)
             SystemProperties.startAsyncLoad()
+        }
+    }
+
+    Component.onDestruction: {
+        if (isGuiLaunch) {
+            UpdateManager.restartingForClientUpdate.disconnect(window.handleRestartingForClientUpdate)
         }
     }
 
@@ -203,7 +216,13 @@ ApplicationWindow {
         anchors.fill: parent
         focus: true
 
-        Component.onCompleted: {
+        function handleRestartingForClientUpdate() {
+        forceCloseConfirmed = true
+        StreamSessionManager.stopAllStreams()
+        Qt.quit()
+    }
+
+    Component.onCompleted: {
             // Perform our early initialization before constructing
             // the initial view and pushing it to the StackView
             doEarlyInit()
@@ -545,7 +564,11 @@ ApplicationWindow {
 
                 iconSource: "qrc:/res/updates.svg"
 
-                onClicked: fleetUpdateDialog.open()
+                onClicked: {
+                    if (isGuiLaunch && fleetUpdateDialogLoader.item) {
+                        fleetUpdateDialogLoader.item.open()
+                    }
+                }
 
                 Keys.onDownPressed: {
                     stackView.currentItem.forceActiveFocus(Qt.TabFocus)
@@ -554,12 +577,12 @@ ApplicationWindow {
                 ToolTip.delay: 1000
                 ToolTip.timeout: 3000
                 ToolTip.visible: hovered
-                ToolTip.text: UpdateManager.updateAvailable
+                ToolTip.text: (isGuiLaunch && UpdateManager.updateAvailable)
                               ? qsTr("Updates available (Hosts / Client)")
                               : qsTr("Fleet Updates")
 
                 Rectangle {
-                    visible: UpdateManager.updateAvailable && !UpdateManager.updating
+                    visible: isGuiLaunch && UpdateManager.updateAvailable && !UpdateManager.updating
                     width: 8
                     height: 8
                     radius: 4
@@ -600,20 +623,14 @@ ApplicationWindow {
         id: startupUpdateCheckTimer
         interval: 900
         repeat: false
-        onTriggered: UpdateManager.checkForUpdates()
+        onTriggered: if (isGuiLaunch) UpdateManager.checkForUpdates()
     }
 
-    FleetUpdateDialog {
-        id: fleetUpdateDialog
-        extraActiveStream: StreamSessionManager.activeStreamCount > 0
-    }
-
-    Connections {
-        target: UpdateManager
-        function onRestartingForClientUpdate() {
-            forceCloseConfirmed = true
-            StreamSessionManager.stopAllStreams()
-            Qt.quit()
+    Loader {
+        id: fleetUpdateDialogLoader
+        active: isGuiLaunch
+        sourceComponent: FleetUpdateDialog {
+            extraActiveStream: StreamSessionManager.activeStreamCount > 0
         }
     }
 
@@ -651,7 +668,7 @@ ApplicationWindow {
         helpUrl: "https://github.com/moonlight-stream/moonlight-docs/wiki/Gamepad-Mapping"
     }
 
-    onClosing: function(close) {
+    onClosing: {
         if (isGuiLaunch && !forceCloseConfirmed &&
                 (UpdateManager.updating || StreamSessionManager.activeStreamCount > 0)) {
             close.accepted = false
@@ -696,8 +713,8 @@ ApplicationWindow {
         // For keyboard/gamepad navigation
         onAccepted: {
             forceCloseConfirmed = true
-            if (UpdateManager.updating) {
-                UpdateManager.cancelUpdate()
+            if (isGuiLaunch && UpdateManager.updating) {
+                UpdateManager.cancelAndWaitForShutdown()
             }
             StreamSessionManager.stopAllStreams()
             Qt.quit()
@@ -712,7 +729,9 @@ ApplicationWindow {
               : qsTr("A fleet update is currently in progress. Closing Moonlight will cancel the update. Quit anyway?")
         onAccepted: {
             forceCloseConfirmed = true
-            UpdateManager.cancelUpdate()
+            if (isGuiLaunch && UpdateManager.updating) {
+                UpdateManager.cancelAndWaitForShutdown()
+            }
             StreamSessionManager.stopAllStreams()
             Qt.quit()
         }
