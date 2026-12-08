@@ -440,6 +440,7 @@ void UpdateManager::setRepoRootOverride(const QString& path)
     m_RepoRoot.clear();
     m_RepoRootResolved = false;
     m_PassRepoRoot = false;
+    m_RepoRootFromStatus = false;
     m_ToolchainResolved = false;
     refreshToolchainPaths();
     emit stateChanged();
@@ -451,12 +452,14 @@ void UpdateManager::setActiveStreamOverrideForTest(int count)
     emit stateChanged();
 }
 
-void UpdateManager::ensureToolchainPathsResolved(bool refreshInstaller) const
+void UpdateManager::ensureToolchainPathsResolved(bool refreshInstaller,
+                                                 bool refreshConfigRepo) const
 {
     if (m_RepoRootResolved && !m_RepoRoot.isEmpty() && !QFileInfo::exists(m_RepoRoot)) {
         m_RepoRoot.clear();
         m_RepoRootResolved = false;
         m_PassRepoRoot = false;
+        m_RepoRootFromStatus = false;
         m_ToolchainResolved = false;
     }
 
@@ -464,6 +467,7 @@ void UpdateManager::ensureToolchainPathsResolved(bool refreshInstaller) const
         bool validated = false;
         m_RepoRoot = resolveRepoRootInternal(m_RepoRootOverride, QString(), false, true, &validated);
         m_PassRepoRoot = validated;
+        m_RepoRootFromStatus = false;
         m_InstallerPath = resolveInstallerExecutable(m_InstallerOverride, m_RepoRoot);
         if (m_InstallerPath.isEmpty() && m_RepoRoot.isEmpty() && m_RepoRootOverride.trimmed().isEmpty()) {
             m_RepoRoot = resolveRepoRootInternal(QString(), QString(), true, true, &validated);
@@ -475,15 +479,37 @@ void UpdateManager::ensureToolchainPathsResolved(bool refreshInstaller) const
         return;
     }
 
+    if ((refreshInstaller || refreshConfigRepo) && m_RepoRootOverride.trimmed().isEmpty()) {
+        if (allowEnvOverrides()) {
+            const QString envRoot = qEnvironmentVariable("SDS_REPO_ROOT").trimmed();
+            if (!envRoot.isEmpty()) {
+                const QString found = climbToWorkspaceRoot(envRoot);
+                if (!found.isEmpty()) {
+                    m_RepoRoot = found;
+                    m_PassRepoRoot = true;
+                    m_RepoRootFromStatus = false;
+                }
+            }
+        }
+        if (refreshConfigRepo || !m_RepoRootFromStatus) {
+            const QString savedRoot = readRepoRootFromFleetHosts(trustedUserHomePath());
+            if (!savedRoot.isEmpty()) {
+                m_RepoRoot = savedRoot;
+                m_PassRepoRoot = true;
+                m_RepoRootFromStatus = false;
+            }
+        }
+    }
+
     if (!m_ToolchainResolved || refreshInstaller) {
         m_InstallerPath = resolveInstallerExecutable(m_InstallerOverride, m_RepoRoot);
         m_ToolchainResolved = true;
     }
 }
 
-void UpdateManager::refreshToolchainPaths()
+void UpdateManager::refreshToolchainPaths(bool refreshConfigRepo)
 {
-    ensureToolchainPathsResolved(true);
+    ensureToolchainPathsResolved(true, refreshConfigRepo);
 }
 
 QString UpdateManager::resolveRepoRoot(const QString& overrideRoot,
@@ -1222,7 +1248,7 @@ void UpdateManager::checkForUpdates()
         return;
     }
 
-    refreshToolchainPaths();
+    refreshToolchainPaths(true);
     refreshKnownHostsFromComputerManager();
 
     if (m_InstallerPath.isEmpty()) {
@@ -1441,16 +1467,18 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
 
     const QJsonObject root = doc.object();
     const QString reportedRepo = readJsonString(root, "repo_root");
-    if (!reportedRepo.isEmpty()) {
+    if (!reportedRepo.isEmpty() && m_RepoRootOverride.trimmed().isEmpty()) {
         const QString validated = climbToWorkspaceRoot(reportedRepo);
         if (!validated.isEmpty()) {
             m_RepoRoot = validated;
             m_PassRepoRoot = true;
             m_RepoRootResolved = true;
+            m_RepoRootFromStatus = true;
         } else if (m_RepoRoot.isEmpty()) {
             m_RepoRoot = reportedRepo;
             m_PassRepoRoot = false;
             m_RepoRootResolved = true;
+            m_RepoRootFromStatus = true;
         }
     }
     m_BuildHostSsh = readJsonString(root, "build_host_ssh");
@@ -2064,11 +2092,31 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
 
             const QString clientDeployStatus = m_ClientStatus.value(QStringLiteral("deployStatus")).toString();
             const QString clientErr = m_ClientStatus.value(QStringLiteral("error")).toString();
+            bool clientErrorMentioned = !clientErr.isEmpty() ||
+                                        clientDeployStatus == QStringLiteral("error");
+            if (!clientErrorMentioned) {
+                for (const QString& e : std::as_const(errList)) {
+                    if (e.contains(QStringLiteral("client"), Qt::CaseInsensitive) ||
+                        e.contains(QStringLiteral("swap"), Qt::CaseInsensitive) ||
+                        e.contains(QStringLiteral("Moonlight"), Qt::CaseInsensitive)) {
+                        clientErrorMentioned = true;
+                        break;
+                    }
+                }
+            }
+            const bool clientInProgress =
+                clientDeployStatus == QStringLiteral("pending") ||
+                clientDeployStatus == QStringLiteral("running") ||
+                clientDeployStatus == QStringLiteral("info");
+            const bool clientBuiltButFailed =
+                clientDeployStatus == QStringLiteral("ok") &&
+                !clientSwapSpawned &&
+                clientErrorMentioned;
             const bool clientHadActivity = m_UpdateRequestedClient ||
                                            !clientDeployStatus.isEmpty() ||
                                            !clientErr.isEmpty();
             if (clientHadActivity &&
-                (!clientSwapSpawned || !clientErr.isEmpty() || clientDeployStatus == QStringLiteral("error"))) {
+                (clientInProgress || clientErrorMentioned || clientBuiltButFailed)) {
                 m_ClientStatus.insert(QStringLiteral("deployStatus"), QStringLiteral("failed"));
                 if (m_ClientStatus.value(QStringLiteral("deployMessage")).toString() == tr("Queued...")) {
                     m_ClientStatus.insert(QStringLiteral("deployMessage"), tr("Failed before starting."));

@@ -216,13 +216,7 @@ ApplicationWindow {
         anchors.fill: parent
         focus: true
 
-        function handleRestartingForClientUpdate() {
-        forceCloseConfirmed = true
-        StreamSessionManager.stopAllStreams()
-        Qt.quit()
-    }
-
-    Component.onCompleted: {
+        Component.onCompleted: {
             // Perform our early initialization before constructing
             // the initial view and pushing it to the StackView
             doEarlyInit()
