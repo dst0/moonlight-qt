@@ -1018,6 +1018,13 @@ private slots:
         QVERIFY(pcQml.contains(QStringLiteral("secondaryActionText: (yuv444CodecConflict && yuv444RendererConflict)")));
         // PcView Vulkan host encoder packed-4:4:4 warning must be gated on VM_YUV444 (not HDR+4:4:4)
         QVERIFY(pcQml.contains(QStringLiteral("(pcSettingsDialog.effectiveVideoMode === StreamingPreferences.VM_YUV444 &&")));
+        // PcView pcHostResolutionComboBox uses a declarative array model and must not call buildModel()
+        const qsizetype pcHostResStart = pcQml.indexOf(QStringLiteral("id: pcHostResolutionComboBox"));
+        QVERIFY(pcHostResStart >= 0);
+        const qsizetype pcHostResEnd = pcQml.indexOf(QStringLiteral("onActivated:"), pcHostResStart);
+        QVERIFY(pcHostResEnd > pcHostResStart);
+        const QString pcHostResSection = pcQml.mid(pcHostResStart, pcHostResEnd - pcHostResStart);
+        QVERIFY(!pcHostResSection.contains(QStringLiteral("buildModel(")));
     }
 };
 

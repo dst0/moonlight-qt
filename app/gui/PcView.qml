@@ -2025,10 +2025,7 @@ CenteredGridView {
                             }
                             Component.onCompleted: syncIndex()
                             onDialogOpenGenChanged: syncIndex()
-                            onCurrentOverrideValChanged: {
-                                model = buildModel()
-                                syncIndex()
-                            }
+                            onCurrentOverrideValChanged: syncIndex()
                             onModelChanged: syncIndex()
                             onActivated: function(idx) {
                                 var targetIdx = (idx !== undefined) ? idx : currentIndex
