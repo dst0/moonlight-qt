@@ -802,6 +802,29 @@ private slots:
         QVERIFY(prefs->clearHostOverrides(fp2));
         QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("videoMode")), 0);
         QVERIFY(!prefs->hasAnyPerPcLossyOverride());
+
+        // 4. Toggling global VideoMode to/from VM_LOSSLESS emits perPcOverridesChanged and
+        //    recomputes hasAnyPerPcLossyOverride() when a PC only overrides codec/decoder/renderer
+        const QString fpCodecOnly = QStringLiteral("fp_codec_only");
+        prefs->setVideoMode(StreamingPreferences::VM_STANDARD);
+        prefs->setVideoCodecOverride(fpCodecOnly, StreamingPreferences::VCC_FORCE_HEVC);
+        QVERIFY(prefs->hasAnyPerPcLossyOverride());
+
+        QSignalSpy losslessFlipSpy(prefs, &StreamingPreferences::perPcOverridesChanged);
+        const int revBeforeLosslessFlip = prefs->perPcOverridesRevision();
+        prefs->setVideoMode(StreamingPreferences::VM_LOSSLESS);
+        QCOMPARE(losslessFlipSpy.count(), 1);
+        QVERIFY(prefs->perPcOverridesRevision() > revBeforeLosslessFlip);
+        QVERIFY(!prefs->hasAnyPerPcLossyOverride());
+
+        const int revBeforeStandardFlip = prefs->perPcOverridesRevision();
+        prefs->setVideoMode(StreamingPreferences::VM_STANDARD);
+        QCOMPARE(losslessFlipSpy.count(), 2);
+        QVERIFY(prefs->perPcOverridesRevision() > revBeforeStandardFlip);
+        QVERIFY(prefs->hasAnyPerPcLossyOverride());
+
+        QVERIFY(prefs->clearHostOverrides(fpCodecOnly));
+        QVERIFY(!prefs->hasAnyPerPcLossyOverride());
     }
 
 private:

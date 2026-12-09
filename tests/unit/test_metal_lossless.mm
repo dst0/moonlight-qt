@@ -1297,6 +1297,36 @@ private slots:
             }
         }
     }
+
+    void concurrentStopWaitingAndSetStreamSizeNeverDeadlocksOrFaults()
+    {
+        const int w1 = 128, h1 = 96;
+        const int w2 = 320, h2 = 180;
+
+        std::vector<std::uint8_t> a0 = makeRichDesktopBgra(w1, h1, 31);
+        std::vector<std::uint8_t> a1 = a0;
+        a1[0] ^= 0x5Au;
+        std::vector<std::uint8_t> b0 = makeRichDesktopBgra(w2, h2, 73);
+        std::vector<std::uint8_t> b1 = b0;
+        b1[0] ^= 0xA5u;
+
+        sds::lossless::cpu_encoder_t enc1(1);
+        std::vector<std::uint8_t> key1, delta1;
+        QVERIFY(enc1.encode_frame(a0.data(), w1 * 4, w1, h1, 1, 1000,
+                                  sds::lossless::hash_algo_e::crc32c, true, key1));
+        QVERIFY(enc1.encode_frame(a1.data(), w1 * 4, w1, h1, 2, 2000,
+                                  sds::lossless::hash_algo_e::crc32c, false, delta1));
+
+        sds::lossless::cpu_encoder_t enc2(1);
+        std::vector<std::uint8_t> key2, delta2;
+        QVERIFY(enc2.encode_frame(b0.data(), w2 * 4, w2, h2, 3, 3000,
+                                  sds::lossless::hash_algo_e::crc32c, true, key2));
+        QVERIFY(enc2.encode_frame(b1.data(), w2 * 4, w2, h2, 4, 4000,
+                                  sds::lossless::hash_algo_e::crc32c, false, delta2));
+
+        QVERIFY(LosslessMetalRenderer::runHeadlessConcurrentStopAndResizeSelfTest(
+            w1, h1, w2, h2, key1, delta1, key2, delta2));
+    }
 };
 
 int runMetalLosslessTests(int argc, char** argv)

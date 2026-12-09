@@ -12,6 +12,8 @@
 
 #include <QtDebug>
 
+#include <utility>
+
 #define SER_STREAMSETTINGS "streamsettings"
 #define SER_WIDTH "width"
 #define SER_HEIGHT "height"
@@ -1139,9 +1141,13 @@ void StreamingPreferences::setVideoMode(VideoMode mode)
         break;
     }
 
+    const bool prevLossless = enableLosslessMode;
     setBoolAndNotify(enableLosslessMode, lossless, [this]() { emit enableLosslessModeChanged(); });
     setBoolAndNotify(enableHdr, hdr, [this]() { emit enableHdrChanged(); });
     setBoolAndNotify(enableYUV444, yuv444, [this]() { emit enableYUV444Changed(); });
+    if (enableLosslessMode != prevLossless) {
+        notifyPerPcOverridesChanged();
+    }
 
     if (hdr && videoCodecConfig == VCC_FORCE_H264) {
         videoCodecConfig = VCC_AUTO;

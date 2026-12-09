@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -180,6 +181,7 @@ struct LosslessMetalRenderer::Impl
     dispatch_semaphore_t inflightSem = nullptr;
     std::size_t ringIdx = 0;
     id<MTLCommandBuffer> lastCmd = nil;
+    std::mutex decodeMutex;
 
     id<MTLTexture> overlayTex[Overlay::OverlayMax] {};
     SDL_Rect overlayRect[Overlay::OverlayMax] {};
@@ -932,11 +934,16 @@ std::uint32_t LosslessMetalRenderer::takeAsyncFaults()
 void LosslessMetalRenderer::setStreamSize(int width, int height)
 {
     if (m_Impl) {
+        std::lock_guard<std::mutex> decodeLock(m_Impl->decodeMutex);
         m_Impl->drainInFlight();
         m_Impl->expectedWidth = width;
         m_Impl->expectedHeight = height;
         m_Impl->hasPrev = false;
         m_Impl->crcStateValid = false;
+        m_StreamWidth.store(width, std::memory_order_release);
+        m_StreamHeight.store(height, std::memory_order_release);
+        m_CpuDecoder.set_expected_size(width, height);
+        return;
     }
     m_StreamWidth.store(width, std::memory_order_release);
     m_StreamHeight.store(height, std::memory_order_release);
@@ -981,7 +988,12 @@ bool LosslessMetalRenderer::presentPacket(const std::uint8_t* packet,
                                           std::uint64_t& outDecodeUs,
                                           std::uint64_t& outHashUs)
 {
-    if (!m_Impl ||
+    if (!m_Impl) {
+        outHashOk = false;
+        return false;
+    }
+    std::lock_guard<std::mutex> decodeLock(m_Impl->decodeMutex);
+    if (m_Impl->stopFlag.load(std::memory_order_acquire) ||
         !matchesStreamSize(hdr,
                            m_StreamWidth.load(std::memory_order_acquire),
                            m_StreamHeight.load(std::memory_order_acquire))) {
@@ -1225,6 +1237,7 @@ void LosslessMetalRenderer::stopWaiting()
         m_RenderThread.join();
     }
     if (m_Impl) {
+        std::lock_guard<std::mutex> decodeLock(m_Impl->decodeMutex);
         m_Impl->drainInFlight();
     }
     {
@@ -1449,6 +1462,75 @@ bool LosslessMetalRenderer::runHeadlessDynamicResizeSelfTest(int initialWidth,
     }
     for (int i = 0; i < Impl::kInFlight; ++i) {
         out.maxRingPacketBytes = std::max(out.maxRingPacketBytes, r.m_Impl->ring[i].capPacketBytes);
+    }
+    return true;
+}
+
+bool LosslessMetalRenderer::runHeadlessConcurrentStopAndResizeSelfTest(int w1,
+                                                                       int h1,
+                                                                       int w2,
+                                                                       int h2,
+                                                                       const std::vector<std::uint8_t>& key1,
+                                                                       const std::vector<std::uint8_t>& delta1,
+                                                                       const std::vector<std::uint8_t>& key2,
+                                                                       const std::vector<std::uint8_t>& delta2)
+{
+    sds::lossless::frame_header_t hdrKey1 {}, hdrDelta1 {}, hdrKey2 {}, hdrDelta2 {};
+    if (!sds::lossless::parse_frame_header(key1.data(), key1.size(), hdrKey1) ||
+        !sds::lossless::parse_frame_header(delta1.data(), delta1.size(), hdrDelta1) ||
+        !sds::lossless::parse_frame_header(key2.data(), key2.size(), hdrKey2) ||
+        !sds::lossless::parse_frame_header(delta2.data(), delta2.size(), hdrDelta2)) {
+        return false;
+    }
+
+    for (int iter = 0; iter < 24; ++iter) {
+        LosslessMetalRenderer r;
+        r.m_StreamWidth.store(w1, std::memory_order_release);
+        r.m_StreamHeight.store(h1, std::memory_order_release);
+        r.m_CpuDecoder.set_expected_size(w1, h1);
+        r.m_Impl = new Impl();
+        r.m_Impl->owner = &r;
+        r.m_Impl->expectedWidth = w1;
+        r.m_Impl->expectedHeight = h1;
+        if (!r.m_Impl->init(true, nullptr, false)) {
+            return false;
+        }
+        r.m_GpuPipelineReady = true;
+
+        const bool useGpu = (iter % 2) == 0;
+        std::atomic_bool workerStarted {false};
+        std::atomic_bool stopRequested {false};
+
+        std::thread decodeThread([&]() {
+            workerStarted.store(true, std::memory_order_release);
+            for (int step = 0; step < 32 && !stopRequested.load(std::memory_order_acquire); ++step) {
+                bool hashOk = false;
+                std::uint64_t decodeUs = 0;
+                std::uint64_t hashUs = 0;
+                const bool alternateGpu = useGpu ? ((step % 5) != 4) : ((step % 5) == 4);
+                if ((step % 2) == 0) {
+                    r.setStreamSize(w1, h1);
+                    r.presentPacket(key1.data(), key1.size(), hdrKey1, alternateGpu, true, hashOk, decodeUs, hashUs);
+                    r.presentPacket(delta1.data(), delta1.size(), hdrDelta1, alternateGpu, true, hashOk, decodeUs, hashUs);
+                } else {
+                    r.setStreamSize(w2, h2);
+                    r.presentPacket(key2.data(), key2.size(), hdrKey2, alternateGpu, true, hashOk, decodeUs, hashUs);
+                    r.presentPacket(delta2.data(), delta2.size(), hdrDelta2, alternateGpu, true, hashOk, decodeUs, hashUs);
+                }
+            }
+        });
+
+        while (!workerStarted.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1 + (iter % 4)));
+        r.stopWaiting();
+        stopRequested.store(true, std::memory_order_release);
+        decodeThread.join();
+
+        if (r.takeAsyncFaults() != 0u || r.m_RejectedPublishes.load(std::memory_order_relaxed) != 0u) {
+            return false;
+        }
     }
     return true;
 }

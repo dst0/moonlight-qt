@@ -433,13 +433,13 @@ void LosslessVideoDecoder::applyCursorOnMainThread(SdlInputHandler* input)
     }
 
     sds::lossless::cursor_view_t view;
-    view.window_w = m_Params.width;
-    view.window_h = m_Params.height;
+    view.stream_w = std::max(1, m_StreamWidth.load(std::memory_order_acquire));
+    view.stream_h = std::max(1, m_StreamHeight.load(std::memory_order_acquire));
+    view.window_w = view.stream_w;
+    view.window_h = view.stream_h;
     if (m_Params.window) {
         SDL_GetWindowSize(m_Params.window, &view.window_w, &view.window_h);
     }
-    view.stream_w = std::max(1, m_StreamWidth.load(std::memory_order_acquire));
-    view.stream_h = std::max(1, m_StreamHeight.load(std::memory_order_acquire));
     SDL_Rect src {0, 0, view.stream_w, view.stream_h};
     SDL_Rect dst {0, 0, std::max(1, view.window_w), std::max(1, view.window_h)};
     StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
@@ -480,8 +480,8 @@ int LosslessVideoDecoder::decodeThreadProc(void* context)
 void LosslessVideoDecoder::runDecodeLoop()
 {
     const bool verifyHash = (m_Params.losslessHashMode != StreamingPreferences::LHM_OFF);
-    const int initialNegotiatedW = m_Params.width;
-    const int initialNegotiatedH = m_Params.height;
+    const int initialNegotiatedW = m_StreamWidth.load(std::memory_order_acquire);
+    const int initialNegotiatedH = m_StreamHeight.load(std::memory_order_acquire);
 
     auto pushRenderEvent = [this]() {
         if (!m_RenderPending.exchange(true, std::memory_order_acq_rel)) {
@@ -526,13 +526,15 @@ void LosslessVideoDecoder::runDecodeLoop()
         if (!m_Client || !m_Client->persistentSizeMismatch(kSizeMismatchGraceMs, &w, &h)) {
             return false;
         }
+        const int activeW = m_StreamWidth.load(std::memory_order_acquire);
+        const int activeH = m_StreamHeight.load(std::memory_order_acquire);
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "LosslessVideoDecoder: host keeps sending %dx%d frames, negotiated %dx%d",
-                     w, h, m_Params.width, m_Params.height);
+                     w, h, activeW, activeH);
         if (Session* s = Session::get()) {
             s->terminateWithError(QObject::tr("The host sent %1x%2 lossless video, but this stream was set up for %3x%4. "
                                               "Enable \"Host resolution matching\" for this PC or choose the host's resolution.")
-                                      .arg(w).arg(h).arg(m_Params.width).arg(m_Params.height));
+                                      .arg(w).arg(h).arg(activeW).arg(activeH));
         }
         return true;
     };
@@ -623,8 +625,6 @@ void LosslessVideoDecoder::runDecodeLoop()
                         "LosslessVideoDecoder: adapting stream resolution from %dx%d to %dx%d on keyframe #%llu",
                         curW, curH, pktW, pktH,
                         static_cast<unsigned long long>(pkt.header.frame_id));
-            m_Params.width = pktW;
-            m_Params.height = pktH;
             m_StreamWidth.store(pktW, std::memory_order_release);
             m_StreamHeight.store(pktH, std::memory_order_release);
             if (m_Renderer) {

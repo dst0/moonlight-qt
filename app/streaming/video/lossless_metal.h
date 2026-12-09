@@ -87,6 +87,15 @@ public:
                                                  const std::vector<const std::vector<std::uint8_t>*>& postResizePackets,
                                                  HeadlessPresentResult& out);
 
+    static bool runHeadlessConcurrentStopAndResizeSelfTest(int w1,
+                                                           int h1,
+                                                           int w2,
+                                                           int h2,
+                                                           const std::vector<std::uint8_t>& key1,
+                                                           const std::vector<std::uint8_t>& delta1,
+                                                           const std::vector<std::uint8_t>& key2,
+                                                           const std::vector<std::uint8_t>& delta2);
+
     struct HeadlessInnerCheckResult
     {
         bool ringAcceptedWrongSize = true;        // gpuDecodeFrame() with the packet's own header

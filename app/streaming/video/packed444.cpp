@@ -142,3 +142,23 @@ Packed444Decision resolvePacked444Decision(const Packed444Inputs& in)
     decision.keep444Bitrate = true;
     return decision;
 }
+
+bool reconcilePackedYCoCgRA1ForReportedResolution(bool& inOutUsePackedYCoCgRA1,
+                                                  PackedYCoCgRLayout& inOutLayout,
+                                                  int reportedLogicalW,
+                                                  int reportedLogicalH,
+                                                  int maxPackedW,
+                                                  int maxPackedH)
+{
+    if (!inOutUsePackedYCoCgRA1) {
+        return false;
+    }
+    const int maxW = (maxPackedW > 0) ? maxPackedW : kDefaultMaxEncW;
+    const int maxH = (maxPackedH > 0) ? maxPackedH : kDefaultMaxEncH;
+    inOutLayout = computePackedYCoCgRA1Layout(reportedLogicalW, reportedLogicalH, maxW, maxH);
+    if (!inOutLayout.valid) {
+        inOutUsePackedYCoCgRA1 = false;
+        return false;
+    }
+    return true;
+}

@@ -2,6 +2,7 @@
 
 #include <QSet>
 
+#include "backend/nvhttp.h"
 #include "streaming/video/packed444.h"
 #include "tests.h"
 
@@ -440,6 +441,40 @@ private slots:
                 }
             }
         }
+    }
+
+    void sdsStreamResolutionExceeding4kDisablesPacked444()
+    {
+        Packed444Inputs in = makeValidPackedInputs();
+        in.logicalW = 1920;
+        in.logicalH = 1080;
+        const Packed444Decision dec = resolvePacked444Decision(in);
+        QVERIFY(dec.usePackedYCoCgRA1);
+
+        bool usePacked = dec.usePackedYCoCgRA1;
+        PackedYCoCgRLayout layout = computePackedYCoCgRA1Layout(in.logicalW, in.logicalH, in.maxPackedW, in.maxPackedH);
+        QVERIFY(layout.valid);
+
+        // Host reports 2560x1440 (< 4K limit): packed 4:4:4 updates layout and stays active
+        int reportedW = 0, reportedH = 0;
+        QVERIFY(NvHTTP::parseSdsStreamResolution(
+            QStringLiteral("<root status_code=\"200\"><sdsStreamWidth>2560</sdsStreamWidth><sdsStreamHeight>1440</sdsStreamHeight></root>"),
+            reportedW, reportedH));
+        QVERIFY(reconcilePackedYCoCgRA1ForReportedResolution(usePacked, layout, reportedW, reportedH, 0, 0));
+        QVERIFY(usePacked);
+        QVERIFY(layout.valid);
+        QCOMPARE(layout.logicalW, 2560);
+        QCOMPARE(layout.logicalH, 1440);
+        QCOMPARE(layout.encW, 3840);
+        QCOMPARE(layout.encH, 2944);
+
+        // Host reports 5120x2880 (> 4K packed encH limit 4352): packed 4:4:4 must turn OFF
+        QVERIFY(NvHTTP::parseSdsStreamResolution(
+            QStringLiteral("<root status_code=\"200\"><sdsStreamWidth>5120</sdsStreamWidth><sdsStreamHeight>2880</sdsStreamHeight></root>"),
+            reportedW, reportedH));
+        QVERIFY(!reconcilePackedYCoCgRA1ForReportedResolution(usePacked, layout, reportedW, reportedH, 0, 0));
+        QVERIFY(!usePacked);
+        QVERIFY(!layout.valid);
     }
 };
 

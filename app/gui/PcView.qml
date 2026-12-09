@@ -729,17 +729,48 @@ CenteredGridView {
         readonly property bool effectiveYuv444: effectiveVideoMode === StreamingPreferences.VM_YUV444 ||
                                                 effectiveVideoMode === StreamingPreferences.VM_HDR_YUV444
 
-        readonly property int effectiveVideoDecoder: videoDecoderOverride < 0
-                                                     ? StreamingPreferences.videoDecoderSelection
-                                                     : videoDecoderOverride
+        readonly property int rawVideoDecoder: videoDecoderOverride < 0
+                                               ? StreamingPreferences.videoDecoderSelection
+                                               : videoDecoderOverride
 
-        readonly property int effectiveVideoCodec: videoCodecOverride < 0
-                                                   ? StreamingPreferences.videoCodecConfig
-                                                   : videoCodecOverride
+        readonly property int rawVideoCodec: videoCodecOverride < 0
+                                             ? StreamingPreferences.videoCodecConfig
+                                             : videoCodecOverride
 
-        readonly property int effectiveRenderer: rendererOverride < 0
-                                                 ? StreamingPreferences.rendererSelection
-                                                 : rendererOverride
+        readonly property int rawRenderer: rendererOverride < 0
+                                           ? StreamingPreferences.rendererSelection
+                                           : rendererOverride
+
+        readonly property int postAdaptiveRenderer: (!effectiveLosslessMode &&
+                                                     effectiveAdaptiveRefinement &&
+                                                     SystemProperties.isDarwin &&
+                                                     (rawRenderer === StreamingPreferences.RS_VULKAN ||
+                                                      rawRenderer === StreamingPreferences.RS_AVSBDL))
+                                                    ? StreamingPreferences.RS_METAL
+                                                    : rawRenderer
+
+        readonly property bool swAvsbdlConflict: !effectiveLosslessMode &&
+                                                 SystemProperties.isDarwin &&
+                                                 rawVideoDecoder === StreamingPreferences.VDS_FORCE_SOFTWARE &&
+                                                 postAdaptiveRenderer === StreamingPreferences.RS_AVSBDL
+
+        readonly property bool avsbdlOverrideWinsOverInheritedSw: swAvsbdlConflict &&
+                                                                  rendererOverride === StreamingPreferences.RS_AVSBDL &&
+                                                                  videoDecoderOverride !== StreamingPreferences.VDS_FORCE_SOFTWARE
+
+        readonly property int effectiveVideoDecoder: avsbdlOverrideWinsOverInheritedSw
+                                                     ? StreamingPreferences.VDS_AUTO
+                                                     : rawVideoDecoder
+
+        readonly property int effectiveVideoCodec: (!effectiveLosslessMode &&
+                                                    effectiveHdr &&
+                                                    rawVideoCodec === StreamingPreferences.VCC_FORCE_H264)
+                                                   ? StreamingPreferences.VCC_AUTO
+                                                   : rawVideoCodec
+
+        readonly property int effectiveRenderer: (swAvsbdlConflict && !avsbdlOverrideWinsOverInheritedSw)
+                                                 ? StreamingPreferences.RS_AUTO
+                                                 : postAdaptiveRenderer
 
         readonly property int effectiveHostResolutionMode: hostResolutionModeOverride < 0
                                                            ? globalHostResolutionMode
@@ -864,9 +895,7 @@ CenteredGridView {
             if (SystemProperties.isDarwin &&
                 videoDecoderOverride === StreamingPreferences.VDS_FORCE_SOFTWARE &&
                 rendererOverride === StreamingPreferences.RS_AVSBDL) {
-                rendererOverride = (StreamingPreferences.rendererSelection === StreamingPreferences.RS_AVSBDL)
-                                   ? StreamingPreferences.RS_AUTO
-                                   : -1
+                rendererOverride = -1
             }
         }
 
@@ -969,13 +998,10 @@ CenteredGridView {
             switch (key) {
             case "videoDecoder":
                 videoDecoderOverride = val
-                var nextDec = (val < 0) ? StreamingPreferences.videoDecoderSelection : val
                 if (SystemProperties.isDarwin &&
-                    nextDec === StreamingPreferences.VDS_FORCE_SOFTWARE &&
-                    effectiveRenderer === StreamingPreferences.RS_AVSBDL) {
-                    rendererOverride = (StreamingPreferences.rendererSelection === StreamingPreferences.RS_AVSBDL)
-                                       ? StreamingPreferences.RS_AUTO
-                                       : -1
+                    val === StreamingPreferences.VDS_FORCE_SOFTWARE &&
+                    rendererOverride === StreamingPreferences.RS_AVSBDL) {
+                    rendererOverride = -1
                 }
                 break
             case "videoCodec":
@@ -983,13 +1009,10 @@ CenteredGridView {
                 break
             case "renderer":
                 rendererOverride = val
-                var nextRen = (val < 0) ? StreamingPreferences.rendererSelection : val
                 if (SystemProperties.isDarwin &&
-                    nextRen === StreamingPreferences.RS_AVSBDL &&
-                    effectiveVideoDecoder === StreamingPreferences.VDS_FORCE_SOFTWARE) {
-                    videoDecoderOverride = (StreamingPreferences.videoDecoderSelection === StreamingPreferences.VDS_FORCE_SOFTWARE)
-                                           ? StreamingPreferences.VDS_AUTO
-                                           : -1
+                    val === StreamingPreferences.RS_AVSBDL &&
+                    videoDecoderOverride === StreamingPreferences.VDS_FORCE_SOFTWARE) {
+                    videoDecoderOverride = -1
                 }
                 break
             case "losslessDecoder":
@@ -1005,21 +1028,10 @@ CenteredGridView {
             var swBlocksAvsbdl = isDarwin && effDec === StreamingPreferences.VDS_FORCE_SOFTWARE
             var adaptiveBlocksNonMetal = isDarwin && adaptiveActive
 
-            var globalEnabled = true
-            if (key === "videoDecoder" && avsbdlBlocksSw &&
-                rendererOverride === StreamingPreferences.RS_AVSBDL &&
-                StreamingPreferences.videoDecoderSelection === StreamingPreferences.VDS_FORCE_SOFTWARE) {
-                globalEnabled = false
-            } else if (key === "renderer" && swBlocksAvsbdl &&
-                       videoDecoderOverride === StreamingPreferences.VDS_FORCE_SOFTWARE &&
-                       StreamingPreferences.rendererSelection === StreamingPreferences.RS_AVSBDL) {
-                globalEnabled = false
-            }
-
             var list = [{
                 text: qsTr("Global Default (%1)").arg(enumGlobalLabel(key)),
                 val: -1,
-                itemEnabled: globalEnabled
+                itemEnabled: true
             }]
             switch (key) {
             case "videoDecoder":
@@ -1415,7 +1427,11 @@ CenteredGridView {
                                 syncIndex()
                             }
                             onCurrentOverrideValChanged: syncIndex()
-                            onActivated: {
+                            onActivated: function(idx) {
+                                var targetIdx = (idx !== undefined) ? idx : currentIndex
+                                if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                    return
+                                }
                                 if (currentIndex >= 0 && currentIndex < model.length) {
                                     pcSettingsDialog.videoModeOverride = model[currentIndex].val
                                 }
@@ -1663,7 +1679,11 @@ CenteredGridView {
                                     onDialogOpenGenChanged: syncIndex()
                                     onCurrentValChanged: syncIndex()
                                     onModelChanged: syncIndex()
-                                    onActivated: {
+                                    onActivated: function(idx) {
+                                        var targetIdx = (idx !== undefined) ? idx : currentIndex
+                                        if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                            return
+                                        }
                                         if (currentIndex >= 0 && currentIndex < model.length) {
                                             pcSettingsDialog.setEnumValue(modelData.key, model[currentIndex].val)
                                         }
@@ -1754,7 +1774,11 @@ CenteredGridView {
 
                             model: buildModel()
                             Component.onCompleted: syncIndex()
-                            onActivated: {
+                            onActivated: function(idx) {
+                                var targetIdx = (idx !== undefined) ? idx : currentIndex
+                                if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                    return
+                                }
                                 if (currentIndex >= 0 && currentIndex < model.length) {
                                     pcSettingsDialog.overriddenHostEncoderLabel = ""
                                     pcSettingsDialog.hostEncoderConfig = model[currentIndex].val
@@ -1988,7 +2012,11 @@ CenteredGridView {
                             onDialogOpenGenChanged: syncIndex()
                             onCurrentOverrideValChanged: syncIndex()
                             onModelChanged: syncIndex()
-                            onActivated: {
+                            onActivated: function(idx) {
+                                var targetIdx = (idx !== undefined) ? idx : currentIndex
+                                if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                    return
+                                }
                                 if (currentIndex >= 0 && currentIndex < model.length) {
                                     pcSettingsDialog.hostResolutionModeOverride = model[currentIndex].val
                                 }
