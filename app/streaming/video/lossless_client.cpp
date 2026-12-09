@@ -51,6 +51,24 @@ bool validStreamDimension(int v)
     return v > 0 && v <= sds::lossless::MAX_FRAME_DIM;
 }
 
+bool isWithinBoundedDesktopResize(int width, int height, int expectedWidth, int expectedHeight)
+{
+    if (width < SdsLosslessClient::Config::kMinDesktopDim ||
+        height < SdsLosslessClient::Config::kMinDesktopDim) {
+        return false;
+    }
+    const int maxW = std::max(expectedWidth, SdsLosslessClient::Config::kMaxDesktopWidth);
+    const int maxH = std::max(expectedHeight, SdsLosslessClient::Config::kMaxDesktopHeight);
+    if (width > maxW || height > maxH) {
+        return false;
+    }
+    const std::uint64_t maxPixels = std::max<std::uint64_t>(
+        static_cast<std::uint64_t>(expectedWidth) * static_cast<std::uint64_t>(expectedHeight),
+        static_cast<std::uint64_t>(SdsLosslessClient::Config::kMaxDesktopWidth) *
+            static_cast<std::uint64_t>(SdsLosslessClient::Config::kMaxDesktopHeight));
+    return static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) <= maxPixels;
+}
+
 } // namespace
 
 class SdsLosslessWorker : public QObject
@@ -104,8 +122,10 @@ public slots:
             m_Owner->setPinFailure(QStringLiteral("Lossless stream size was not negotiated"));
             return;
         }
-        // Every payload buffer is bounded by one frame of the negotiated size.
-        m_MaxPacketBytes = SdsLosslessClient::maxPacketBytes(m_Cfg.expectedWidth, m_Cfg.expectedHeight);
+        m_ActiveWidth = m_Cfg.expectedWidth;
+        m_ActiveHeight = m_Cfg.expectedHeight;
+        // Every payload buffer is bounded by one frame of the active stream size.
+        m_MaxPacketBytes = SdsLosslessClient::maxPacketBytes(m_ActiveWidth, m_ActiveHeight);
 
         m_RetryDelayMs = std::max(25, m_Cfg.retryBaseMs);
         connectOnce();
@@ -412,21 +432,44 @@ private slots:
                         return;
                     }
 
-                    // A frame must have exactly the negotiated stream size (the decoders size every
-                    // buffer and texture from it); anything else is rejected on its header, before
-                    // a payload buffer is allocated or anything is queued.
-                    if (hdr.width != m_Cfg.expectedWidth || hdr.height != m_Cfg.expectedHeight) {
-                        const int badWidth = hdr.width;
-                        const int badHeight = hdr.height;
-                        abortAndReconnect(QStringLiteral("SDLL frame size %1x%2 does not match the negotiated stream size %3x%4")
-                                              .arg(badWidth).arg(badHeight)
-                                              .arg(m_Cfg.expectedWidth).arg(m_Cfg.expectedHeight));
-                        // Counted after lastError() describes it
-                        m_Owner->noteSizeMismatch(badWidth, badHeight);
-                        return;
+                    // By default every frame must match the negotiated stream size; when bounded
+                    // desktop resize is enabled, keyframes within bounded desktop dimensions update
+                    // the active stream size while transient mid-resize deltas are discarded cleanly.
+                    const int frameW = static_cast<int>(hdr.width);
+                    const int frameH = static_cast<int>(hdr.height);
+                    if (frameW != m_ActiveWidth || frameH != m_ActiveHeight) {
+                        if (m_Cfg.allowBoundedDesktopResize &&
+                            isWithinBoundedDesktopResize(frameW, frameH, m_Cfg.expectedWidth, m_Cfg.expectedHeight)) {
+                            if ((hdr.flags & sds::lossless::FLAG_KEYFRAME) != 0) {
+                                m_ActiveWidth = frameW;
+                                m_ActiveHeight = frameH;
+                                m_MaxPacketBytes = SdsLosslessClient::maxPacketBytes(m_ActiveWidth, m_ActiveHeight);
+                            } else {
+                                const std::uint64_t maxTransitionPayload =
+                                    SdsLosslessClient::maxPacketBytes(frameW, frameH) - sds::lossless::HEADER_SIZE;
+                                if (hdr.payload_len > maxTransitionPayload) {
+                                    abortAndReconnect(QStringLiteral("Implausible SDLL payload length"));
+                                    return;
+                                }
+                                m_HeaderFill = 0;
+                                m_HeaderTarget = 4u;
+                                beginDiscard(static_cast<std::size_t>(hdr.payload_len),
+                                             DiscardReason::ResolutionTransitionDelta);
+                                continue;
+                            }
+                        } else {
+                            const int badWidth = frameW;
+                            const int badHeight = frameH;
+                            abortAndReconnect(QStringLiteral("SDLL frame size %1x%2 does not match the negotiated stream size %3x%4")
+                                                  .arg(badWidth).arg(badHeight)
+                                                  .arg(m_ActiveWidth).arg(m_ActiveHeight));
+                            // Counted after lastError() describes it
+                            m_Owner->noteSizeMismatch(badWidth, badHeight);
+                            return;
+                        }
                     }
 
-                    // The payload bound follows the negotiated size, not the header.
+                    // The payload bound follows the active stream size, not an unchecked header.
                     const std::uint64_t maxPayload = m_MaxPacketBytes - sds::lossless::HEADER_SIZE;
                     if (hdr.payload_len > maxPayload) {
                         abortAndReconnect(QStringLiteral("Implausible SDLL payload length"));
@@ -471,7 +514,8 @@ private slots:
                 if (reason == DiscardReason::OutOfMemoryFrame || reason == DiscardReason::OutOfMemoryCursor) {
                     m_Owner->noteAllocationDrop();
                 }
-                if (reason == DiscardReason::OutOfMemoryFrame) {
+                if (reason == DiscardReason::OutOfMemoryFrame ||
+                    reason == DiscardReason::ResolutionTransitionDelta) {
                     // Queued, so sendControlSlot()'s flush() cannot re-enter this loop.
                     QMetaObject::invokeMethod(this, "sendControlSlot", Qt::QueuedConnection,
                                               Q_ARG(quint8, static_cast<quint8>(sds::lossless::control_msg_e::request_keyframe)),
@@ -552,6 +596,7 @@ private:
         OutOfMemoryFrame,
         OutOfMemoryCursor,
         UnrequestedCursor,
+        ResolutionTransitionDelta,
     };
 
     // Longest HTTP upgrade response head accepted before the upgrade.
@@ -688,6 +733,8 @@ private:
     bool m_HasPendingPacket = false;
     SdsLosslessClient::FramePacket m_PendingPacket;
     std::uint64_t m_MaxPacketBytes = 0;
+    int m_ActiveWidth = 0;
+    int m_ActiveHeight = 0;
     DiscardReason m_DiscardReason = DiscardReason::None;
     std::atomic_bool m_Stopped {false};
     bool m_Upgraded = false;

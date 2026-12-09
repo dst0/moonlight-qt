@@ -77,6 +77,20 @@ inline bool isKnownHostAdapter(const QVector<NvHostAdapter>& adapters, const QSt
     return false;
 }
 
+inline StreamingPreferences::HostEncoderConfig effectiveHostEncoder(
+    StreamingPreferences::HostEncoderConfig hostEncoder,
+    const QStringList& availableEncoders)
+{
+    if (hostEncoder == StreamingPreferences::HEC_AUTO || availableEncoders.isEmpty()) {
+        return hostEncoder;
+    }
+    const QString encoder = StreamingPreferences::hostEncoderQueryValue(hostEncoder);
+    if (!availableEncoders.contains(encoder)) {
+        return StreamingPreferences::HEC_AUTO;
+    }
+    return hostEncoder;
+}
+
 inline QString buildLaunchExtraQueryParams(bool isNvidiaServerSoftware,
                                            bool hasHostEncoder,
                                            bool hasHostResolution,
@@ -90,7 +104,8 @@ inline QString buildLaunchExtraQueryParams(bool isNvidiaServerSoftware,
                                            const QString& selectedCaptureAdapterId = QString(),
                                            bool hasHostDisplayBackend = false,
                                            const QStringList& sdsDisplayBackends = QStringList(),
-                                           const QString& selectedDisplayBackend = QString())
+                                           const QString& selectedDisplayBackend = QString(),
+                                           const QStringList& availableEncoders = QStringList())
 {
     if (isNvidiaServerSoftware) {
         return QString();
@@ -98,7 +113,8 @@ inline QString buildLaunchExtraQueryParams(bool isNvidiaServerSoftware,
 
     QString extra;
     if (hasHostEncoder) {
-        const QString encoder = StreamingPreferences::hostEncoderQueryValue(hostEncoder);
+        const auto resolvedEncoder = effectiveHostEncoder(hostEncoder, availableEncoders);
+        const QString encoder = StreamingPreferences::hostEncoderQueryValue(resolvedEncoder);
         extra += QStringLiteral("&sdsEncoder=") + QString::fromUtf8(QUrl::toPercentEncoding(encoder));
 
         if (!selectedAdapterId.isEmpty() && isKnownHostAdapter(adapters, selectedAdapterId)) {

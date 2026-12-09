@@ -14,6 +14,33 @@ Flickable {
 
     signal languageChanged()
 
+    readonly property int perPcOverridesRev: StreamingPreferences.perPcOverridesRevision
+    readonly property bool hasPerPcLossyOverrides: perPcOverridesRev >= 0 && StreamingPreferences.hasAnyPerPcLossyOverride()
+    property bool lossyDefaultsUserToggled: false
+    property bool lossyDefaultsManualExpanded: false
+    readonly property bool showLossyDefaultsInLossless: lossyDefaultsUserToggled
+                                                        ? lossyDefaultsManualExpanded
+                                                        : hasPerPcLossyOverrides
+    readonly property bool fullscreenOverridesSessionWindows: SystemProperties.rendererAlwaysFullScreen ||
+                                                              StreamingPreferences.windowMode === StreamingPreferences.WM_FULLSCREEN ||
+                                                              StreamingPreferences.uiDisplayMode === StreamingPreferences.UI_FULLSCREEN
+
+    function toggleLossyDefaultsDisclosure() {
+        var next = !showLossyDefaultsInLossless
+        lossyDefaultsManualExpanded = next
+        lossyDefaultsUserToggled = true
+    }
+
+    function perPcCount(category) {
+        var rev = perPcOverridesRev
+        return rev >= 0 ? StreamingPreferences.perPcOverrideCount(category) : 0
+    }
+
+    function perPcBadgeText(category) {
+        var count = perPcCount(category)
+        return count > 0 ? qsTr("Overridden on %1 paired PC(s) in PC Settings").arg(count) : ""
+    }
+
     boundsBehavior: Flickable.OvershootBounds
 
     contentWidth: settingsColumn1.width > settingsColumn2.width ? settingsColumn1.width : settingsColumn2.width
@@ -135,17 +162,23 @@ Flickable {
                         property int lastIndexValue
 
                         function addDetectedResolution(friendlyNamePrefix, rect) {
+                            var evenWidth = rect.width - (rect.width % 2)
+                            var evenHeight = rect.height - (rect.height % 2)
+                            if (evenWidth < 2 || evenHeight < 2) {
+                                return
+                            }
+
                             var indexToAdd = 0
                             for (var j = 0; j < resolutionComboBox.count; j++) {
                                 var existing_width = parseInt(resolutionListModel.get(j).video_width);
                                 var existing_height = parseInt(resolutionListModel.get(j).video_height);
 
-                                if (rect.width === existing_width && rect.height === existing_height) {
+                                if (evenWidth === existing_width && evenHeight === existing_height) {
                                     // Duplicate entry, skip
                                     indexToAdd = -1
                                     break
                                 }
-                                else if (rect.width * rect.height > existing_width * existing_height) {
+                                else if (evenWidth * evenHeight > existing_width * existing_height) {
                                     // Candidate entrypoint after this entry
                                     indexToAdd = j + 1
                                 }
@@ -155,9 +188,9 @@ Flickable {
                             if (indexToAdd >= 0) {
                                 resolutionListModel.insert(indexToAdd,
                                                            {
-                                                               "text": friendlyNamePrefix+" ("+rect.width+"x"+rect.height+")",
-                                                               "video_width": ""+rect.width,
-                                                               "video_height": ""+rect.height,
+                                                               "text": friendlyNamePrefix+" ("+evenWidth+"x"+evenHeight+")",
+                                                               "video_width": ""+evenWidth,
+                                                               "video_height": ""+evenHeight,
                                                                "is_custom": false
                                                            })
                             }
@@ -198,10 +231,16 @@ Flickable {
                                 }
                             }
 
-                            // load the saved width/height, and iterate through the ComboBox until a match is found
+                            // load the saved width/height (normalized to even), and iterate through the ComboBox until a match is found
                             // and set it to that index.
-                            var saved_width = StreamingPreferences.width
-                            var saved_height = StreamingPreferences.height
+                            var saved_width = Math.max(2, StreamingPreferences.width - (StreamingPreferences.width % 2))
+                            var saved_height = Math.max(2, StreamingPreferences.height - (StreamingPreferences.height % 2))
+                            if (StreamingPreferences.width !== saved_width) {
+                                StreamingPreferences.width = saved_width
+                            }
+                            if (StreamingPreferences.height !== saved_height) {
+                                StreamingPreferences.height = saved_height
+                            }
                             var index_set = false
                             for (var i = 0; i < resolutionListModel.count; i++) {
                                 var el_width = parseInt(resolutionListModel.get(i).video_width);
@@ -241,6 +280,11 @@ Flickable {
                         }
 
                         id: resolutionComboBox
+                        enabled: !(StreamingPreferences.enableLosslessMode &&
+                                   !StreamingPreferences.matchHostResolution &&
+                                   !settingsPage.hasPerPcLossyOverrides &&
+                                   settingsPage.perPcCount("hostResolution") === 0)
+                        opacity: enabled ? 1.0 : 0.45
                         maximumWidth: parent.width / 2
                         textRole: "text"
                         model: ListModel {
@@ -326,21 +370,44 @@ Flickable {
                                 resolutionComboBox.currentIndex = resolutionComboBox.lastIndexValue
                             }
 
+                            function parsedDimensions() {
+                                var wStr = widthField.text ? widthField.text : widthField.placeholderText
+                                var hStr = heightField.text ? heightField.text : heightField.placeholderText
+                                if (!wStr || !hStr || !/^\d+$/.test(wStr) || !/^\d+$/.test(hStr)) {
+                                    return null
+                                }
+                                return { w: parseInt(wStr, 10), h: parseInt(hStr, 10) }
+                            }
+
+                            function validationHintText(wText, wPlaceholder, hText, hPlaceholder) {
+                                var wStr = wText ? wText : wPlaceholder
+                                var hStr = hText ? hText : hPlaceholder
+                                if (!wStr || !hStr) {
+                                    return qsTr("Video encoders and host display modes require even dimensions between 640x480 and 7680x4320.")
+                                }
+                                if (!/^\d+$/.test(wStr) || !/^\d+$/.test(hStr)) {
+                                    return qsTr("Enter an even width between 640 and 7680 and an even height between 480 and 4320.")
+                                }
+                                var wVal = parseInt(wStr, 10)
+                                var hVal = parseInt(hStr, 10)
+                                if (wVal < 640 || wVal > 7680 || hVal < 480 || hVal > 4320) {
+                                    return qsTr("Enter an even width between 640 and 7680 and an even height between 480 and 4320.")
+                                }
+                                if ((wVal % 2) !== 0 || (hVal % 2) !== 0) {
+                                    return qsTr("Width and height must be even numbers (for example, %1x%2). Video encoders and host display modes require even dimensions between 640x480 and 7680x4320.")
+                                        .arg(wVal - (wVal % 2))
+                                        .arg(hVal - (hVal % 2))
+                                }
+                                return qsTr("Video encoders and host display modes require even dimensions between 640x480 and 7680x4320.")
+                            }
+
                             function isInputValid() {
-                                // If we have text in either textbox that isn't valid,
-                                // reject the input.
-                                if ((!widthField.acceptableInput && widthField.text) ||
-                                        (!heightField.acceptableInput && heightField.text)) {
+                                var dims = parsedDimensions()
+                                if (!dims) {
                                     return false
                                 }
-
-                                // The textboxes need to have text or placeholder text
-                                if ((!widthField.text && !widthField.placeholderText) ||
-                                        (!heightField.text && !heightField.placeholderText)) {
-                                    return false
-                                }
-
-                                return true
+                                return dims.w >= 640 && dims.w <= 7680 && (dims.w % 2) === 0 &&
+                                       dims.h >= 480 && dims.h <= 4320 && (dims.h % 2) === 0
                             }
 
                             onAccepted: {
@@ -350,15 +417,16 @@ Flickable {
                                     return
                                 }
 
-                                var width = widthField.text ? widthField.text : widthField.placeholderText
-                                var height = heightField.text ? heightField.text : heightField.placeholderText
+                                var dims = parsedDimensions()
+                                var width = "" + dims.w
+                                var height = "" + dims.h
 
                                 // Find and update the custom entry
                                 for (var i = 0; i < resolutionListModel.count; i++) {
                                     if (resolutionListModel.get(i).is_custom) {
                                         resolutionListModel.setProperty(i, "video_width", width)
                                         resolutionListModel.setProperty(i, "video_height", height)
-                                        resolutionListModel.setProperty(i, "text", "Custom ("+width+"x"+height+")")
+                                        resolutionListModel.setProperty(i, "text", qsTr("Custom") + " (" + width + "x" + height + ")")
 
                                         // Now update the bitrate using the custom resolution
                                         resolutionComboBox.currentIndex = i
@@ -387,10 +455,10 @@ Flickable {
                                 RowLayout {
                                     TextField {
                                         id: widthField
-                                        maximumLength: 5
+                                        maximumLength: 4
                                         inputMethodHints: Qt.ImhDigitsOnly
                                         placeholderText: resolutionListModel.get(resolutionComboBox.currentIndex).video_width
-                                        validator: IntValidator{bottom:256; top:8192}
+                                        validator: IntValidator{bottom:640; top:7680}
                                         focus: true
 
                                         onTextChanged: {
@@ -401,11 +469,15 @@ Flickable {
                                         }
 
                                         Keys.onReturnPressed: {
-                                            customResolutionDialog.accept()
+                                            if (customResolutionDialog.isInputValid()) {
+                                                customResolutionDialog.accept()
+                                            }
                                         }
 
                                         Keys.onEnterPressed: {
-                                            customResolutionDialog.accept()
+                                            if (customResolutionDialog.isInputValid()) {
+                                                customResolutionDialog.accept()
+                                            }
                                         }
                                     }
 
@@ -416,10 +488,10 @@ Flickable {
 
                                     TextField {
                                         id: heightField
-                                        maximumLength: 5
+                                        maximumLength: 4
                                         inputMethodHints: Qt.ImhDigitsOnly
                                         placeholderText: resolutionListModel.get(resolutionComboBox.currentIndex).video_height
-                                        validator: IntValidator{bottom:256; top:8192}
+                                        validator: IntValidator{bottom:480; top:4320}
 
                                         onTextChanged: {
                                             // standardButton() was added in Qt 5.10, so we must check for it first
@@ -429,13 +501,39 @@ Flickable {
                                         }
 
                                         Keys.onReturnPressed: {
-                                            customResolutionDialog.accept()
+                                            if (customResolutionDialog.isInputValid()) {
+                                                customResolutionDialog.accept()
+                                            }
                                         }
 
                                         Keys.onEnterPressed: {
-                                            customResolutionDialog.accept()
+                                            if (customResolutionDialog.isInputValid()) {
+                                                customResolutionDialog.accept()
+                                            }
                                         }
                                     }
+                                }
+
+                                Label {
+                                    id: customResHintLabel
+                                    property int langRev: 0
+                                    Connections {
+                                        target: settingsPage
+                                        function onLanguageChanged() { customResHintLabel.langRev += 1 }
+                                    }
+                                    textFormat: Text.PlainText
+                                    text: customResHintLabel.langRev >= 0
+                                          ? customResolutionDialog.validationHintText(widthField.text,
+                                                                                      widthField.placeholderText,
+                                                                                      heightField.text,
+                                                                                      heightField.placeholderText)
+                                          : ""
+                                    wrapMode: Label.WordWrap
+                                    font.pointSize: 9
+                                    color: ((widthField.text !== "" || heightField.text !== "") && !customResolutionDialog.isInputValid())
+                                           ? window.theme.warningText
+                                           : window.theme.textSecondary
+                                    Layout.maximumWidth: 300
                                 }
                             }
                         }
@@ -464,17 +562,12 @@ Flickable {
 
                         NavigableDialog {
                             function isInputValid() {
-                                // If we have text that isn't valid, reject the input.
-                                if (!fpsField.acceptableInput && fpsField.text) {
+                                var fStr = fpsField.text ? fpsField.text : fpsField.placeholderText
+                                if (!fStr || !/^\d+$/.test(fStr)) {
                                     return false
                                 }
-
-                                // The textbox needs to have text or placeholder text
-                                if (!fpsField.text && !fpsField.placeholderText) {
-                                    return false
-                                }
-
-                                return true
+                                var val = parseInt(fStr, 10)
+                                return val >= 24 && val <= 240
                             }
 
                             id: customFpsDialog
@@ -504,7 +597,7 @@ Flickable {
                                     return
                                 }
 
-                                var fps = fpsField.text ? fpsField.text : fpsField.placeholderText
+                                var fps = "" + parseInt(fpsField.text ? fpsField.text : fpsField.placeholderText, 10)
 
                                 // Find and update the custom entry
                                 for (var i = 0; i < fpsListModel.count; i++) {
@@ -532,10 +625,10 @@ Flickable {
                                 RowLayout {
                                     TextField {
                                         id: fpsField
-                                        maximumLength: 4
+                                        maximumLength: 3
                                         inputMethodHints: Qt.ImhDigitsOnly
                                         placeholderText: fpsListModel.get(fpsComboBox.currentIndex).video_fps
-                                        validator: IntValidator{bottom:10; top:9999}
+                                        validator: IntValidator{bottom:24; top:240}
                                         focus: true
 
                                         onTextChanged: {
@@ -546,13 +639,28 @@ Flickable {
                                         }
 
                                         Keys.onReturnPressed: {
-                                            customFpsDialog.accept()
+                                            if (customFpsDialog.isInputValid()) {
+                                                customFpsDialog.accept()
+                                            }
                                         }
 
                                         Keys.onEnterPressed: {
-                                            customFpsDialog.accept()
+                                            if (customFpsDialog.isInputValid()) {
+                                                customFpsDialog.accept()
+                                            }
                                         }
                                     }
+                                }
+
+                                Label {
+                                    textFormat: Text.PlainText
+                                    text: qsTr("Supported range: 24–240 FPS.")
+                                    wrapMode: Label.WordWrap
+                                    font.pointSize: 9
+                                    color: (fpsField.text !== "" && !customFpsDialog.isInputValid())
+                                           ? window.theme.warningText
+                                           : window.theme.textSecondary
+                                    Layout.maximumWidth: 260
                                 }
                             }
                         }
@@ -669,6 +777,16 @@ Flickable {
 
                 Label {
                     width: parent.width
+                    visible: !resolutionComboBox.enabled
+                    textFormat: Text.PlainText
+                    text: qsTr("Resolution is overridden by the host's desktop resolution while Bit-Exact Lossless is active and Host resolution matching is Off. Enable Host resolution matching below to switch the host to a chosen resolution.")
+                    font.pointSize: 9
+                    color: window.theme.infoText
+                    wrapMode: Text.Wrap
+                }
+
+                Label {
+                    width: parent.width
                     text: qsTr("Host resolution matching")
                     font.pointSize: 12
                     wrapMode: Text.Wrap
@@ -710,6 +828,12 @@ Flickable {
                         languageChanged.connect(reinitialize)
                     }
 
+                    Connections {
+                        target: StreamingPreferences
+                        function onMatchHostResolutionChanged() { hostResolutionModeComboBox.syncIndex() }
+                        function onRevertHostResolutionChanged() { hostResolutionModeComboBox.syncIndex() }
+                    }
+
                     onActivated: {
                         StreamingPreferences.setHostResolutionMode(model[currentIndex].val)
                     }
@@ -718,6 +842,16 @@ Flickable {
                     ToolTip.timeout: 5000
                     ToolTip.visible: hovered
                     ToolTip.text: qsTr("Optionally switches the host desktop resolution and refresh rate to match your stream on launch, and optionally restores it on disconnect (when supported by Sunshine).")
+                }
+
+                Label {
+                    width: parent.width
+                    visible: settingsPage.perPcCount("hostResolution") > 0
+                    textFormat: Text.PlainText
+                    text: settingsPage.perPcBadgeText("hostResolution")
+                    font.pointSize: 9
+                    color: window.theme.infoText
+                    wrapMode: Text.Wrap
                 }
 
                 RowLayout {
@@ -871,7 +1005,11 @@ Flickable {
                         function onEnableYUV444Changed() { videoModeComboBox.syncIndex() }
                     }
 
-                    onActivated: {
+                    onActivated: function(idx) {
+                        var targetIdx = (idx !== undefined) ? idx : currentIndex
+                        if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                            return
+                        }
                         var prevYuv444 = StreamingPreferences.enableYUV444
                         StreamingPreferences.setVideoMode(model[currentIndex].val)
                         if (StreamingPreferences.enableYUV444 !== prevYuv444 && StreamingPreferences.autoAdjustBitrate) {
@@ -882,6 +1020,16 @@ Flickable {
                             slider.value = StreamingPreferences.bitrateKbps
                         }
                     }
+                }
+
+                Label {
+                    width: parent.width
+                    visible: settingsPage.perPcCount("videoMode") > 0
+                    textFormat: Text.PlainText
+                    text: settingsPage.perPcBadgeText("videoMode")
+                    font.pointSize: 9
+                    color: window.theme.infoText
+                    wrapMode: Text.Wrap
                 }
 
                 InlineNoticeBanner {
@@ -1063,6 +1211,16 @@ Flickable {
                             }
                         }
 
+                        Label {
+                            width: parent.width
+                            visible: settingsPage.perPcCount("losslessDecoder") > 0
+                            textFormat: Text.PlainText
+                            text: settingsPage.perPcBadgeText("losslessDecoder")
+                            font.pointSize: 9
+                            color: window.theme.infoText
+                            wrapMode: Text.Wrap
+                        }
+
                         RowLayout {
                             width: parent.width
                             spacing: 10
@@ -1147,10 +1305,51 @@ Flickable {
                     }
                 }
 
+                Rectangle {
+                    id: lossyDisclosureHeader
+                    width: parent.width
+                    height: lossyDisclosureLabel.implicitHeight + 8
+                    visible: StreamingPreferences.enableLosslessMode
+                    focus: true
+                    activeFocusOnTab: true
+                    radius: 4
+                    color: activeFocus ? window.theme.bgHover : "transparent"
+                    border.width: activeFocus ? 1 : 0
+                    border.color: window.theme.accent
+
+                    Label {
+                        id: lossyDisclosureLabel
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: parent.left
+                        anchors.leftMargin: 4
+                        textFormat: Text.PlainText
+                        text: (settingsPage.showLossyDefaultsInLossless ? "▾ " : "▸ ") +
+                              (settingsPage.hasPerPcLossyOverrides
+                               ? qsTr("Lossy defaults for per-PC overrides (Active on paired PCs)")
+                               : qsTr("Lossy defaults for per-PC overrides"))
+                        font.pointSize: 10
+                        color: window.theme.accent
+                    }
+
+                    Keys.onSpacePressed: settingsPage.toggleLossyDefaultsDisclosure()
+                    Keys.onReturnPressed: settingsPage.toggleLossyDefaultsDisclosure()
+                    Keys.onEnterPressed: settingsPage.toggleLossyDefaultsDisclosure()
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            lossyDisclosureHeader.forceActiveFocus(Qt.MouseFocusReason)
+                            settingsPage.toggleLossyDefaultsDisclosure()
+                        }
+                    }
+                }
+
                 Column {
                     width: parent.width
                     spacing: 4
-                    enabled: !StreamingPreferences.enableLosslessMode
+                    visible: !StreamingPreferences.enableLosslessMode || settingsPage.showLossyDefaultsInLossless
+                    enabled: !StreamingPreferences.enableLosslessMode || settingsPage.showLossyDefaultsInLossless
                     opacity: enabled ? 1.0 : 0.45
 
                     Label {
@@ -1216,8 +1415,8 @@ Flickable {
 
                 Label {
                     width: parent.width
-                    visible: StreamingPreferences.enableLosslessMode
-                    text: qsTr("Not used in Bit-Exact Lossless mode (streams raw pixel-exact RGB24 frames).")
+                    visible: StreamingPreferences.enableLosslessMode && !settingsPage.showLossyDefaultsInLossless
+                    text: qsTr("Video bitrate is bypassed in Bit-Exact Lossless mode (expand above to edit lossy defaults for per-PC overrides).")
                     font.pointSize: 9
                     color: window.theme.textSecondary
                     wrapMode: Text.Wrap
@@ -1319,6 +1518,18 @@ Flickable {
 
                 Label {
                     width: parent.width
+                    visible: SystemProperties.hasDesktopEnvironment &&
+                             StreamingPreferences.windowMode === StreamingPreferences.WM_FULLSCREEN &&
+                             StreamingPreferences.separateStreamWindow
+                    textFormat: Text.PlainText
+                    text: qsTr("Fullscreen mode overrides Session windows to Single-window while streaming.")
+                    font.pointSize: 9
+                    color: window.theme.infoText
+                    wrapMode: Text.Wrap
+                }
+
+                Label {
+                    width: parent.width
                     text: qsTr("Frame synchronization")
                     font.pointSize: 12
                     wrapMode: Text.Wrap
@@ -1327,18 +1538,26 @@ Flickable {
                 AutoResizingComboBox {
                     id: vsyncModeComboBox
                     textRole: "text"
+                    enabledRole: "itemEnabled"
                     hoverEnabled: true
 
                     function buildModel() {
                         return [
-                            { text: qsTr("Off (Lowest latency)"), val: StreamingPreferences.VSM_OFF },
-                            { text: qsTr("V-Sync"), val: StreamingPreferences.VSM_VSYNC },
-                            { text: qsTr("V-Sync + Frame pacing (Smoothest)"), val: StreamingPreferences.VSM_VSYNC_FRAME_PACING }
+                            { text: qsTr("Off (Lowest latency)"), val: StreamingPreferences.VSM_OFF, itemEnabled: true },
+                            { text: qsTr("V-Sync"), val: StreamingPreferences.VSM_VSYNC, itemEnabled: true },
+                            {
+                                text: qsTr("V-Sync + Frame pacing (Smoothest)"),
+                                val: StreamingPreferences.VSM_VSYNC_FRAME_PACING,
+                                itemEnabled: !StreamingPreferences.enableLosslessMode
+                            }
                         ]
                     }
 
                     function syncIndex() {
                         var current = StreamingPreferences.vsyncMode()
+                        if (StreamingPreferences.enableLosslessMode && current === StreamingPreferences.VSM_VSYNC_FRAME_PACING) {
+                            current = StreamingPreferences.VSM_VSYNC
+                        }
                         for (var i = 0; i < model.length; i++) {
                             if (model[i].val === current) {
                                 currentIndex = i
@@ -1360,7 +1579,18 @@ Flickable {
                         languageChanged.connect(reinitialize)
                     }
 
-                    onActivated: {
+                    Connections {
+                        target: StreamingPreferences
+                        function onEnableLosslessModeChanged() { vsyncModeComboBox.reinitialize() }
+                        function onEnableVsyncChanged() { vsyncModeComboBox.syncIndex() }
+                        function onFramePacingChanged() { vsyncModeComboBox.syncIndex() }
+                    }
+
+                    onActivated: function(idx) {
+                        var targetIdx = (idx !== undefined) ? idx : currentIndex
+                        if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                            return
+                        }
                         StreamingPreferences.setVsyncMode(model[currentIndex].val)
                     }
 
@@ -1368,6 +1598,16 @@ Flickable {
                     ToolTip.timeout: 5000
                     ToolTip.visible: hovered
                     ToolTip.text: qsTr("Disabling V-Sync allows sub-frame rendering latency, but may show tearing. Frame pacing reduces micro-stutter when V-Sync is enabled.")
+                }
+
+                Label {
+                    width: parent.width
+                    visible: StreamingPreferences.enableLosslessMode && StreamingPreferences.framePacing
+                    textFormat: Text.PlainText
+                    text: qsTr("Overridden to V-Sync while Bit-Exact Lossless is active (frame pacing applies to compressed video only).")
+                    font.pointSize: 9
+                    color: window.theme.infoText
+                    wrapMode: Text.Wrap
                 }
             }
         }
@@ -1432,6 +1672,7 @@ Flickable {
 
                 CheckBox {
                     id: audioPcCheck
+                    hoverEnabled: true
                     width: parent.width
                     text: qsTr("Mute host PC speakers while streaming")
                     font.pointSize: 12
@@ -1446,8 +1687,19 @@ Flickable {
                     ToolTip.text: qsTr("You must restart any game currently in progress for this setting to take effect")
                 }
 
+                Label {
+                    width: parent.width
+                    visible: settingsPage.perPcCount("muteHostSpeakers") > 0
+                    textFormat: Text.PlainText
+                    text: settingsPage.perPcBadgeText("muteHostSpeakers")
+                    font.pointSize: 9
+                    color: window.theme.infoText
+                    wrapMode: Text.Wrap
+                }
+
                 CheckBox {
                     id: muteOnFocusLossCheck
+                    hoverEnabled: true
                     width: parent.width
                     text: qsTr("Mute audio stream when Moonlight is not the active window")
                     font.pointSize: 12
@@ -1543,6 +1795,7 @@ Flickable {
 
                 CheckBox {
                     id: optimizeGameSettingsCheck
+                    hoverEnabled: true
                     width: parent.width
                     text: qsTr("Optimize game settings for streaming")
                     font.pointSize:  12
@@ -1550,10 +1803,26 @@ Flickable {
                     onCheckedChanged: {
                         StreamingPreferences.gameOptimizations = checked
                     }
+
+                    ToolTip.delay: 1000
+                    ToolTip.timeout: 6000
+                    ToolTip.visible: hovered
+                    ToolTip.text: qsTr("Requests optimized in-game settings for streaming. On Sunshine hosts, display resolution switching is controlled independently by Host resolution matching.")
+                }
+
+                Label {
+                    width: parent.width
+                    visible: settingsPage.perPcCount("gameOptimizations") > 0
+                    textFormat: Text.PlainText
+                    text: settingsPage.perPcBadgeText("gameOptimizations")
+                    font.pointSize: 9
+                    color: window.theme.infoText
+                    wrapMode: Text.Wrap
                 }
 
                 CheckBox {
                     id: quitAppAfter
+                    hoverEnabled: true
                     width: parent.width
                     text: qsTr("Quit app on host PC after ending stream")
                     font.pointSize: 12
@@ -1566,6 +1835,16 @@ Flickable {
                     ToolTip.timeout: 5000
                     ToolTip.visible: hovered
                     ToolTip.text: qsTr("This will close the app or game you are streaming when you end your stream. You will lose any unsaved progress!")
+                }
+
+                Label {
+                    width: parent.width
+                    visible: settingsPage.perPcCount("quitAppAfter") > 0
+                    textFormat: Text.PlainText
+                    text: settingsPage.perPcBadgeText("quitAppAfter")
+                    font.pointSize: 9
+                    color: window.theme.infoText
+                    wrapMode: Text.Wrap
                 }
             }
         }
@@ -1828,9 +2107,13 @@ Flickable {
                 AutoResizingComboBox {
                     id: sessionWindowsComboBox
                     visible: SystemProperties.hasDesktopEnvironment
-                    enabled: !SystemProperties.rendererAlwaysFullScreen
+                    enabled: !settingsPage.fullscreenOverridesSessionWindows
+                    opacity: enabled ? 1.0 : 0.45
                     textRole: "text"
                     hoverEnabled: true
+                    displayText: settingsPage.fullscreenOverridesSessionWindows
+                                 ? qsTr("Single-window (Overridden by Fullscreen mode)")
+                                 : currentText
 
                     function buildModel() {
                         return [
@@ -1843,7 +2126,9 @@ Flickable {
                         if (!visible) {
                             return
                         }
-                        var current = StreamingPreferences.separateStreamWindow
+                        var current = settingsPage.fullscreenOverridesSessionWindows
+                                      ? false
+                                      : StreamingPreferences.separateStreamWindow
                         for (var i = 0; i < model.length; i++) {
                             if (model[i].val === current) {
                                 currentIndex = i
@@ -1868,6 +2153,13 @@ Flickable {
                         languageChanged.connect(reinitialize)
                     }
 
+                    Connections {
+                        target: StreamingPreferences
+                        function onWindowModeChanged() { sessionWindowsComboBox.syncIndex() }
+                        function onUiDisplayModeChanged() { sessionWindowsComboBox.syncIndex() }
+                        function onSeparateStreamWindowChanged() { sessionWindowsComboBox.syncIndex() }
+                    }
+
                     onActivated: {
                         StreamingPreferences.separateStreamWindow = !!model[currentIndex].val
                     }
@@ -1881,26 +2173,26 @@ Flickable {
                 InlineNoticeBanner {
                     id: sessionWindowsBanner
                     width: parent.width
-                    visible: SystemProperties.hasDesktopEnvironment && StreamingPreferences.separateStreamWindow
+                    visible: SystemProperties.hasDesktopEnvironment &&
+                             (StreamingPreferences.separateStreamWindow || settingsPage.fullscreenOverridesSessionWindows)
 
                     readonly property bool exclusiveStreamConflict: StreamingPreferences.windowMode === StreamingPreferences.WM_FULLSCREEN
                     readonly property bool fullscreenGuiConflict: StreamingPreferences.uiDisplayMode === StreamingPreferences.UI_FULLSCREEN
-                    readonly property bool hasConflict: SystemProperties.rendererAlwaysFullScreen || exclusiveStreamConflict || fullscreenGuiConflict
+                    readonly property bool hasOverride: settingsPage.fullscreenOverridesSessionWindows
 
-                    severity: hasConflict ? "warning" : "info"
+                    severity: "info"
                     text: {
                         if (SystemProperties.rendererAlwaysFullScreen) {
-                            return qsTr("Unavailable: The active video renderer requires fullscreen output.")
+                            return qsTr("Fullscreen mode overrides Session windows to Single-window because the active video renderer requires fullscreen output.")
                         }
-                        var conflicts = []
+                        if (exclusiveStreamConflict && fullscreenGuiConflict) {
+                            return qsTr("Fullscreen mode overrides Session windows to Single-window while Display mode and GUI display mode are set to Fullscreen.")
+                        }
                         if (exclusiveStreamConflict) {
-                            conflicts.push(qsTr("Conflict: Display mode is set to Fullscreen, which prevents separate stream windows."))
+                            return qsTr("Fullscreen mode overrides Session windows to Single-window while Display mode is set to Fullscreen.")
                         }
                         if (fullscreenGuiConflict) {
-                            conflicts.push(qsTr("Conflict: GUI display mode is set to Fullscreen, which hides the desktop while open."))
-                        }
-                        if (conflicts.length > 0) {
-                            return conflicts.join("\n")
+                            return qsTr("Fullscreen mode overrides Session windows to Single-window while GUI display mode is set to Fullscreen.")
                         }
                         if (StreamingPreferences.backgroundGamepad) {
                             return qsTr("Active: Each stream opens in its own window. Note: Background gamepad input is enabled, so gamepad presses will go to all open stream windows.")
@@ -1963,6 +2255,7 @@ Flickable {
 
                 CheckBox {
                     id: keepAwakeCheck
+                    hoverEnabled: true
                     width: parent.width
                     text: qsTr("Keep the display awake while streaming")
                     font.pointSize: 12
@@ -2011,7 +2304,7 @@ Flickable {
                     ToolTip.delay: 1000
                     ToolTip.timeout: 10000
                     ToolTip.visible: hovered
-                    ToolTip.text: qsTr("This enables seamless mouse control without capturing the client's mouse cursor. It is ideal for remote desktop usage but will not work in most games.") + " " +
+                    ToolTip.text: qsTr("This enables seamless mouse control without capturing the client's mouse cursor, and renders the host's hardware cursor locally (SDCU) in Bit-Exact Lossless mode. It is ideal for remote desktop usage but will not work in most games.") + " " +
                                   qsTr("You can toggle this while streaming using Ctrl+Alt+Shift+M.") + "\n\n" +
                                   qsTr("NOTE: Due to a bug in GeForce Experience, this option may not work properly if your host PC has multiple monitors.")
                 }
@@ -2164,6 +2457,7 @@ Flickable {
 
                 CheckBox {
                     id: swapFaceButtonsCheck
+                    hoverEnabled: true
                     width: parent.width
                     text: qsTr("Swap A/B and X/Y gamepad buttons")
                     font.pointSize: 12
@@ -2180,6 +2474,7 @@ Flickable {
 
                 CheckBox {
                     id: singleControllerCheck
+                    hoverEnabled: true
                     width: parent.width
                     text: qsTr("Force gamepad #1 always connected")
                     font.pointSize:  12
@@ -2209,6 +2504,7 @@ Flickable {
 
                 CheckBox {
                     id: backgroundGamepadCheck
+                    hoverEnabled: true
                     width: parent.width
                     text: qsTr("Process gamepad input when Moonlight is in the background")
                     font.pointSize: 12
@@ -2308,6 +2604,7 @@ Flickable {
 
                 CheckBox {
                     id: sdsFileClipboardCheck
+                    visible: SystemProperties.isDarwin
                     hoverEnabled: true
                     width: parent.width
                     enabled: sdsClipboardSyncCheck.checked && StreamingPreferences.fileTransfer
@@ -2324,7 +2621,7 @@ Flickable {
                 Label {
                     width: parent.width
                     leftPadding: sdsFileClipboardCheck.indicator ? (sdsFileClipboardCheck.leftPadding + sdsFileClipboardCheck.indicator.width + sdsFileClipboardCheck.spacing) : 32
-                    visible: !sdsFileClipboardCheck.enabled
+                    visible: SystemProperties.isDarwin && !sdsFileClipboardCheck.enabled
                     text: qsTr("Requires both Clipboard sharing and File transfer to be enabled.")
                     font.pointSize: 9
                     color: window.theme.textSecondary
@@ -2361,10 +2658,51 @@ Flickable {
                     }
                 }
 
+                Rectangle {
+                    id: advancedLossyDisclosureHeader
+                    width: parent.width
+                    height: advancedLossyDisclosureLabel.implicitHeight + 8
+                    visible: StreamingPreferences.enableLosslessMode
+                    focus: true
+                    activeFocusOnTab: true
+                    radius: 4
+                    color: activeFocus ? window.theme.bgHover : "transparent"
+                    border.width: activeFocus ? 1 : 0
+                    border.color: window.theme.accent
+
+                    Label {
+                        id: advancedLossyDisclosureLabel
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: parent.left
+                        anchors.leftMargin: 4
+                        textFormat: Text.PlainText
+                        text: (settingsPage.showLossyDefaultsInLossless ? "▾ " : "▸ ") +
+                              (settingsPage.hasPerPcLossyOverrides
+                               ? qsTr("Lossy defaults for per-PC overrides (Active on paired PCs)")
+                               : qsTr("Lossy defaults for per-PC overrides"))
+                        font.pointSize: 10
+                        color: window.theme.accent
+                    }
+
+                    Keys.onSpacePressed: settingsPage.toggleLossyDefaultsDisclosure()
+                    Keys.onReturnPressed: settingsPage.toggleLossyDefaultsDisclosure()
+                    Keys.onEnterPressed: settingsPage.toggleLossyDefaultsDisclosure()
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            advancedLossyDisclosureHeader.forceActiveFocus(Qt.MouseFocusReason)
+                            settingsPage.toggleLossyDefaultsDisclosure()
+                        }
+                    }
+                }
+
                 Column {
                     width: parent.width
                     spacing: 5
-                    enabled: !StreamingPreferences.enableLosslessMode
+                    visible: !StreamingPreferences.enableLosslessMode || settingsPage.showLossyDefaultsInLossless
+                    enabled: !StreamingPreferences.enableLosslessMode || settingsPage.showLossyDefaultsInLossless
                     opacity: enabled ? 1.0 : 0.45
 
                     Label {
@@ -2376,10 +2714,36 @@ Flickable {
                     }
 
                     AutoResizingComboBox {
+                        id: decoderComboBox
+                        textRole: "text"
+                        enabledRole: "itemEnabled"
+
+                        readonly property bool avsbdlActive: SystemProperties.isDarwin &&
+                                                             StreamingPreferences.rendererSelection === StreamingPreferences.RS_AVSBDL
+
+                        function buildModel() {
+                            var disableSw = avsbdlActive
+                            return [
+                                { text: qsTr("Automatic (Recommended)"), val: StreamingPreferences.VDS_AUTO, itemEnabled: true },
+                                {
+                                    text: disableSw
+                                          ? qsTr("Force software decoding (Unavailable with AVSampleBufferDisplayLayer)")
+                                          : qsTr("Force software decoding"),
+                                    val: StreamingPreferences.VDS_FORCE_SOFTWARE,
+                                    itemEnabled: !disableSw
+                                },
+                                { text: qsTr("Force hardware decoding"), val: StreamingPreferences.VDS_FORCE_HARDWARE, itemEnabled: true }
+                            ]
+                        }
+
                         function syncIndex() {
+                            if (avsbdlActive &&
+                                StreamingPreferences.videoDecoderSelection === StreamingPreferences.VDS_FORCE_SOFTWARE) {
+                                StreamingPreferences.videoDecoderSelection = StreamingPreferences.VDS_AUTO
+                            }
                             var saved_vds = StreamingPreferences.videoDecoderSelection
-                            for (var i = 0; i < decoderListModel.count; i++) {
-                                if (saved_vds === decoderListModel.get(i).val) {
+                            for (var i = 0; i < model.length; i++) {
+                                if (saved_vds === model[i].val) {
                                     currentIndex = i
                                     recalculateWidth()
                                     return
@@ -2389,33 +2753,57 @@ Flickable {
                             recalculateWidth()
                         }
 
-                        Component.onCompleted: {
+                        function reinitialize() {
+                            model = buildModel()
                             syncIndex()
                         }
 
-                        id: decoderComboBox
-                        textRole: "text"
-                        model: ListModel {
-                            id: decoderListModel
-                            ListElement {
-                                text: qsTr("Automatic (Recommended)")
-                                val: StreamingPreferences.VDS_AUTO
+                        Component.onCompleted: {
+                            reinitialize()
+                            languageChanged.connect(reinitialize)
+                        }
+
+                        Connections {
+                            target: StreamingPreferences
+                            function onVideoDecoderSelectionChanged() { decoderComboBox.reinitialize() }
+                            function onRendererSelectionChanged() { decoderComboBox.reinitialize() }
+                        }
+
+                        onActivated: function(idx) {
+                            var targetIdx = (idx !== undefined) ? idx : currentIndex
+                            if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                return
                             }
-                            ListElement {
-                                text: qsTr("Force software decoding")
-                                val: StreamingPreferences.VDS_FORCE_SOFTWARE
-                            }
-                            ListElement {
-                                text: qsTr("Force hardware decoding")
-                                val: StreamingPreferences.VDS_FORCE_HARDWARE
+                            if (enabled && currentIndex >= 0 && currentIndex < model.length) {
+                                var chosen = model[currentIndex].val
+                                if (chosen === StreamingPreferences.VDS_FORCE_SOFTWARE &&
+                                    SystemProperties.isDarwin &&
+                                    StreamingPreferences.rendererSelection === StreamingPreferences.RS_AVSBDL) {
+                                    StreamingPreferences.rendererSelection = StreamingPreferences.RS_AUTO
+                                }
+                                StreamingPreferences.videoDecoderSelection = chosen
                             }
                         }
-                        // ::onActivated must be used, as it only listens for when the index is changed by a human
-                        onActivated: {
-                            if (enabled) {
-                                StreamingPreferences.videoDecoderSelection = decoderListModel.get(currentIndex).val
-                            }
-                        }
+                    }
+
+                    Label {
+                        width: parent.width
+                        visible: decoderComboBox.avsbdlActive
+                        textFormat: Text.PlainText
+                        text: qsTr("Force software decoding is disabled while Renderer is set to AVSampleBufferDisplayLayer, which requires hardware VideoToolbox decoding.")
+                        font.pointSize: 9
+                        color: window.theme.infoText
+                        wrapMode: Text.Wrap
+                    }
+
+                    Label {
+                        width: parent.width
+                        visible: settingsPage.perPcCount("videoDecoder") > 0
+                        textFormat: Text.PlainText
+                        text: settingsPage.perPcBadgeText("videoDecoder")
+                        font.pointSize: 9
+                        color: window.theme.infoText
+                        wrapMode: Text.Wrap
                     }
 
                     Label {
@@ -2427,10 +2815,34 @@ Flickable {
                     }
 
                     AutoResizingComboBox {
+                        id: codecComboBox
+                        textRole: "text"
+                        enabledRole: "itemEnabled"
+
+                        readonly property bool hdrDisablesH264: !StreamingPreferences.enableLosslessMode &&
+                                                                StreamingPreferences.enableHdr
+
+                        function buildModel() {
+                            return [
+                                { text: qsTr("Automatic (Recommended)"), val: StreamingPreferences.VCC_AUTO, itemEnabled: true },
+                                {
+                                    text: hdrDisablesH264 ? qsTr("H.264 (Unavailable with 10-bit HDR)") : qsTr("H.264"),
+                                    val: StreamingPreferences.VCC_FORCE_H264,
+                                    itemEnabled: !hdrDisablesH264
+                                },
+                                { text: qsTr("HEVC (H.265)"), val: StreamingPreferences.VCC_FORCE_HEVC, itemEnabled: true },
+                                { text: qsTr("AV1"), val: StreamingPreferences.VCC_FORCE_AV1, itemEnabled: true }
+                            ]
+                        }
+
                         function syncIndex() {
+                            if (hdrDisablesH264 &&
+                                StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_H264) {
+                                StreamingPreferences.videoCodecConfig = StreamingPreferences.VCC_AUTO
+                            }
                             var saved_vcc = StreamingPreferences.videoCodecConfig
-                            for (var i = 0; i < codecListModel.count; i++) {
-                                if (saved_vcc === codecListModel.get(i).val) {
+                            for (var i = 0; i < model.length; i++) {
+                                if (saved_vcc === model[i].val) {
                                     currentIndex = i
                                     recalculateWidth()
                                     return
@@ -2440,42 +2852,52 @@ Flickable {
                             recalculateWidth()
                         }
 
-                        Component.onCompleted: {
+                        function reinitialize() {
+                            model = buildModel()
                             syncIndex()
+                        }
+
+                        Component.onCompleted: {
+                            reinitialize()
+                            languageChanged.connect(reinitialize)
                         }
 
                         Connections {
                             target: StreamingPreferences
-                            function onVideoCodecConfigChanged() { codecComboBox.syncIndex() }
+                            function onVideoCodecConfigChanged() { codecComboBox.reinitialize() }
+                            function onEnableHdrChanged() { codecComboBox.reinitialize() }
+                            function onEnableLosslessModeChanged() { codecComboBox.reinitialize() }
                         }
 
-                        id: codecComboBox
-                        textRole: "text"
-                        model: ListModel {
-                            id: codecListModel
-                            ListElement {
-                                text: qsTr("Automatic (Recommended)")
-                                val: StreamingPreferences.VCC_AUTO
+                        onActivated: function(idx) {
+                            var targetIdx = (idx !== undefined) ? idx : currentIndex
+                            if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                return
                             }
-                            ListElement {
-                                text: qsTr("H.264")
-                                val: StreamingPreferences.VCC_FORCE_H264
-                            }
-                            ListElement {
-                                text: qsTr("HEVC (H.265)")
-                                val: StreamingPreferences.VCC_FORCE_HEVC
-                            }
-                            ListElement {
-                                text: qsTr("AV1")
-                                val: StreamingPreferences.VCC_FORCE_AV1
+                            if (enabled && currentIndex >= 0 && currentIndex < model.length) {
+                                StreamingPreferences.videoCodecConfig = model[currentIndex].val
                             }
                         }
-                        // ::onActivated must be used, as it only listens for when the index is changed by a human
-                        onActivated : {
-                            if (enabled) {
-                                StreamingPreferences.videoCodecConfig = codecListModel.get(currentIndex).val
-                            }
-                        }
+                    }
+
+                    Label {
+                        width: parent.width
+                        visible: codecComboBox.hdrDisablesH264
+                        textFormat: Text.PlainText
+                        text: qsTr("H.264 is disabled while 10-bit HDR is active because H.264 only supports 8-bit SDR.")
+                        font.pointSize: 9
+                        color: window.theme.infoText
+                        wrapMode: Text.Wrap
+                    }
+
+                    Label {
+                        width: parent.width
+                        visible: settingsPage.perPcCount("videoCodec") > 0
+                        textFormat: Text.PlainText
+                        text: settingsPage.perPcBadgeText("videoCodec")
+                        font.pointSize: 9
+                        color: window.theme.infoText
+                        wrapMode: Text.Wrap
                     }
 
                     Label {
@@ -2488,13 +2910,40 @@ Flickable {
                     }
 
                     AutoResizingComboBox {
+                        id: rendererComboBox
+                        visible: SystemProperties.isDarwin
+                        textRole: "text"
+                        enabledRole: "itemEnabled"
+
+                        readonly property bool swDisablesAvsbdl: SystemProperties.isDarwin &&
+                                                                 StreamingPreferences.videoDecoderSelection === StreamingPreferences.VDS_FORCE_SOFTWARE
+
+                        function buildModel() {
+                            return [
+                                { text: qsTr("Automatic (Recommended)"), val: StreamingPreferences.RS_AUTO, itemEnabled: true },
+                                { text: "Vulkan", val: StreamingPreferences.RS_VULKAN, itemEnabled: true },
+                                { text: "Metal", val: StreamingPreferences.RS_METAL, itemEnabled: true },
+                                {
+                                    text: swDisablesAvsbdl
+                                          ? qsTr("AVSampleBufferDisplayLayer (Requires hardware decoding)")
+                                          : "AVSampleBufferDisplayLayer",
+                                    val: StreamingPreferences.RS_AVSBDL,
+                                    itemEnabled: !swDisablesAvsbdl
+                                }
+                            ]
+                        }
+
                         function syncIndex() {
                             if (!visible) {
                                 return
                             }
+                            if (swDisablesAvsbdl &&
+                                StreamingPreferences.rendererSelection === StreamingPreferences.RS_AVSBDL) {
+                                StreamingPreferences.rendererSelection = StreamingPreferences.RS_AUTO
+                            }
                             var saved_rs = StreamingPreferences.rendererSelection
-                            for (var i = 0; i < rendererListModel.count; i++) {
-                                if (saved_rs === rendererListModel.get(i).val) {
+                            for (var i = 0; i < model.length; i++) {
+                                if (saved_rs === model[i].val) {
                                     currentIndex = i
                                     recalculateWidth()
                                     return
@@ -2504,45 +2953,64 @@ Flickable {
                             recalculateWidth()
                         }
 
-                        Component.onCompleted: {
+                        function reinitialize() {
+                            if (!visible) {
+                                return
+                            }
+                            model = buildModel()
                             syncIndex()
+                        }
+
+                        Component.onCompleted: {
+                            reinitialize()
+                            languageChanged.connect(reinitialize)
                         }
 
                         Connections {
                             target: StreamingPreferences
-                            function onRendererSelectionChanged() { rendererComboBox.syncIndex() }
+                            function onRendererSelectionChanged() { rendererComboBox.reinitialize() }
+                            function onVideoDecoderSelectionChanged() { rendererComboBox.reinitialize() }
                         }
 
-                        id: rendererComboBox
-                        visible: SystemProperties.isDarwin
-                        textRole: "text"
-                        model: ListModel {
-                            id: rendererListModel
-                            ListElement {
-                                text: qsTr("Automatic (Recommended)")
-                                val: StreamingPreferences.RS_AUTO
+                        onActivated: function(idx) {
+                            var targetIdx = (idx !== undefined) ? idx : currentIndex
+                            if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                return
                             }
-                            ListElement {
-                                text: "Vulkan"
-                                val: StreamingPreferences.RS_VULKAN
-                            }
-                            ListElement {
-                                text: "Metal"
-                                val: StreamingPreferences.RS_METAL
-                            }
-                            ListElement {
-                                text: "AVSampleBufferDisplayLayer"
-                                val: StreamingPreferences.RS_AVSBDL
+                            if (currentIndex >= 0 && currentIndex < model.length) {
+                                var chosen = model[currentIndex].val
+                                if (chosen === StreamingPreferences.RS_AVSBDL &&
+                                    StreamingPreferences.videoDecoderSelection === StreamingPreferences.VDS_FORCE_SOFTWARE) {
+                                    StreamingPreferences.videoDecoderSelection = StreamingPreferences.VDS_AUTO
+                                }
+                                StreamingPreferences.rendererSelection = chosen
                             }
                         }
-                        // ::onActivated must be used, as it only listens for when the index is changed by a human
-                        onActivated : {
-                            StreamingPreferences.rendererSelection = rendererListModel.get(currentIndex).val
-                        }
+                    }
+
+                    Label {
+                        width: parent.width
+                        visible: SystemProperties.isDarwin && rendererComboBox.swDisablesAvsbdl
+                        textFormat: Text.PlainText
+                        text: qsTr("AVSampleBufferDisplayLayer is disabled while Force software decoding is active because it requires hardware VideoToolbox decoding.")
+                        font.pointSize: 9
+                        color: window.theme.infoText
+                        wrapMode: Text.Wrap
+                    }
+
+                    Label {
+                        width: parent.width
+                        visible: SystemProperties.isDarwin && settingsPage.perPcCount("renderer") > 0
+                        textFormat: Text.PlainText
+                        text: settingsPage.perPcBadgeText("renderer")
+                        font.pointSize: 9
+                        color: window.theme.infoText
+                        wrapMode: Text.Wrap
                     }
 
                     CheckBox {
                         id: unlockBitrate
+                        hoverEnabled: true
                         width: parent.width
                         text: qsTr("Unlock bitrate limit (Experimental)")
                         font.pointSize: 12
@@ -2584,6 +3052,7 @@ Flickable {
 
                 CheckBox {
                     id: showPerformanceOverlay
+                    hoverEnabled: true
                     width: parent.width
                     text: qsTr("Show performance stats while streaming")
                     font.pointSize: 12

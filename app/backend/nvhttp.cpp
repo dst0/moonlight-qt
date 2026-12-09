@@ -280,6 +280,34 @@ NvHTTP::startApp(QString verb,
     verifyResponseStatus(response);
 
     rtspSessionUrl = getXmlString(response, "sessionUrl0");
+
+    if (!isGfe && streamConfig != nullptr) {
+        int sdsStreamW = 0;
+        int sdsStreamH = 0;
+        if (parseSdsStreamResolution(response, sdsStreamW, sdsStreamH)) {
+            streamConfig->width = sdsStreamW;
+            streamConfig->height = sdsStreamH;
+        }
+    }
+}
+
+bool
+NvHTTP::parseSdsStreamResolution(const QString& xml,
+                                 int& outWidth,
+                                 int& outHeight)
+{
+    bool wOk = false;
+    bool hOk = false;
+    const int w = getXmlString(xml, QStringLiteral("sdsStreamWidth")).trimmed().toInt(&wOk);
+    const int h = getXmlString(xml, QStringLiteral("sdsStreamHeight")).trimmed().toInt(&hOk);
+    if (!wOk || !hOk ||
+        w < 64 || w > 7680 || (w % 2) != 0 ||
+        h < 64 || h > 4320 || (h % 2) != 0) {
+        return false;
+    }
+    outWidth = w;
+    outHeight = h;
+    return true;
 }
 
 void

@@ -246,6 +246,7 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
     QStringList sdsDisplayBackends;
     QString sdsDefaultDisplayBackend;
     QStringList sdsLosslessBackends;
+    QStringList sdsEncoders;
     {
         QReadLocker lock(&computer->lock);
         paired = (computer->pairState == NvComputer::PS_PAIRED);
@@ -257,6 +258,7 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
         supportsAdaptive = paired && computer->hasSdsFeature(QStringLiteral("adaptive_tile_refinement"));
         supportsHostEncoder = paired && !computer->isNvidiaServerSoftware &&
                               computer->hasSdsFeature(QStringLiteral("host_encoder"));
+        sdsEncoders = computer->sdsEncoders;
         supportsLosslessVideo = paired && !computer->isNvidiaServerSoftware &&
                                 computer->hasSdsFeature(QStringLiteral("lossless_video"));
         sdsLosslessBackends = computer->sdsLosslessBackends;
@@ -299,6 +301,7 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
     result.insert(QStringLiteral("hdrOverride"), prefs->hdrOverrideState(fp));
     result.insert(QStringLiteral("yuv444Override"), prefs->yuv444OverrideState(fp));
     result.insert(QStringLiteral("supportsHostEncoder"), supportsHostEncoder);
+    result.insert(QStringLiteral("availableEncoders"), sdsEncoders);
     result.insert(QStringLiteral("hostEncoderConfig"), static_cast<int>(prefs->hostEncoderForHost(fp)));
     result.insert(QStringLiteral("hasMultipleAdapters"), paired && adapterList.size() > 1);
     result.insert(QStringLiteral("hasHostCaptureAdapter"), (paired && adapterList.size() > 1) && hasHostCaptureAdapter);
