@@ -34,6 +34,8 @@ SOURCES += \
     tst_boxart.cpp \
     tst_certpinning.cpp \
     tst_keymapping.cpp \
+    tst_shortcutconflicts.cpp \
+    tst_shortcuttranslator.cpp \
     tst_lanpolicy.cpp \
     tst_sourcepolicy.cpp \
     tst_nvhttp.cpp \
@@ -81,6 +83,8 @@ SOURCES += \
     $$APP_DIR/path.cpp \
     $$APP_DIR/startuphardening.cpp \
     $$APP_DIR/streaming/input/keymapping.cpp \
+    $$APP_DIR/streaming/input/shortcutconflicts.cpp \
+    $$APP_DIR/streaming/input/shortcuttranslator.cpp \
     $$APP_DIR/streaming/bandwidth.cpp \
     $$APP_DIR/streaming/video/adaptiverefinement.cpp \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.cpp \
@@ -132,6 +136,8 @@ HEADERS += \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
     $$APP_DIR/streaming/macfullscreenhints.h \
+    $$APP_DIR/streaming/input/shortcutconflicts.h \
+    $$APP_DIR/streaming/input/shortcuttranslator.h \
     $$APP_DIR/streaming/sessionquitfilter.h \
     $$APP_DIR/streaming/video/adaptiverefinement.h \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.h \

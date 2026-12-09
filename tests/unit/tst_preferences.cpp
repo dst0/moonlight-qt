@@ -839,6 +839,61 @@ private slots:
         QVERIFY(!prefs->hasAnyPerPcLossyOverride());
     }
 
+    void shortcutTranslationDefaultsMigrationAndOverrides()
+    {
+        QTemporaryDir dir1;
+        QVERIFY(dir1.isValid());
+        QCoreApplication::setOrganizationName(QStringLiteral("SdsUnitTest"));
+        QCoreApplication::setApplicationName(QStringLiteral("ShortcutPrefsFresh"));
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir1.path());
+
+        StreamingPreferences* prefs = StreamingPreferences::get();
+        prefs->reload();
+
+        // Locked A1 default: STM_AUTO ("Match remote OS (Idiomatic)")
+        QCOMPARE(prefs->shortcutTranslationMode, StreamingPreferences::STM_AUTO);
+        QVERIFY(prefs->macMenuShortcutSuppression);
+        // Locked A3 defaults: Cmd+Tab & Cmd+Space stay local on macOS
+        QVERIFY(!prefs->macCaptureCmdTab);
+        QVERIFY(!prefs->macCaptureCmdSpace);
+
+        // Per-PC translation & host OS overrides + clearHostOverrides() + perPcOverrideCount()
+        const QString fp = QStringLiteral("fp_shortcut_pc");
+        QCOMPARE(prefs->effectiveShortcutTranslationMode(fp), StreamingPreferences::STM_AUTO);
+        prefs->setShortcutTranslationOverride(fp, StreamingPreferences::STM_OFF);
+        QCOMPARE(prefs->effectiveShortcutTranslationMode(fp), StreamingPreferences::STM_OFF);
+        prefs->setHostOsOverride(fp, QStringLiteral("WINDOWS"));
+        QCOMPARE(prefs->hostOsOverride(fp), QStringLiteral("windows"));
+        QCOMPARE(prefs->effectiveHostOs(fp, QStringLiteral("linux")), QStringLiteral("windows"));
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("shortcutTranslation")), 1);
+
+        QVERIFY(prefs->clearHostOverrides(fp));
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("shortcutTranslation")), 0);
+        QCOMPARE(prefs->effectiveShortcutTranslationMode(fp), StreamingPreferences::STM_AUTO);
+        QCOMPARE(prefs->effectiveHostOs(fp, QStringLiteral("linux")), QStringLiteral("linux"));
+
+        // Conflict snoozing map
+        prefs->setShortcutConflictIgnored(QStringLiteral("macos.sym_79"), QStringLiteral("sym:79:123:4096"), true);
+        QCOMPARE(prefs->ignoredShortcutConflicts.value(QStringLiteral("macos.sym_79")).toString(),
+                 QStringLiteral("sym:79:123:4096"));
+        prefs->setShortcutConflictIgnored(QStringLiteral("macos.sym_79"), QStringLiteral("sym:79:123:4096"), false);
+        QVERIFY(!prefs->ignoredShortcutConflicts.contains(QStringLiteral("macos.sym_79")));
+
+        // Legacy swapcmdctrl=true without shortcuttranslation migrates to STM_SWAP_CMD_CTRL
+        QTemporaryDir dirLegacy;
+        QVERIFY(dirLegacy.isValid());
+        QCoreApplication::setApplicationName(QStringLiteral("ShortcutPrefsLegacySwap"));
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dirLegacy.path());
+        {
+            QSettings legacySettings;
+            legacySettings.setValue(QStringLiteral("swapcmdctrl"), true);
+            legacySettings.sync();
+        }
+        prefs->reload();
+        QCOMPARE(prefs->shortcutTranslationMode, StreamingPreferences::STM_SWAP_CMD_CTRL);
+    }
+
 private:
     QString m_OrigOrg;
     QString m_OrigApp;

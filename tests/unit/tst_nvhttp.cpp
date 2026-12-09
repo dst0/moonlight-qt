@@ -249,7 +249,8 @@ private slots:
             "<ServerCodecModeSupport>65793</ServerCodecModeSupport>"
             "<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>"
             "<sdsVersion>1</sdsVersion>"
-            "<sdsFeatures>clipboard,files,file_clipboard,lazy_clipboard,xdnd_drop,host_encoder,host_capture_adapter,host_resolution,host_display_backend,adaptive_tile_refinement</sdsFeatures>"
+            "<sdsHostOs>linux</sdsHostOs>"
+            "<sdsFeatures>clipboard,files,file_clipboard,focus_context,lazy_clipboard,xdnd_drop,host_encoder,host_capture_adapter,host_resolution,host_display_backend,adaptive_tile_refinement</sdsFeatures>"
             "<sdsEncoders>vaapi,vulkan,software</sdsEncoders>"
             "<sdsDisplayBackends>wayland,x11</sdsDisplayBackends>"
             "<sdsDefaultDisplayBackend>wayland</sdsDefaultDisplayBackend>"
@@ -263,6 +264,9 @@ private slots:
         NvHTTP http(NvAddress(QStringLiteral("127.0.0.1"), 47989), 47984, QSslCertificate(), true);
         NvComputer pc(http, serverInfo);
         QCOMPARE(pc.sdsVersion, 1);
+        QCOMPARE(pc.sdsHostOs, QStringLiteral("linux"));
+        QCOMPARE(pc.resolvedHostOs(), QStringLiteral("linux"));
+        QVERIFY(pc.hasSdsFeature(QStringLiteral("focus_context")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("host_encoder")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("host_capture_adapter")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("host_resolution")));

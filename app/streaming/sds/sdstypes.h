@@ -54,6 +54,7 @@ struct Limits
 struct Capabilities
 {
     int version = 0;
+    QString hostOs;
     QSet<QString> features;
     QSet<QString> permissions;
     Limits limits;          // already clamped to the client caps
@@ -67,6 +68,11 @@ struct Capabilities
     bool hasFeature(const char* feature) const
     {
         return features.contains(QString::fromLatin1(feature));
+    }
+
+    bool hasFocusContext() const
+    {
+        return hasFeature("focus_context");
     }
 };
 
@@ -138,11 +144,14 @@ struct ClientEvent
         LazyClipboardPullRequested,
         // On-demand lazy download for a host offer finished (ok or failed).
         LazyClipboardFinished,
+        // Host foreground window classification changed ("normal" or "terminal").
+        FocusContextChanged,
     };
 
     Type type = Notice;
     Capabilities caps;
     bool hostProvidedClipboard = false;
+    bool isTerminal = false;
     ClipboardItem clipboard;
     quint64 hostSeq = 0;
     QByteArray fileBundle;

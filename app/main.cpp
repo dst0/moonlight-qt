@@ -65,6 +65,7 @@
 #include "gui/appmodel.h"
 #include "gui/qmlnetworkpolicy.h"
 #include "backend/computermanager.h"
+#include "backend/shortcutconflictscontroller.h"
 #include "backend/streamsessionmanager.h"
 #include "backend/systemproperties.h"
 #include "backend/updatemanager.h"
@@ -1174,9 +1175,21 @@ int main(int argc, char *argv[])
                                                    });
     qmlRegisterSingletonType<StreamSessionManager>("StreamSessionManager", 1, 0,
                                                    "StreamSessionManager",
-                                                   [](QQmlEngine*, QJSEngine*) -> QObject* {
-                                                       return new StreamSessionManager();
+                                                   [](QQmlEngine* qmlEngine, QJSEngine*) -> QObject* {
+                                                       auto* mgr = new StreamSessionManager();
+                                                       QObject::connect(mgr, &StreamSessionManager::shortcutConflictReported,
+                                                                        qmlEngine, [](const QString& conflictId) {
+                                                           if (auto* ctrl = ShortcutConflictsController::instanceIfCreated()) {
+                                                               ctrl->recordRuntimeConflict(conflictId);
+                                                           }
+                                                       });
+                                                       return mgr;
                                                    });
+    qmlRegisterSingletonType<ShortcutConflictsController>("ShortcutConflictsController", 1, 0,
+                                                          "ShortcutConflictsController",
+                                                          [](QQmlEngine*, QJSEngine*) -> QObject* {
+                                                              return new ShortcutConflictsController();
+                                                          });
     qmlRegisterSingletonType<UpdateManager>("UpdateManager", 1, 0,
                                             "UpdateManager",
                                             [](QQmlEngine*, QJSEngine*) -> QObject* {

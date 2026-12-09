@@ -161,8 +161,9 @@ public:
     int serverCodecModeSupport;
     QString gpuModel;
     bool isSupportedServerVersion;
-    // secure-desktop-stream: <sdsVersion>/<sdsFeatures>/<sdsEncoders>/<sdsAdapters>/<sdsPacked444MaxSize> from serverinfo (DESIGN 3.1)
+    // secure-desktop-stream: <sdsVersion>/<sdsHostOs>/<sdsFeatures>/<sdsEncoders>/<sdsAdapters>/<sdsPacked444MaxSize> from serverinfo (DESIGN 3.1)
     int sdsVersion = 0;
+    QString sdsHostOs;
     QStringList sdsFeatures;
     QStringList sdsEncoders;
     QStringList sdsLosslessBackends;
@@ -178,6 +179,24 @@ public:
     bool hasSdsFeature(const QString& feature) const
     {
         return sdsFeatures.contains(feature);
+    }
+
+    // Best-effort host OS name ("linux", "windows", "macos", or "unknown")
+    QString resolvedHostOs() const
+    {
+        if (!sdsHostOs.isEmpty()) {
+            return sdsHostOs;
+        }
+        if (isNvidiaServerSoftware || sdsLosslessBackends.contains(QStringLiteral("d3d11"))) {
+            return QStringLiteral("windows");
+        }
+        if (!sdsDisplayBackends.isEmpty() || sdsLosslessBackends.contains(QStringLiteral("vulkan"))) {
+            return QStringLiteral("linux");
+        }
+        if (sdsLosslessBackends.contains(QStringLiteral("metal"))) {
+            return QStringLiteral("macos");
+        }
+        return QStringLiteral("unknown");
     }
 
     // Persisted traits

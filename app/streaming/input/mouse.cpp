@@ -84,6 +84,10 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
             button = BUTTON_RIGHT;
     }
 
+    if (event->state == SDL_PRESSED) {
+        prepareShortcutTranslatorForPointer(SdsInput::PointerAction::ButtonDown);
+    }
+
     LiSendMouseButtonEvent(event->state == SDL_PRESSED ?
                                BUTTON_ACTION_PRESS :
                                BUTTON_ACTION_RELEASE,
@@ -211,6 +215,7 @@ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
         event->preciseY = SDL_clamp(event->preciseY, -1.0f, 1.0f);
 #endif
 
+        prepareShortcutTranslatorForPointer(SdsInput::PointerAction::Wheel);
         LiSendHighResScrollEvent((short)(event->preciseY * 120)); // WHEEL_DELTA
     }
 
@@ -226,6 +231,7 @@ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
         event->preciseX = SDL_clamp(event->preciseX, -1.0f, 1.0f);
 #endif
 
+        prepareShortcutTranslatorForPointer(SdsInput::PointerAction::Wheel);
         LiSendHighResHScrollEvent((short)(event->preciseX * 120)); // WHEEL_DELTA
     }
 #else
@@ -240,6 +246,7 @@ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
         event->y = SDL_clamp(event->y, -1, 1);
 #endif
 
+        prepareShortcutTranslatorForPointer(SdsInput::PointerAction::Wheel);
         LiSendScrollEvent((signed char)event->y);
     }
 
@@ -254,6 +261,7 @@ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
         event->x = SDL_clamp(event->x, -1, 1);
 #endif
 
+        prepareShortcutTranslatorForPointer(SdsInput::PointerAction::Wheel);
         LiSendHScrollEvent((signed char)event->x);
     }
 #endif

@@ -199,6 +199,15 @@ public:
     };
     Q_ENUM(FileTransferMode)
 
+    // secure-desktop-stream: idiomatic OS shortcut translation
+    enum ShortcutTranslationMode
+    {
+        STM_OFF = 0,
+        STM_AUTO = 1,
+        STM_SWAP_CMD_CTRL = 2
+    };
+    Q_ENUM(ShortcutTranslationMode)
+
     Q_PROPERTY(int width MEMBER width NOTIFY displayModeChanged)
     Q_PROPERTY(int height MEMBER height NOTIFY displayModeChanged)
     Q_PROPERTY(int fps MEMBER fps NOTIFY displayModeChanged)
@@ -230,6 +239,13 @@ public:
     Q_PROPERTY(bool separateStreamWindow MEMBER separateStreamWindow NOTIFY separateStreamWindowChanged)
     Q_PROPERTY(bool swapMouseButtons MEMBER swapMouseButtons NOTIFY mouseButtonsChanged)
     Q_PROPERTY(bool swapCmdCtrl MEMBER swapCmdCtrl NOTIFY swapCmdCtrlChanged)
+    Q_PROPERTY(ShortcutTranslationMode shortcutTranslationMode MEMBER shortcutTranslationMode NOTIFY shortcutTranslationModeChanged)
+    Q_PROPERTY(QVariantMap hostShortcutTranslationOverrides MEMBER hostShortcutTranslationOverrides NOTIFY hostShortcutTranslationOverridesChanged)
+    Q_PROPERTY(QVariantMap hostOsOverrides MEMBER hostOsOverrides NOTIFY hostOsOverridesChanged)
+    Q_PROPERTY(bool macMenuShortcutSuppression MEMBER macMenuShortcutSuppression NOTIFY macMenuShortcutSuppressionChanged)
+    Q_PROPERTY(bool macCaptureCmdTab MEMBER macCaptureCmdTab NOTIFY macCaptureCmdTabChanged)
+    Q_PROPERTY(bool macCaptureCmdSpace MEMBER macCaptureCmdSpace NOTIFY macCaptureCmdSpaceChanged)
+    Q_PROPERTY(QVariantMap ignoredShortcutConflicts MEMBER ignoredShortcutConflicts NOTIFY ignoredShortcutConflictsChanged)
     Q_PROPERTY(bool muteOnFocusLoss MEMBER muteOnFocusLoss NOTIFY muteOnFocusLossChanged)
     Q_PROPERTY(bool backgroundGamepad MEMBER backgroundGamepad NOTIFY backgroundGamepadChanged)
     Q_PROPERTY(bool reverseScrollDirection MEMBER reverseScrollDirection NOTIFY reverseScrollDirectionChanged)
@@ -396,6 +412,15 @@ public:
     Q_INVOKABLE int hostResolutionModeOverrideState(const QString& fingerprint) const;
     Q_INVOKABLE void setHostResolutionModeForHost(const QString& fingerprint, int state);
 
+    // secure-desktop-stream: per-host idiomatic shortcut translation, OS override & conflict snoozing
+    Q_INVOKABLE int shortcutTranslationOverrideState(const QString& fingerprint) const;
+    Q_INVOKABLE void setShortcutTranslationOverride(const QString& fingerprint, int state);
+    Q_INVOKABLE ShortcutTranslationMode effectiveShortcutTranslationMode(const QString& fingerprint) const;
+    Q_INVOKABLE QString hostOsOverride(const QString& fingerprint) const;
+    Q_INVOKABLE void setHostOsOverride(const QString& fingerprint, const QString& os);
+    Q_INVOKABLE QString effectiveHostOs(const QString& fingerprint, const QString& detectedOs) const;
+    Q_INVOKABLE void setShortcutConflictIgnored(const QString& conflictId, const QString& fingerprint, bool ignored);
+
     // secure-desktop-stream: asks for macOS microphone access (no-op if already decided)
     Q_INVOKABLE void requestMicrophonePermission();
     bool isMicCaptureSupported() const;
@@ -422,6 +447,13 @@ public:
     bool showPerformanceOverlay;
     bool swapMouseButtons;
     bool swapCmdCtrl;
+    ShortcutTranslationMode shortcutTranslationMode;
+    QVariantMap hostShortcutTranslationOverrides;
+    QVariantMap hostOsOverrides;
+    bool macMenuShortcutSuppression;
+    bool macCaptureCmdTab;
+    bool macCaptureCmdSpace;
+    QVariantMap ignoredShortcutConflicts;
     bool muteOnFocusLoss;
     bool backgroundGamepad;
     bool reverseScrollDirection;
@@ -510,6 +542,13 @@ signals:
     void showPerformanceOverlayChanged();
     void mouseButtonsChanged();
     void swapCmdCtrlChanged();
+    void shortcutTranslationModeChanged();
+    void hostShortcutTranslationOverridesChanged();
+    void hostOsOverridesChanged();
+    void macMenuShortcutSuppressionChanged();
+    void macCaptureCmdTabChanged();
+    void macCaptureCmdSpaceChanged();
+    void ignoredShortcutConflictsChanged();
     void muteOnFocusLossChanged();
     void backgroundGamepadChanged();
     void reverseScrollDirectionChanged();

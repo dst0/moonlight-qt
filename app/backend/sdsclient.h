@@ -36,6 +36,7 @@ public:
         bool clipboardEnabled = true; // user setting && host advertises "clipboard"
         bool filesEnabled = true;     // user setting && host advertises "files"
         bool fileClipboardEnabled = false;
+        bool focusContextEnabled = false;
         bool xdndDropEnabled = false;
         bool autoDownload = true;     // download outbox files on "outbox" events
         int longPollTimeoutSec = 25;

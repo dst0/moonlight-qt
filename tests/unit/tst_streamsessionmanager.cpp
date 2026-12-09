@@ -373,6 +373,13 @@ private slots:
             "{\"cpu_percent\":150,\"ram_bytes\":100}", hCpu, hGpu, hRam, hVram));
         QVERIFY(!StreamSessionManager::parseHostMetricsJson(
             "{\"cpu_percent\":10,\"ram_bytes\":-1}", hCpu, hGpu, hRam, hVram));
+
+        QString conflictId;
+        QVERIFY(StreamSessionManager::parseShortcutConflictLine("SDS_SHORTCUT_CONFLICT macos.sym_79\n", conflictId));
+        QCOMPARE(conflictId, QStringLiteral("macos.sym_79"));
+        QVERIFY(!StreamSessionManager::parseShortcutConflictLine("SDS_SHORTCUT_CONFLICT bad id!\n", conflictId));
+        QVERIFY(!StreamSessionManager::parseShortcutConflictLine("SDS_SHORTCUT_CONFLICT <script>\n", conflictId));
+        QVERIFY(!StreamSessionManager::parseShortcutConflictLine("SDS_SHORTCUT_CONFLICT \n", conflictId));
     }
 
     void recoversFromOversizedStdoutLineBeforeValidClientMetric()

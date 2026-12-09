@@ -82,6 +82,7 @@ public:
     static QString sanitizeChildErrorText(const QByteArray& stderrTail);
 
     static bool parseClientGpuMetricsLine(const QByteArray& line, double& gpuPercent, qint64& vramBytes);
+    static bool parseShortcutConflictLine(const QByteArray& line, QString& outConflictId);
     static bool parseHostMetricsJson(const QByteArray& jsonBytes,
                                      double& cpuPercent,
                                      double& gpuPercent,
@@ -94,6 +95,7 @@ signals:
     void streamMetricsChanged();
     void streamAlreadyRunning(const QString& computerName);
     void streamLaunchFailed(const QString& computerName, const QString& errorMessage);
+    void shortcutConflictReported(const QString& conflictId);
 
 private:
     struct ActiveStream

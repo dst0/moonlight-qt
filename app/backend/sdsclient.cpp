@@ -172,6 +172,13 @@ bool parseCapabilities(const QJsonObject& o, Capabilities& caps)
     caps.limits.uploadsMaxConcurrent = static_cast<int>(limit("uploads_max_concurrent", 2, 64));
     caps.streamActive = o.value(QStringLiteral("stream_active")).toBool(false);
 
+    const QString rawHostOs = o.value(QStringLiteral("host_os")).toString().trimmed().toLower();
+    if (rawHostOs == QLatin1String("linux") ||
+        rawHostOs == QLatin1String("windows") ||
+        rawHostOs == QLatin1String("macos")) {
+        caps.hostOs = rawHostOs;
+    }
+
     // Only protocol version 1 is understood; anything else disables the features.
     return caps.version == 1;
 }
@@ -1210,7 +1217,11 @@ private:
             return;
         case 403:
         case 404:
-            stopForGood(QStringLiteral("Clipboard and file transfer are disabled on the host"), false);
+            stopForGood(
+                (m_Cfg.clipboardEnabled || m_Cfg.filesEnabled)
+                    ? QStringLiteral("Clipboard and file transfer are disabled on the host")
+                    : QString(),
+                false);
             return;
         case 429: {
             int delayMs = retryAfterMs(r, backoffMs(++m_PollFailures));
@@ -1249,6 +1260,17 @@ private:
         }
         else if (type == QLatin1String("capabilities")) {
             fetchCapabilities(false);
+        }
+        else if (type == QLatin1String("focus_context")) {
+            if (m_Cfg.focusContextEnabled) {
+                const QString kind = ev.value(QStringLiteral("kind")).toString().trimmed().toLower();
+                if (kind == QLatin1String("normal") || kind == QLatin1String("terminal")) {
+                    ClientEvent out;
+                    out.type = ClientEvent::FocusContextChanged;
+                    out.isTerminal = (kind == QLatin1String("terminal"));
+                    emitEvent(out);
+                }
+            }
         }
         // Unknown event types are ignored (forward compatibility)
     }

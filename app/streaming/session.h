@@ -203,6 +203,10 @@ private:
 
     void notifyMouseEmulationMode(bool enabled);
 
+    void showTransientStatusOverlay(const QString& text, Uint32 durationMs);
+
+    void updateTransientStatusOverlay();
+
     void updateOptimalWindowDisplayMode();
 
     enum class DecoderAvailability {
@@ -363,6 +367,8 @@ private:
     QStringList m_PendingDropFiles;
     // secure-desktop-stream: microphone passthrough, alive between connection start and cleanup
     MicSession* m_Mic;
+    QByteArray m_TransientOverlayText;
+    Uint32 m_TransientOverlayHideAt;
 
     static CONNECTION_LISTENER_CALLBACKS k_ConnCallbacks;
     static Session* s_ActiveSession;

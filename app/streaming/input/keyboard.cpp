@@ -180,6 +180,32 @@ void SdlInputHandler::performSpecialKeyCombo(KeyCombo combo)
         updateKeyboardGrabState();
         break;
 
+    case KeyComboToggleShortcutTranslation:
+    {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Detected shortcut translation toggle combo");
+        raiseAllKeys();
+        m_ShortcutTranslationEnabled = !m_ShortcutTranslationEnabled;
+        const bool active =
+                (m_ShortcutTranslationMode == StreamingPreferences::STM_AUTO) &&
+                m_ShortcutTranslationEnabled &&
+                (m_ShortcutTranslator.hostOs() != SdsInput::OsKind::Unknown) &&
+                (SdsInput::localClientOs() != m_ShortcutTranslator.hostOs());
+        m_ShortcutTranslator.configure(
+                    SdsInput::localClientOs(),
+                    m_ShortcutTranslator.hostOs(),
+                    m_ShortcutTranslationMode == StreamingPreferences::STM_AUTO && m_ShortcutTranslationEnabled);
+        if (Session::s_ActiveSession != nullptr) {
+            const QString msg = active
+                    ? QStringLiteral("Shortcuts: Idiomatic (%1 -> %2)")
+                          .arg(SdsInput::osDisplayName(SdsInput::localClientOs()),
+                               SdsInput::osDisplayName(m_ShortcutTranslator.hostOs()))
+                    : QStringLiteral("Shortcuts: Raw passthrough");
+            Session::s_ActiveSession->showTransientStatusOverlay(msg, 2500);
+        }
+        break;
+    }
+
     case KeyComboSdsDownloadOutbox:
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "Detected download outbox combo");
@@ -222,7 +248,6 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
         return;
     }
 
-    // Check for our special key combos
     if ((event->state == SDL_PRESSED) &&
             (event->keysym.mod & KMOD_CTRL) &&
             (event->keysym.mod & KMOD_ALT) &&
@@ -240,6 +265,7 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 
         for (int i = 0; i < KeyComboMax; i++) {
             if (m_SpecialKeyCombos[i].enabled && event->keysym.sym == m_SpecialKeyCombos[i].keyCode) {
+                m_ShortcutCapture.noteKeyEvent(event, true);
                 performSpecialKeyCombo(m_SpecialKeyCombos[i].keyCombo);
                 return;
             }
@@ -247,13 +273,27 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
 
         for (int i = 0; i < KeyComboMax; i++) {
             if (m_SpecialKeyCombos[i].enabled && event->keysym.scancode == m_SpecialKeyCombos[i].scanCode) {
+                m_ShortcutCapture.noteKeyEvent(event, true);
                 performSpecialKeyCombo(m_SpecialKeyCombos[i].keyCombo);
                 return;
             }
         }
     }
 
-    // Optionally swap Command and Control (macOS only) so Cmd+C/V/Z/A arrive on the
+    m_ShortcutCapture.noteKeyEvent(event, false);
+
+    if (m_ShortcutTranslator.isTranslationActive()) {
+        std::vector<SdsInput::HostKeyEvent> translated;
+        if (m_ShortcutTranslator.processKeyEvent(event->keysym.scancode,
+                                                 event->state == SDL_PRESSED,
+                                                 event->repeat != 0,
+                                                 translated)) {
+            emitTranslatedHostEvents(translated);
+            return;
+        }
+    }
+
+    // Optionally swap Command and Control (macOS only legacy mode) so Cmd+C/V/Z/A arrive on the
     // host as Ctrl+C/V/Z/A. This works on a local copy of the event and happens after
     // the special key combos above, which keep using the physical Control key.
     SDL_KeyboardEvent mappedEvent = *event;
@@ -552,8 +592,29 @@ void SdlInputHandler::handleKeyEvent(SDL_KeyboardEvent* event)
                          flags);
 }
 
+void SdlInputHandler::emitTranslatedHostEvents(const std::vector<SdsInput::HostKeyEvent>& events)
+{
+    for (const SdsInput::HostKeyEvent& ev : events) {
+        LiSendKeyboardEvent2(ev.keyCode, ev.action, ev.modifiers, ev.flags);
+    }
+}
+
+void SdlInputHandler::prepareShortcutTranslatorForPointer(SdsInput::PointerAction action)
+{
+    if (!m_ShortcutTranslator.isTranslationActive()) {
+        return;
+    }
+    std::vector<SdsInput::HostKeyEvent> events;
+    m_ShortcutTranslator.prepareForPointerEvent(action, events);
+    emitTranslatedHostEvents(events);
+}
+
 void SdlInputHandler::raiseAllKeys()
 {
+    std::vector<SdsInput::HostKeyEvent> resetEvents;
+    m_ShortcutTranslator.reset(resetEvents);
+    emitTranslatedHostEvents(resetEvents);
+
     if (m_KeysDown.isEmpty()) {
         return;
     }

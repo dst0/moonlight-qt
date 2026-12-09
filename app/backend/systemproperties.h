@@ -27,6 +27,7 @@ public:
     Q_PROPERTY(bool systemDarkMode READ systemDarkMode NOTIFY systemDarkModeChanged)
     Q_PROPERTY(QString versionString MEMBER versionString CONSTANT)
     Q_PROPERTY(QString buildCommit MEMBER buildCommit CONSTANT)
+    Q_PROPERTY(QString clientOs MEMBER clientOs CONSTANT)
 
     // Properties queried asynchronously (startAsyncLoad() must be called!)
     Q_PROPERTY(bool hasHardwareAcceleration MEMBER hasHardwareAcceleration NOTIFY hasHardwareAccelerationChanged)
@@ -70,6 +71,7 @@ private:
     bool hasBrowser;
     QString versionString;
     QString buildCommit;
+    QString clientOs;
     bool usesMaterial3Theme;
     bool isDarwin;
 

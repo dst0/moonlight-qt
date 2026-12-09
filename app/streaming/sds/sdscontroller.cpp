@@ -60,7 +60,7 @@ void SdsController::start(quint64 nowMs)
         m_FileGeneration = m_Clipboard->changeCount();
     }
 
-    if (m_Client && (m_Options.clipboard || m_Options.files)) {
+    if (m_Client && (m_Options.clipboard || m_Options.files || m_Options.focusContext)) {
         m_Client->start();
     }
     else {
@@ -107,6 +107,9 @@ void SdsController::stop()
     m_HostLazyStageDir.clear();
     m_HostDemandStarted = false;
     m_FileBaselineReady = false;
+    if (m_Hooks.onFocusContextChanged) {
+        m_Hooks.onFocusContextChanged(false);
+    }
     hideMessage();
 }
 
@@ -402,6 +405,9 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
     case ClientEvent::Ready:
         m_Caps = ev.caps;
         m_Ready = true;
+        if (!m_Caps.hostOs.isEmpty() && m_Hooks.onHostOsDetected) {
+            m_Hooks.onHostOsDetected(m_Caps.hostOs);
+        }
         if (m_Clipboard && m_Clipboard->isAvailable()) {
             // Consume changes made during start-up so the poll does not push them twice
             m_Guard.pollChanged(m_Clipboard->changeCount());
@@ -421,6 +427,9 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
 
     case ClientEvent::CapabilitiesChanged:
         m_Caps = ev.caps;
+        if (!m_Caps.hostOs.isEmpty() && m_Hooks.onHostOsDetected) {
+            m_Hooks.onHostOsDetected(m_Caps.hostOs);
+        }
         m_FileBaselineReady = false;
         m_LocalLazyOffer = LazyClipboardOffer();
         m_HostLazyOffer = LazyClipboardOffer();
@@ -590,6 +599,12 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
         showMessage(ev.message, nowMs, kMessageMs);
         break;
 
+    case ClientEvent::FocusContextChanged:
+        if (m_Options.focusContext && m_Hooks.onFocusContextChanged) {
+            m_Hooks.onFocusContextChanged(ev.isTerminal);
+        }
+        break;
+
     case ClientEvent::Stopped:
         if (m_ActiveHostTransfer) {
             {
@@ -617,6 +632,9 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
         m_Stopped = true;
         m_Ready = false;
         m_StopReason = ev.message;
+        if (m_Hooks.onFocusContextChanged) {
+            m_Hooks.onFocusContextChanged(false);
+        }
         break;
     }
 }

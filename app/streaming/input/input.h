@@ -2,6 +2,8 @@
 
 #include "settings/streamingpreferences.h"
 #include "backend/computermanager.h"
+#include "streaming/input/shortcutcapture.h"
+#include "streaming/input/shortcuttranslator.h"
 
 #include "SDL_compat.h"
 
@@ -160,6 +162,12 @@ public:
 
     void setStreamResolution(int width, int height);
 
+    void configureShortcuts(StreamingPreferences& prefs, NvComputer* computer);
+    void setHostFocusContext(bool isTerminal);
+    void updateDetectedHostOs(const QString& hostOs);
+    void drainShortcutTapEvents();
+    void pollShortcutCapture();
+
     static
     QString getUnmappedGamepads();
 
@@ -179,6 +187,7 @@ private:
         KeyComboSdsDownloadOutbox, // secure-desktop-stream
         KeyComboSdsSendFiles, // secure-desktop-stream
         KeyComboToggleMicMute, // secure-desktop-stream
+        KeyComboToggleShortcutTranslation, // secure-desktop-stream
         KeyComboMax
     };
 
@@ -198,6 +207,9 @@ private:
     void handleRelativeFingerEvent(SDL_TouchFingerEvent* event);
 
     void performSpecialKeyCombo(KeyCombo combo);
+    void emitTranslatedHostEvents(const std::vector<SdsInput::HostKeyEvent>& events);
+    void prepareShortcutTranslatorForPointer(SdsInput::PointerAction action);
+    void updateShortcutCaptureState();
 
     static
     Uint32 longPressTimerCallback(Uint32 interval, void* param);
@@ -219,6 +231,15 @@ private:
     bool m_GamepadMouse;
     bool m_SwapMouseButtons;
     bool m_SwapCmdCtrl;
+    StreamingPreferences::ShortcutTranslationMode m_ShortcutTranslationMode;
+    bool m_ShortcutTranslationEnabled;
+    QString m_HostFingerprint;
+    QString m_DetectedHostOs;
+    SdsInput::ShortcutTranslator m_ShortcutTranslator;
+    SdsInput::ShortcutCaptureManager m_ShortcutCapture;
+    bool m_ModalDialogOpen;
+    bool m_ShortcutMenuSuppression;
+    bool m_ShortcutCaptureSysKeysOverride;
     bool m_ReverseScrollDirection;
     bool m_SwapFaceButtons;
 

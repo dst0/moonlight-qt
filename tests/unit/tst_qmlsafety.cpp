@@ -165,6 +165,38 @@ public:
     using QObject::QObject;
 };
 
+class SdsTestStubShortcutConflictsController : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(int activeFixableCount READ activeFixableCount NOTIFY conflictsChanged)
+    Q_PROPERTY(QVariantList conflictsModel READ conflictsModel NOTIFY conflictsChanged)
+    Q_PROPERTY(bool accessibilityGranted READ accessibilityGranted NOTIFY conflictsChanged)
+    Q_PROPERTY(bool isAdHocSigned READ isAdHocSigned NOTIFY conflictsChanged)
+    Q_PROPERTY(bool secureEventInputActive READ secureEventInputActive NOTIFY conflictsChanged)
+    Q_PROPERTY(QString clientOs READ clientOs CONSTANT)
+    Q_PROPERTY(QString hostOs READ hostOs NOTIFY conflictsChanged)
+    Q_PROPERTY(int effectiveMode READ effectiveMode NOTIFY conflictsChanged)
+public:
+    int activeFixableCount() const { return 0; }
+    QVariantList conflictsModel() const { return {}; }
+    bool accessibilityGranted() const { return false; }
+    bool isAdHocSigned() const { return false; }
+    bool secureEventInputActive() const { return false; }
+    QString clientOs() const { return QStringLiteral("macos"); }
+    QString hostOs() const { return QStringLiteral("linux"); }
+    int effectiveMode() const { return 1; }
+    Q_INVOKABLE void refresh(const QString& = QString(), const QString& = QString()) {}
+    Q_INVOKABLE bool hasUnsnoozedLaunchConflicts(const QString&, const QString&) { return false; }
+    Q_INVOKABLE bool applyFix(const QString&) { return false; }
+    Q_INVOKABLE void setConflictIgnored(const QString&, const QString&, bool) {}
+    Q_INVOKABLE void setMacCaptureCmdTab(bool) {}
+    Q_INVOKABLE void setMacCaptureCmdSpace(bool) {}
+    Q_INVOKABLE void startLivePolling() {}
+    Q_INVOKABLE void stopLivePolling() {}
+signals:
+    void conflictsChanged();
+};
+
 namespace {
 
 void ensureQmlTestStubsRegistered()
@@ -175,6 +207,7 @@ void ensureQmlTestStubsRegistered()
     static SdsTestStubSingletonObject computerMgr;
     static SdsTestStubSingletonObject streamSessionMgr;
     static SdsTestStubSingletonObject updateMgr;
+    static SdsTestStubShortcutConflictsController shortcutConflictsCtrl;
     if (!registered) {
         auto registerCppSingleton = [](const char* uri, const char* name, auto* instance) {
             using T = std::remove_pointer_t<decltype(instance)>;
@@ -191,6 +224,7 @@ void ensureQmlTestStubsRegistered()
         registerCppSingleton("ComputerManager", "ComputerManager", &computerMgr);
         registerCppSingleton("StreamSessionManager", "StreamSessionManager", &streamSessionMgr);
         registerCppSingleton("UpdateManager", "UpdateManager", &updateMgr);
+        registerCppSingleton("ShortcutConflictsController", "ShortcutConflictsController", &shortcutConflictsCtrl);
         qmlRegisterType<SdsTestStubComputerModel>("ComputerModel", 1, 0, "ComputerModel");
         qmlRegisterType<SdsTestStubAppModel>("AppModel", 1, 0, "AppModel");
         qmlRegisterType<SdsTestStubSession>("Session", 1, 0, "Session");

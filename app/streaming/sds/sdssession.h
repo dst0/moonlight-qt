@@ -35,7 +35,9 @@ public:
                                               StreamingPreferences* prefs,
                                               Overlay::OverlayManager& overlay,
                                               std::function<bool()> otherOverlayActive,
-                                              std::function<bool()> windowFocused);
+                                              std::function<bool()> windowFocused,
+                                              std::function<void(bool isTerminal)> onFocusContextChanged = {},
+                                              std::function<void(const QString& hostOs)> onHostOsDetected = {});
 
     ~SdsSession();
 

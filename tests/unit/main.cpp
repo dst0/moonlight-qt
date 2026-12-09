@@ -28,6 +28,8 @@ int main(int argc, char** argv)
     int failures = 0;
     failures += runLanPolicyTests(argc, argv) != 0;
     failures += runKeyMappingTests(argc, argv) != 0;
+    failures += runShortcutTranslatorTests(argc, argv) != 0;
+    failures += runShortcutConflictsTests(argc, argv) != 0;
     failures += runCertPinningTests(argc, argv) != 0;
     failures += runSourcePolicyTests(argc, argv) != 0;
 #ifdef Q_OS_DARWIN
