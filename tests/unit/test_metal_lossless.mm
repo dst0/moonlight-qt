@@ -1226,6 +1226,77 @@ private slots:
         std::vector<std::uint8_t> cpuOut(dec.current_bgra(), dec.current_bgra() + static_cast<std::size_t>(dec.stride()) * h);
         assertRgb24Match(cpuOut, dec.stride(), f1, stride, w, h);
     }
+
+    void setStreamSizeTransitionsCleanlyAcrossGpuAndCpu()
+    {
+        const std::pair<std::pair<int, int>, std::pair<int, int>> transitions[] = {
+            { { 128, 96 }, { 320, 180 } },
+            { { 320, 180 }, { 128, 96 } },
+        };
+
+        for (const auto& [initialDims, resizedDims] : transitions) {
+            const int w1 = initialDims.first;
+            const int h1 = initialDims.second;
+            const int s1 = w1 * 4;
+            const int w2 = resizedDims.first;
+            const int h2 = resizedDims.second;
+            const int s2 = w2 * 4;
+
+            std::vector<std::uint8_t> pre0 = makeRichDesktopBgra(w1, h1, 17);
+            std::vector<std::uint8_t> pre1 = pre0;
+            for (int y = 8; y < 24; ++y) {
+                for (int x = 16; x < 32; ++x) {
+                    const std::size_t off = (static_cast<std::size_t>(y) * w1 + x) * 4u;
+                    pre1[off + 0] ^= 0x33u;
+                    pre1[off + 1] ^= 0x55u;
+                }
+            }
+
+            std::vector<std::uint8_t> post0 = makeRichDesktopBgra(w2, h2, 91);
+            std::vector<std::uint8_t> post1 = post0;
+            for (int y = 16; y < 40; ++y) {
+                for (int x = 24; x < 56; ++x) {
+                    const std::size_t off = (static_cast<std::size_t>(y) * w2 + x) * 4u;
+                    post1[off + 1] ^= 0x7Au;
+                    post1[off + 2] ^= 0x4Cu;
+                }
+            }
+
+            sds::lossless::cpu_encoder_t enc1(2);
+            std::vector<std::uint8_t> preKey, preDelta;
+            QVERIFY(enc1.encode_frame(pre0.data(), s1, w1, h1, 1, 1000,
+                                      sds::lossless::hash_algo_e::crc32c, true, preKey));
+            QVERIFY(enc1.encode_frame(pre1.data(), s1, w1, h1, 2, 2000,
+                                      sds::lossless::hash_algo_e::crc32c, false, preDelta));
+
+            sds::lossless::cpu_encoder_t enc2(2);
+            std::vector<std::uint8_t> postKey, postDelta;
+            QVERIFY(enc2.encode_frame(post0.data(), s2, w2, h2, 3, 3000,
+                                      sds::lossless::hash_algo_e::crc32c, true, postKey));
+            QVERIFY(enc2.encode_frame(post1.data(), s2, w2, h2, 4, 4000,
+                                      sds::lossless::hash_algo_e::crc32c, false, postDelta));
+
+            const std::vector<bool> expectedAccepted { true, true, true, true };
+            for (bool gpu : { true, false }) {
+                LosslessMetalRenderer::HeadlessPresentResult res;
+                if (!LosslessMetalRenderer::runHeadlessDynamicResizeSelfTest(
+                        w1, h1, w2, h2, gpu,
+                        { &preKey, &preDelta },
+                        { &postKey, &postDelta },
+                        res)) {
+                    QSKIP("Metal device not available on this runner");
+                }
+                QCOMPARE(res.accepted, expectedAccepted);
+                QCOMPARE(res.asyncFaults, 0u);
+                QCOMPARE(res.rejectedPublishes, static_cast<std::uint64_t>(0));
+                QCOMPARE(res.publishedFrames, static_cast<std::uint64_t>(4));
+                QCOMPARE(res.publishedWidth, w2);
+                QCOMPARE(res.publishedHeight, h2);
+                QCOMPARE(res.publishedBgra.size(), post1.size());
+                assertRgb24Match(res.publishedBgra, s2, post1, s2, w2, h2);
+            }
+        }
+    }
 };
 
 int runMetalLosslessTests(int argc, char** argv)

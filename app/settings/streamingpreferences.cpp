@@ -7,6 +7,7 @@
 #include <QCoreApplication>
 #include <QLocale>
 #include <QReadWriteLock>
+#include <QSet>
 #include <QtMath>
 
 #include <QtDebug>
@@ -285,6 +286,14 @@ void StreamingPreferences::reload()
         videoCodecConfig = VCC_AUTO;
         enableHdr = true;
     }
+
+    notifyPerPcOverridesChanged();
+}
+
+void StreamingPreferences::notifyPerPcOverridesChanged()
+{
+    ++m_PerPcOverridesRevision;
+    emit perPcOverridesChanged();
 }
 
 bool StreamingPreferences::retranslate()
@@ -657,6 +666,7 @@ void StreamingPreferences::setHostEncoderForHost(const QString& fingerprint, Hos
         }
         hostEncoderOverrides.remove(fingerprint);
         emit hostEncoderOverridesChanged();
+        notifyPerPcOverridesChanged();
         return;
     }
     if (hostEncoderOverrides.contains(fingerprint) && hostEncoderOverrides.value(fingerprint).toInt() == clamped) {
@@ -664,6 +674,7 @@ void StreamingPreferences::setHostEncoderForHost(const QString& fingerprint, Hos
     }
     hostEncoderOverrides.insert(fingerprint, clamped);
     emit hostEncoderOverridesChanged();
+    notifyPerPcOverridesChanged();
 }
 
 QString StreamingPreferences::hostAdapterOverride(const QString& fingerprint) const
@@ -675,6 +686,7 @@ void StreamingPreferences::setHostAdapterOverride(const QString& fingerprint, co
 {
     if (updatePerHostOverride(hostAdapterOverrides, fingerprint, adapterId)) {
         emit hostAdapterOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -687,6 +699,7 @@ void StreamingPreferences::setHostCaptureAdapterOverride(const QString& fingerpr
 {
     if (updatePerHostOverride(hostCaptureAdapterOverrides, fingerprint, adapterId)) {
         emit hostCaptureAdapterOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -707,6 +720,7 @@ void StreamingPreferences::setHostDisplayBackendOverride(const QString& fingerpr
             : QString();
     if (updatePerHostOverride(hostDisplayBackendOverrides, fingerprint, normalized)) {
         emit hostDisplayBackendOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -729,6 +743,7 @@ void StreamingPreferences::setAdaptiveRefinementForHost(const QString& fingerpri
         }
         hostAdaptiveRefinement.remove(fingerprint);
         emit hostAdaptiveRefinementChanged();
+        notifyPerPcOverridesChanged();
         return;
     }
     if (hostAdaptiveRefinement.value(fingerprint, false).toBool()) {
@@ -736,6 +751,7 @@ void StreamingPreferences::setAdaptiveRefinementForHost(const QString& fingerpri
     }
     hostAdaptiveRefinement.insert(fingerprint, true);
     emit hostAdaptiveRefinementChanged();
+    notifyPerPcOverridesChanged();
 }
 
 int StreamingPreferences::adaptiveRefinementToleranceForHost(const QString& fingerprint) const
@@ -763,6 +779,7 @@ void StreamingPreferences::setAdaptiveRefinementToleranceForHost(const QString& 
         }
         hostAdaptiveRefinementTolerance.remove(fingerprint);
         emit hostAdaptiveRefinementToleranceChanged();
+        notifyPerPcOverridesChanged();
         return;
     }
     if (hostAdaptiveRefinementTolerance.contains(fingerprint)) {
@@ -774,6 +791,7 @@ void StreamingPreferences::setAdaptiveRefinementToleranceForHost(const QString& 
     }
     hostAdaptiveRefinementTolerance.insert(fingerprint, clamped);
     emit hostAdaptiveRefinementToleranceChanged();
+    notifyPerPcOverridesChanged();
 }
 
 int StreamingPreferences::adaptiveRefinementThresholdFromPercent(int percent)
@@ -791,12 +809,23 @@ void StreamingPreferences::setMatchHostResolutionOverride(const QString& fingerp
 {
     if (updateBoolOverrideState(hostMatchResolutionOverrides, fingerprint, state)) {
         emit hostMatchResolutionOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
 bool StreamingPreferences::matchHostResolutionForHost(const QString& fingerprint) const
 {
     return resolveBoolOverride(hostMatchResolutionOverrides, fingerprint, matchHostResolution);
+}
+
+bool StreamingPreferences::effectiveMatchHostResolutionForHost(const QString& fingerprint) const
+{
+#ifdef Q_OS_DARWIN
+    if (!fingerprint.isEmpty() && effectiveVideoModeForHost(fingerprint) == VM_ADAPTIVE_REFINEMENT) {
+        return true;
+    }
+#endif
+    return matchHostResolutionForHost(fingerprint);
 }
 
 int StreamingPreferences::revertHostResolutionOverrideState(const QString& fingerprint) const
@@ -808,6 +837,7 @@ void StreamingPreferences::setRevertHostResolutionOverride(const QString& finger
 {
     if (updateBoolOverrideState(hostRevertResolutionOverrides, fingerprint, state)) {
         emit hostRevertResolutionOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -818,7 +848,15 @@ bool StreamingPreferences::revertHostResolutionForHost(const QString& fingerprin
 
 bool StreamingPreferences::effectiveRevertHostResolutionForHost(const QString& fingerprint) const
 {
-    return matchHostResolutionForHost(fingerprint) && revertHostResolutionForHost(fingerprint);
+    if (matchHostResolutionForHost(fingerprint)) {
+        return revertHostResolutionForHost(fingerprint);
+    }
+#ifdef Q_OS_DARWIN
+    if (!fingerprint.isEmpty() && effectiveVideoModeForHost(fingerprint) == VM_ADAPTIVE_REFINEMENT) {
+        return true;
+    }
+#endif
+    return false;
 }
 
 int StreamingPreferences::gameOptimizationsOverrideState(const QString& fingerprint) const
@@ -830,6 +868,7 @@ void StreamingPreferences::setGameOptimizationsOverride(const QString& fingerpri
 {
     if (updateBoolOverrideState(hostGameOptimizationsOverrides, fingerprint, state)) {
         emit hostGameOptimizationsOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -847,6 +886,7 @@ void StreamingPreferences::setQuitAppAfterOverride(const QString& fingerprint, i
 {
     if (updateBoolOverrideState(hostQuitAppAfterOverrides, fingerprint, state)) {
         emit hostQuitAppAfterOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -864,6 +904,7 @@ void StreamingPreferences::setPlayAudioOnHostOverride(const QString& fingerprint
 {
     if (updateBoolOverrideState(hostPlayAudioOverrides, fingerprint, state)) {
         emit hostPlayAudioOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -902,6 +943,9 @@ bool StreamingPreferences::clearHostOverrides(const QString& fingerprint)
     removeMapEntry(hostLosslessDecoderOverrides, [this]() { emit hostLosslessDecoderOverridesChanged(); });
     removeMapEntry(hostHdrOverrides, [this]() { emit hostHdrOverridesChanged(); });
     removeMapEntry(hostYuv444Overrides, [this]() { emit hostYuv444OverridesChanged(); });
+    if (changed) {
+        notifyPerPcOverridesChanged();
+    }
     return changed;
 }
 
@@ -914,6 +958,7 @@ void StreamingPreferences::setLosslessModeOverride(const QString& fingerprint, i
 {
     if (updateBoolOverrideState(hostLosslessModeOverrides, fingerprint, state)) {
         emit hostLosslessModeOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -931,6 +976,7 @@ void StreamingPreferences::setVideoDecoderOverride(const QString& fingerprint, i
 {
     if (updateEnumOverrideState(hostVideoDecoderOverrides, fingerprint, state, static_cast<int>(VDS_AUTO), isValidVideoDecoder)) {
         emit hostVideoDecoderOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -948,6 +994,7 @@ void StreamingPreferences::setVideoCodecOverride(const QString& fingerprint, int
 {
     if (updateEnumOverrideState(hostVideoCodecOverrides, fingerprint, state, static_cast<int>(VCC_AUTO), isValidVideoCodec)) {
         emit hostVideoCodecOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -965,6 +1012,7 @@ void StreamingPreferences::setRendererOverride(const QString& fingerprint, int s
 {
     if (updateEnumOverrideState(hostRendererOverrides, fingerprint, state, static_cast<int>(RS_AUTO), isValidRenderer)) {
         emit hostRendererOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -982,6 +1030,7 @@ void StreamingPreferences::setLosslessDecoderOverride(const QString& fingerprint
 {
     if (updateEnumOverrideState(hostLosslessDecoderOverrides, fingerprint, state, static_cast<int>(LDM_AUTO), isValidLosslessDecoder)) {
         emit hostLosslessDecoderOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -999,6 +1048,7 @@ void StreamingPreferences::setHdrOverride(const QString& fingerprint, int state)
 {
     if (updateBoolOverrideState(hostHdrOverrides, fingerprint, state)) {
         emit hostHdrOverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -1016,6 +1066,7 @@ void StreamingPreferences::setYuv444Override(const QString& fingerprint, int sta
 {
     if (updateBoolOverrideState(hostYuv444Overrides, fingerprint, state)) {
         emit hostYuv444OverridesChanged();
+        notifyPerPcOverridesChanged();
     }
 }
 
@@ -1091,6 +1142,11 @@ void StreamingPreferences::setVideoMode(VideoMode mode)
     setBoolAndNotify(enableLosslessMode, lossless, [this]() { emit enableLosslessModeChanged(); });
     setBoolAndNotify(enableHdr, hdr, [this]() { emit enableHdrChanged(); });
     setBoolAndNotify(enableYUV444, yuv444, [this]() { emit enableYUV444Changed(); });
+
+    if (hdr && videoCodecConfig == VCC_FORCE_H264) {
+        videoCodecConfig = VCC_AUTO;
+        emit videoCodecConfigChanged();
+    }
 }
 
 StreamingPreferences::VsyncMode StreamingPreferences::vsyncMode() const
@@ -1280,6 +1336,11 @@ void StreamingPreferences::setVideoModeForHost(const QString& fingerprint, int s
     setHdrOverride(fingerprint, hdr);
     setYuv444Override(fingerprint, yuv444);
     setAdaptiveRefinementForHost(fingerprint, adaptive);
+
+    if (hdr == 1 && videoCodecOverrideState(fingerprint) == static_cast<int>(VCC_FORCE_H264)) {
+        setVideoCodecOverride(fingerprint,
+                              videoCodecConfig == VCC_FORCE_H264 ? static_cast<int>(VCC_AUTO) : -1);
+    }
 }
 
 int StreamingPreferences::hostResolutionModeOverrideState(const QString& fingerprint) const
@@ -1325,6 +1386,101 @@ void StreamingPreferences::setHostResolutionModeForHost(const QString& fingerpri
 
     setMatchHostResolutionOverride(fingerprint, match);
     setRevertHostResolutionOverride(fingerprint, revert);
+}
+
+int StreamingPreferences::perPcOverrideCount(const QString& category) const
+{
+    auto countKeysWhere = [](const QList<const QVariantMap*>& maps, auto predicate) -> int {
+        QSet<QString> seen;
+        for (const QVariantMap* map : maps) {
+            if (!map) {
+                continue;
+            }
+            for (auto it = map->constBegin(); it != map->constEnd(); ++it) {
+                const QString& fp = it.key();
+                if (!fp.isEmpty() && !seen.contains(fp) && predicate(fp)) {
+                    seen.insert(fp);
+                }
+            }
+        }
+        return seen.size();
+    };
+
+    if (category == QLatin1String("hostResolution")) {
+        return countKeysWhere({&hostMatchResolutionOverrides, &hostRevertResolutionOverrides},
+                              [this](const QString& fp) { return hostResolutionModeOverrideState(fp) >= 0; });
+    }
+    if (category == QLatin1String("videoMode")) {
+        return countKeysWhere({&hostLosslessModeOverrides, &hostHdrOverrides, &hostYuv444Overrides, &hostAdaptiveRefinement},
+                              [this](const QString& fp) { return videoModeOverrideState(fp) >= 0; });
+    }
+    if (category == QLatin1String("losslessDecoder")) {
+        return countKeysWhere({&hostLosslessDecoderOverrides},
+                              [this](const QString& fp) { return losslessDecoderOverrideState(fp) >= 0; });
+    }
+    if (category == QLatin1String("muteHostSpeakers") || category == QLatin1String("playAudioOnHost")) {
+        return countKeysWhere({&hostPlayAudioOverrides},
+                              [this](const QString& fp) { return playAudioOnHostOverrideState(fp) >= 0; });
+    }
+    if (category == QLatin1String("gameOptimizations")) {
+        return countKeysWhere({&hostGameOptimizationsOverrides},
+                              [this](const QString& fp) { return gameOptimizationsOverrideState(fp) >= 0; });
+    }
+    if (category == QLatin1String("quitAppAfter")) {
+        return countKeysWhere({&hostQuitAppAfterOverrides},
+                              [this](const QString& fp) { return quitAppAfterOverrideState(fp) >= 0; });
+    }
+    if (category == QLatin1String("videoDecoder")) {
+        return countKeysWhere({&hostVideoDecoderOverrides},
+                              [this](const QString& fp) { return videoDecoderOverrideState(fp) >= 0; });
+    }
+    if (category == QLatin1String("videoCodec")) {
+        return countKeysWhere({&hostVideoCodecOverrides},
+                              [this](const QString& fp) { return videoCodecOverrideState(fp) >= 0; });
+    }
+    if (category == QLatin1String("renderer")) {
+        return countKeysWhere({&hostRendererOverrides},
+                              [this](const QString& fp) { return rendererOverrideState(fp) >= 0; });
+    }
+    if (category == QLatin1String("hostEncoder")) {
+        return countKeysWhere({&hostEncoderOverrides},
+                              [](const QString&) { return true; });
+    }
+    return 0;
+}
+
+bool StreamingPreferences::hasAnyPerPcLossyOverride() const
+{
+    QSet<QString> candidates;
+    const QList<const QVariantMap*> maps = {
+        &hostLosslessModeOverrides,
+        &hostHdrOverrides,
+        &hostYuv444Overrides,
+        &hostAdaptiveRefinement,
+        &hostVideoDecoderOverrides,
+        &hostVideoCodecOverrides,
+        &hostRendererOverrides
+    };
+    for (const QVariantMap* map : maps) {
+        for (auto it = map->constBegin(); it != map->constEnd(); ++it) {
+            if (!it.key().isEmpty()) {
+                candidates.insert(it.key());
+            }
+        }
+    }
+    for (const QString& fp : std::as_const(candidates)) {
+        const int vmState = videoModeOverrideState(fp);
+        if (vmState >= 0 && vmState != static_cast<int>(VM_LOSSLESS)) {
+            return true;
+        }
+        if (!losslessModeForHost(fp) &&
+            (videoDecoderOverrideState(fp) >= 0 ||
+             videoCodecOverrideState(fp) >= 0 ||
+             rendererOverrideState(fp) >= 0)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void StreamingPreferences::requestMicrophonePermission()

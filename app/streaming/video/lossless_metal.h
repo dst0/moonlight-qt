@@ -33,6 +33,7 @@ public:
                        std::uint64_t& outHashUs) override;
 
     void renderOnMainThread() override;
+    void setStreamSize(int width, int height) override;
     void stopWaiting() override;
     bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;
     void notifyOverlayUpdated(Overlay::OverlayType type) override;
@@ -77,6 +78,15 @@ public:
                                            const std::vector<const std::vector<std::uint8_t>*>& packets,
                                            HeadlessPresentResult& out);
 
+    static bool runHeadlessDynamicResizeSelfTest(int initialWidth,
+                                                 int initialHeight,
+                                                 int resizedWidth,
+                                                 int resizedHeight,
+                                                 bool useGpuCompute,
+                                                 const std::vector<const std::vector<std::uint8_t>*>& preResizePackets,
+                                                 const std::vector<const std::vector<std::uint8_t>*>& postResizePackets,
+                                                 HeadlessPresentResult& out);
+
     struct HeadlessInnerCheckResult
     {
         bool ringAcceptedWrongSize = true;        // gpuDecodeFrame() with the packet's own header
@@ -116,8 +126,8 @@ private:
 
     SDL_Window* m_Window = nullptr;
     Overlay::OverlayManager* m_OverlayManager = nullptr;
-    int m_StreamWidth = 0;
-    int m_StreamHeight = 0;
+    std::atomic<int> m_StreamWidth {0};
+    std::atomic<int> m_StreamHeight {0};
     bool m_EnableVsync = true;
     bool m_GpuPipelineReady = false;
     std::atomic_bool m_UsingGpuCompute {false};

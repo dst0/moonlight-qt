@@ -92,6 +92,14 @@ bool LosslessSdlRenderer::initialize(SDL_Window* window,
     return true;
 }
 
+void LosslessSdlRenderer::setStreamSize(int width, int height)
+{
+    QMutexLocker lk(&m_FrameMutex);
+    m_StreamWidth = width;
+    m_StreamHeight = height;
+    m_Decoder.set_expected_size(width, height);
+}
+
 bool LosslessSdlRenderer::presentPacket(const std::uint8_t* packet,
                                         std::size_t len,
                                         const sds::lossless::frame_header_t& hdr,
@@ -101,7 +109,14 @@ bool LosslessSdlRenderer::presentPacket(const std::uint8_t* packet,
                                         std::uint64_t& outDecodeUs,
                                         std::uint64_t& outHashUs)
 {
-    if (!matchesStreamSize(hdr, m_StreamWidth, m_StreamHeight)) {
+    int expectedW = 0;
+    int expectedH = 0;
+    {
+        QMutexLocker lk(&m_FrameMutex);
+        expectedW = m_StreamWidth;
+        expectedH = m_StreamHeight;
+    }
+    if (!matchesStreamSize(hdr, expectedW, expectedH)) {
         outHashOk = false;
         return false;
     }

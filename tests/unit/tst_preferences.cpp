@@ -689,6 +689,121 @@ private slots:
         QCOMPARE(prefs->fileTransferMode(), StreamingPreferences::FTM_OFF);
     }
 
+    void exclusivityOverridesAndPerPcCounts()
+    {
+        QTemporaryDir profileDir;
+        QVERIFY(profileDir.isValid());
+        QCoreApplication::setOrganizationName(QStringLiteral("SdsUnitTest"));
+        QCoreApplication::setApplicationName(QStringLiteral("ExclusivityOverridesTest"));
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profileDir.path());
+
+        StreamingPreferences* prefs = StreamingPreferences::get();
+        prefs->reload();
+        prefs->hostLosslessModeOverrides.clear();
+        prefs->hostAdaptiveRefinement.clear();
+        prefs->hostMatchResolutionOverrides.clear();
+        prefs->hostRevertResolutionOverrides.clear();
+        prefs->hostLosslessDecoderOverrides.clear();
+        prefs->hostPlayAudioOverrides.clear();
+        prefs->hostGameOptimizationsOverrides.clear();
+        prefs->hostQuitAppAfterOverrides.clear();
+        prefs->hostVideoDecoderOverrides.clear();
+        prefs->hostVideoCodecOverrides.clear();
+        prefs->hostRendererOverrides.clear();
+        prefs->hostEncoderOverrides.clear();
+        prefs->hostHdrOverrides.clear();
+        prefs->hostYuv444Overrides.clear();
+
+        // 1. 10-bit HDR modes auto-override global and per-PC H.264 codec selection
+        prefs->setVideoMode(StreamingPreferences::VM_STANDARD);
+        prefs->videoCodecConfig = StreamingPreferences::VCC_FORCE_H264;
+        QSignalSpy codecSpy(prefs, &StreamingPreferences::videoCodecConfigChanged);
+        prefs->setVideoMode(StreamingPreferences::VM_HDR);
+        QCOMPARE(prefs->videoCodecConfig, StreamingPreferences::VCC_AUTO);
+        QCOMPARE(codecSpy.count(), 1);
+
+        prefs->videoCodecConfig = StreamingPreferences::VCC_FORCE_H264;
+        prefs->setVideoMode(StreamingPreferences::VM_HDR_YUV444);
+        QCOMPARE(prefs->videoCodecConfig, StreamingPreferences::VCC_AUTO);
+        QCOMPARE(codecSpy.count(), 2);
+
+        const QString fpHdr = QStringLiteral("fp_excl_hdr");
+        prefs->setVideoCodecOverride(fpHdr, StreamingPreferences::VCC_FORCE_H264);
+        QCOMPARE(prefs->videoCodecOverrideState(fpHdr), static_cast<int>(StreamingPreferences::VCC_FORCE_H264));
+        prefs->setVideoModeForHost(fpHdr, StreamingPreferences::VM_HDR);
+        QVERIFY(prefs->videoCodecForHost(fpHdr) != StreamingPreferences::VCC_FORCE_H264);
+
+        // 2. Adaptive Lossless Text forces effective host resolution matching on Darwin
+        //    (and defaults to revert=true when HRM_OFF was selected, while preserving HRM_MATCH_KEEP -> revert=false)
+        const QString fpAdapt = QStringLiteral("fp_excl_adapt");
+        prefs->setHostResolutionMode(StreamingPreferences::HRM_OFF);
+        prefs->setVideoModeForHost(fpAdapt, StreamingPreferences::VM_ADAPTIVE_REFINEMENT);
+#ifdef Q_OS_DARWIN
+        QVERIFY(prefs->effectiveMatchHostResolutionForHost(fpAdapt));
+        QVERIFY(prefs->effectiveRevertHostResolutionForHost(fpAdapt));
+#else
+        QCOMPARE(prefs->effectiveMatchHostResolutionForHost(fpAdapt), prefs->matchHostResolutionForHost(fpAdapt));
+#endif
+        prefs->setHostResolutionModeForHost(fpAdapt, StreamingPreferences::HRM_MATCH_KEEP);
+        QVERIFY(prefs->effectiveMatchHostResolutionForHost(fpAdapt));
+        QVERIFY(!prefs->effectiveRevertHostResolutionForHost(fpAdapt));
+
+        prefs->setHostResolutionModeForHost(fpAdapt, StreamingPreferences::HRM_MATCH_REVERT);
+        QVERIFY(prefs->effectiveMatchHostResolutionForHost(fpAdapt));
+        QVERIFY(prefs->effectiveRevertHostResolutionForHost(fpAdapt));
+
+        QVERIFY(prefs->clearHostOverrides(fpHdr));
+        QVERIFY(prefs->clearHostOverrides(fpAdapt));
+
+        // 3. Per-PC override counts, hasAnyPerPcLossyOverride, and perPcOverridesChanged signal
+        QSignalSpy perPcSpy(prefs, &StreamingPreferences::perPcOverridesChanged);
+        const int revBefore = prefs->perPcOverridesRevision();
+
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("videoMode")), 0);
+        QVERIFY(!prefs->hasAnyPerPcLossyOverride());
+
+        const QString fp1 = QStringLiteral("fp_count_1");
+        const QString fp2 = QStringLiteral("fp_count_2");
+
+        prefs->setVideoMode(StreamingPreferences::VM_LOSSLESS);
+        prefs->setVideoModeForHost(fp1, StreamingPreferences::VM_LOSSLESS);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("videoMode")), 1);
+        QVERIFY(!prefs->hasAnyPerPcLossyOverride());
+        QVERIFY(perPcSpy.count() >= 1);
+        QVERIFY(prefs->perPcOverridesRevision() > revBefore);
+
+        prefs->setVideoModeForHost(fp2, StreamingPreferences::VM_STANDARD);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("videoMode")), 2);
+        QVERIFY(prefs->hasAnyPerPcLossyOverride());
+
+        prefs->setHostResolutionModeForHost(fp1, StreamingPreferences::HRM_MATCH_REVERT);
+        prefs->setLosslessDecoderOverride(fp1, StreamingPreferences::LDM_GPU);
+        prefs->setPlayAudioOnHostOverride(fp1, 1);
+        prefs->setGameOptimizationsOverride(fp1, 1);
+        prefs->setQuitAppAfterOverride(fp1, 1);
+        prefs->setVideoDecoderOverride(fp1, StreamingPreferences::VDS_FORCE_HARDWARE);
+        prefs->setVideoCodecOverride(fp1, StreamingPreferences::VCC_FORCE_HEVC);
+        prefs->setRendererOverride(fp1, StreamingPreferences::RS_METAL);
+        prefs->setHostEncoderForHost(fp1, StreamingPreferences::HEC_SOFTWARE);
+
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("hostResolution")), 1);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("losslessDecoder")), 1);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("muteHostSpeakers")), 1);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("gameOptimizations")), 1);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("quitAppAfter")), 1);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("videoDecoder")), 1);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("videoCodec")), 1);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("renderer")), 1);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("hostEncoder")), 1);
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("unknownCategory")), 0);
+
+        QVERIFY(prefs->clearHostOverrides(fp1));
+        QVERIFY(prefs->clearHostOverrides(fp2));
+        QCOMPARE(prefs->perPcOverrideCount(QStringLiteral("videoMode")), 0);
+        QVERIFY(!prefs->hasAnyPerPcLossyOverride());
+    }
+
 private:
     QString m_OrigOrg;
     QString m_OrigApp;

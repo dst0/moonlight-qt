@@ -1660,6 +1660,150 @@ private slots:
         QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(0));
     }
 
+    void boundedDesktopResizeAdaptsOnKeyframeAndStillRejectsOutOfBounds()
+    {
+        // 1. With allowBoundedDesktopResize = true and negotiated 1920x1080:
+        //    - An immediate 2560x1440 keyframe + 2560x1440 delta are accepted without mismatch.
+        //    - A transient mid-resize 1280x720 non-keyframe delta is discarded cleanly without
+        //      disconnecting or counting sizeMismatch/allocationDrop, and requests a keyframe.
+        //    - The following 1280x720 keyframe + 1280x720 delta are accepted and decode bit-exact.
+        {
+            const int negW = 1920, negH = 1080;
+            const int wA = 2560, hA = 1440;
+            const int wB = 1280, hB = 720;
+
+            std::vector<uint8_t> fA1 = makeSolidBgra(wA, hA, 24, 68, 132);
+            fillRectBgra(fA1, wA, 120, 80, 320, 200, 210, 140, 45);
+            std::vector<uint8_t> fA2 = fA1;
+            fillRectBgra(fA2, wA, 600, 400, 160, 120, 50, 220, 110);
+
+            std::vector<uint8_t> fB0 = makeSolidBgra(wB, hB, 80, 40, 120);
+            std::vector<uint8_t> fB1 = fB0;
+            fillRectBgra(fB1, wB, 64, 64, 256, 160, 240, 200, 60);
+            std::vector<uint8_t> fB2 = fB1;
+            fillRectBgra(fB2, wB, 400, 220, 128, 96, 30, 180, 220);
+
+            sds::lossless::cpu_encoder_t encA(2);
+            std::vector<uint8_t> pktA1Key, pktA2Delta;
+            QVERIFY(encA.encode_frame(fA1.data(), wA * 4, wA, hA, 1, 1000,
+                                      sds::lossless::hash_algo_e::crc32c, true, pktA1Key));
+            QVERIFY(encA.encode_frame(fA2.data(), wA * 4, wA, hA, 2, 2000,
+                                      sds::lossless::hash_algo_e::crc32c, false, pktA2Delta));
+
+            sds::lossless::cpu_encoder_t encB(2);
+            std::vector<uint8_t> pktB0UnusedKey, pktB1TransientDelta, pktB2Key, pktB3Delta;
+            QVERIFY(encB.encode_frame(fB0.data(), wB * 4, wB, hB, 10, 2500,
+                                      sds::lossless::hash_algo_e::crc32c, true, pktB0UnusedKey));
+            QVERIFY(encB.encode_frame(fB1.data(), wB * 4, wB, hB, 3, 3000,
+                                      sds::lossless::hash_algo_e::crc32c, false, pktB1TransientDelta));
+            QVERIFY(encB.encode_frame(fB1.data(), wB * 4, wB, hB, 4, 4000,
+                                      sds::lossless::hash_algo_e::crc32c, true, pktB2Key));
+            QVERIFY(encB.encode_frame(fB2.data(), wB * 4, wB, hB, 5, 5000,
+                                      sds::lossless::hash_algo_e::crc32c, false, pktB3Delta));
+
+            LoopbackLosslessHost host("host-bounded-resize", "cli-bounded-resize");
+            QVERIFY(host.listen());
+            host.onUpgrade = [&](QTcpSocket* sock) {
+                sock->write(toBytes(pktA1Key));
+                sock->write(toBytes(pktA2Delta));
+                sock->write(toBytes(pktB1TransientDelta));
+                sock->write(toBytes(pktB2Key));
+                sock->write(toBytes(pktB3Delta));
+            };
+
+            SdsLosslessClient::Config cfg = host.clientConfig(negW, negH);
+            cfg.allowBoundedDesktopResize = true;
+
+            SdsLosslessClient client(cfg);
+            client.start();
+
+            std::vector<SdsLosslessClient::FramePacket> received;
+            QVERIFY(pumpUntil([&] {
+                SdsLosslessClient::FramePacket out;
+                while (client.popFrame(out, 2)) {
+                    received.push_back(std::move(out));
+                }
+                return received.size() == 4 &&
+                       host.controlCount(sds::lossless::control_msg_e::request_keyframe) >= 2;
+            }, 8000));
+            client.stop();
+
+            QCOMPARE(host.upgrades, 1);
+            QCOMPARE(client.sizeMismatchCount(), static_cast<std::uint64_t>(0));
+            QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(0));
+            QVERIFY(!client.persistentSizeMismatch(0, nullptr, nullptr));
+            QCOMPARE(received.size(), static_cast<std::size_t>(4));
+            QCOMPARE(received[0].header.frame_id, static_cast<std::uint64_t>(1));
+            QCOMPARE(received[1].header.frame_id, static_cast<std::uint64_t>(2));
+            QCOMPARE(received[2].header.frame_id, static_cast<std::uint64_t>(4));
+            QCOMPARE(received[3].header.frame_id, static_cast<std::uint64_t>(5));
+
+            sds::lossless::cpu_decoder_t dec(2);
+            dec.set_expected_size(wA, hA);
+            for (std::size_t i = 0; i < 2; ++i) {
+                sds::lossless::decode_stats_t stats {};
+                QVERIFY(dec.decode_frame(reinterpret_cast<const uint8_t*>(received[i].bytes.constData()),
+                                         static_cast<std::size_t>(received[i].bytes.size()),
+                                         true, nullptr, &stats));
+                QVERIFY(stats.hash_verified);
+                QVERIFY(stats.hash_matched);
+            }
+            assertRgb24Equal(dec.current_bgra(), dec.stride(), fA2.data(), wA * 4, wA, hA);
+
+            dec.set_expected_size(wB, hB);
+            for (std::size_t i = 2; i < 4; ++i) {
+                sds::lossless::decode_stats_t stats {};
+                QVERIFY(dec.decode_frame(reinterpret_cast<const uint8_t*>(received[i].bytes.constData()),
+                                         static_cast<std::size_t>(received[i].bytes.size()),
+                                         true, nullptr, &stats));
+                QVERIFY(stats.hash_verified);
+                QVERIFY(stats.hash_matched);
+            }
+            assertRgb24Equal(dec.current_bgra(), dec.stride(), fB2.data(), wB * 4, wB, hB);
+        }
+
+        // 2. Out-of-bounds keyframes (16384x16384 and < 64x64) are STILL rejected on their header
+        //    before allocating or queueing even when allowBoundedDesktopResize = true.
+        const std::pair<std::uint16_t, std::uint16_t> badDims[] = {
+            { 16384u, 16384u },
+            { 32u, 32u },
+        };
+        for (const auto& [badW, badH] : badDims) {
+            LoopbackLosslessHost host("host-oob-resize", "cli-oob-resize");
+            QVERIFY(host.listen());
+            sds::lossless::frame_header_t hdr {};
+            hdr.flags = sds::lossless::FLAG_KEYFRAME;
+            hdr.frame_id = 1;
+            hdr.width = badW;
+            hdr.height = badH;
+            const std::uint32_t tilesX = (badW + sds::lossless::TILE_SIZE - 1u) / sds::lossless::TILE_SIZE;
+            const std::uint32_t tilesY = (badH + sds::lossless::TILE_SIZE - 1u) / sds::lossless::TILE_SIZE;
+            hdr.dirty_tile_count = tilesX * tilesY;
+            hdr.payload_len = 4096u;
+            std::array<uint8_t, sds::lossless::HEADER_SIZE> raw {};
+            sds::lossless::write_frame_header(raw.data(), hdr);
+            host.onUpgrade = [&](QTcpSocket* sock) {
+                sock->write(reinterpret_cast<const char*>(raw.data()), static_cast<qint64>(raw.size()));
+                sock->write(QByteArray(4096, '\x5a'));
+            };
+
+            SdsLosslessClient::Config cfg = host.clientConfig(1920, 1080);
+            cfg.allowBoundedDesktopResize = true;
+
+            FailRxAllocations failAll(1);
+            SdsLosslessClient::s_RxAllocationAttempts.store(0);
+            SdsLosslessClient client(cfg);
+            client.start();
+            QVERIFY(pumpUntil([&] { return client.sizeMismatchCount() > 0; }, 5000));
+            client.stop();
+
+            QCOMPARE(client.sizeMismatchCount(), static_cast<std::uint64_t>(1));
+            QCOMPARE(SdsLosslessClient::s_RxAllocationAttempts.load(), static_cast<std::uint64_t>(0));
+            QCOMPARE(client.allocationDropCount(), static_cast<std::uint64_t>(0));
+            QCOMPARE(client.queuedFrameCount(), static_cast<std::size_t>(0));
+        }
+    }
+
     void zeroCopyReceiveDropsFrameOnAllocationFailure()
     {
         // bad_alloc on the zero-copy receive path drops only that frame: its payload is

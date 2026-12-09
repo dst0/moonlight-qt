@@ -31,6 +31,7 @@
 #include "backend/nvcomputer.h"
 #include "backend/nvhttp.h"
 #include "gui/qmlnetworkpolicy.h"
+#include "settings/streamingpreferences.h"
 #include "tests.h"
 
 namespace {
@@ -143,6 +144,27 @@ signals:
     void launchWarningsChanged();
 };
 
+class SdsTestStubComputerModel : public QObject
+{
+    Q_OBJECT
+public:
+    using QObject::QObject;
+};
+
+class SdsTestStubAppModel : public QObject
+{
+    Q_OBJECT
+public:
+    using QObject::QObject;
+};
+
+class SdsTestStubSingletonObject : public QObject
+{
+    Q_OBJECT
+public:
+    using QObject::QObject;
+};
+
 namespace {
 
 void ensureQmlTestStubsRegistered()
@@ -150,9 +172,20 @@ void ensureQmlTestStubsRegistered()
     static bool registered = false;
     static SdsTestStubGamepadNavigation nav;
     static SdsTestStubSystemProperties props;
+    static SdsTestStubSingletonObject computerMgr;
+    static SdsTestStubSingletonObject streamSessionMgr;
+    static SdsTestStubSingletonObject updateMgr;
     if (!registered) {
+        StreamingPreferences* prefs = StreamingPreferences::get();
+        QQmlEngine::setObjectOwnership(prefs, QQmlEngine::CppOwnership);
         qmlRegisterSingletonInstance("SdlGamepadKeyNavigation", 1, 0, "SdlGamepadKeyNavigation", &nav);
         qmlRegisterSingletonInstance("SystemProperties", 1, 0, "SystemProperties", &props);
+        qmlRegisterSingletonInstance("StreamingPreferences", 1, 0, "StreamingPreferences", prefs);
+        qmlRegisterSingletonInstance("ComputerManager", 1, 0, "ComputerManager", &computerMgr);
+        qmlRegisterSingletonInstance("StreamSessionManager", 1, 0, "StreamSessionManager", &streamSessionMgr);
+        qmlRegisterSingletonInstance("UpdateManager", 1, 0, "UpdateManager", &updateMgr);
+        qmlRegisterType<SdsTestStubComputerModel>("ComputerModel", 1, 0, "ComputerModel");
+        qmlRegisterType<SdsTestStubAppModel>("AppModel", 1, 0, "AppModel");
         qmlRegisterType<SdsTestStubSession>("Session", 1, 0, "Session");
         registered = true;
     }
@@ -793,6 +826,29 @@ private slots:
             QCOMPARE(sess.finishPickerCalls, 1);
             QCOMPARE(win->property("visible").toBool(), false);
             QCOMPARE(win->property("visibleChanges").toInt(), changesBefore);
+        }
+    }
+
+    void settingsAndPcViewQmlCompileCleanly()
+    {
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = sourceRoot() + QStringLiteral("/app/gui");
+        ensureQmlTestStubsRegistered();
+        if (QQuickStyle::name() != QLatin1String("Material")) {
+            QQuickStyle::setStyle(QStringLiteral("Material"));
+        }
+
+        QQmlEngine engine;
+        QmlNetworkPolicy::install(engine);
+        for (const QString& qmlName : { QStringLiteral("SettingsView.qml"),
+                                        QStringLiteral("PcView.qml") }) {
+            const QString path = guiDir + QLatin1Char('/') + qmlName;
+            QVERIFY2(QFile::exists(path), qPrintable(path));
+            QQmlComponent component(&engine, QUrl::fromLocalFile(path));
+            QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+            QVERIFY2(component.errors().isEmpty(), qPrintable(component.errorString()));
         }
     }
 };

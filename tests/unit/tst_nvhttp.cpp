@@ -390,6 +390,31 @@ private slots:
                     true, pc.sdsDisplayBackends, QString());
         QVERIFY(!emptyBackendOmitted.contains(QStringLiteral("sdsDisplayBackend")));
 
+        // Host encoder capability filtering falls back unsupported saved encoders to auto
+        const QStringList vaapiAndSw{QStringLiteral("vaapi"), QStringLiteral("software")};
+        QCOMPARE(SdsLaunch::effectiveHostEncoder(StreamingPreferences::HEC_HARDWARE_VAAPI, vaapiAndSw),
+                 StreamingPreferences::HEC_HARDWARE_VAAPI);
+        QCOMPARE(SdsLaunch::effectiveHostEncoder(StreamingPreferences::HEC_HARDWARE_VULKAN, vaapiAndSw),
+                 StreamingPreferences::HEC_AUTO);
+        QCOMPARE(SdsLaunch::effectiveHostEncoder(StreamingPreferences::HEC_HARDWARE_VULKAN, QStringList()),
+                 StreamingPreferences::HEC_HARDWARE_VULKAN);
+
+        const QString supportedEncoderLaunch = SdsLaunch::buildLaunchExtraQueryParams(
+                    false, true, true, StreamingPreferences::HEC_HARDWARE_VAAPI,
+                    pc.sdsAdapters, QString(), false, false, false,
+                    false, QString(),
+                    false, QStringList(), QString(),
+                    vaapiAndSw);
+        QVERIFY(supportedEncoderLaunch.contains(QStringLiteral("&sdsEncoder=vaapi")));
+
+        const QString unsupportedEncoderFallback = SdsLaunch::buildLaunchExtraQueryParams(
+                    false, true, true, StreamingPreferences::HEC_HARDWARE_VULKAN,
+                    pc.sdsAdapters, QString(), false, false, false,
+                    false, QString(),
+                    false, QStringList(), QString(),
+                    vaapiAndSw);
+        QVERIFY(unsupportedEncoderFallback.contains(QStringLiteral("&sdsEncoder=auto")));
+
         // Default display backend not present in sdsDisplayBackends must be rejected
         const QString mismatchedDefaultInfo = QStringLiteral(
             "<root status_code=\"200\">"
@@ -534,6 +559,86 @@ private slots:
         QVERIFY(capturedRequests[7].contains(QStringLiteral("sdsLosslessMode=1")));
         QVERIFY(!capturedRequests[7].contains(QStringLiteral("sdsTileRefinement")));
         QVERIFY(!capturedRequests[7].contains(QStringLiteral("sdsTileRefinementThreshold")));
+    }
+
+    void startAppParsesBoundedEvenSdsStreamResolution()
+    {
+        int outW = 0, outH = 0;
+        QVERIFY(NvHTTP::parseSdsStreamResolution(
+            QStringLiteral("<root status_code=\"200\"><sdsStreamWidth>2560</sdsStreamWidth><sdsStreamHeight>1440</sdsStreamHeight></root>"),
+            outW, outH));
+        QCOMPARE(outW, 2560);
+        QCOMPARE(outH, 1440);
+
+        // Odd, missing, or out-of-bounds (< 64 or > 7680x4320) dimensions are rejected
+        QVERIFY(!NvHTTP::parseSdsStreamResolution(
+            QStringLiteral("<root status_code=\"200\"><sdsStreamWidth>2561</sdsStreamWidth><sdsStreamHeight>1440</sdsStreamHeight></root>"),
+            outW, outH));
+        QVERIFY(!NvHTTP::parseSdsStreamResolution(
+            QStringLiteral("<root status_code=\"200\"><sdsStreamWidth>32</sdsStreamWidth><sdsStreamHeight>32</sdsStreamHeight></root>"),
+            outW, outH));
+        QVERIFY(!NvHTTP::parseSdsStreamResolution(
+            QStringLiteral("<root status_code=\"200\"><sdsStreamWidth>16384</sdsStreamWidth><sdsStreamHeight>16384</sdsStreamHeight></root>"),
+            outW, outH));
+        QVERIFY(!NvHTTP::parseSdsStreamResolution(
+            QStringLiteral("<root status_code=\"200\"><sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0></root>"),
+            outW, outH));
+
+        // End-to-end startApp updates STREAM_CONFIGURATION on Sunshine (!isGfe) and ignores GFE or invalid values
+        const TestCert pinned = TestCerts::makeSelfSigned("Pinned StreamRes Host");
+        QSslServer httpsServer;
+        QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();
+        sslCfg.setLocalCertificate(pinned.cert());
+        sslCfg.setPrivateKey(pinned.key());
+        sslCfg.setPeerVerifyMode(QSslSocket::VerifyNone);
+        httpsServer.setSslConfiguration(sslCfg);
+        QVERIFY(httpsServer.listen(QHostAddress::LocalHost));
+
+        QByteArray nextXmlBody = "<root status_code=\"200\"><sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0>"
+                                 "<sdsStreamWidth>2560</sdsStreamWidth><sdsStreamHeight>1440</sdsStreamHeight></root>";
+        connect(&httpsServer, &QSslServer::pendingConnectionAvailable, &httpsServer, [&]() {
+            while (QTcpSocket* socket = httpsServer.nextPendingConnection()) {
+                connect(socket, &QTcpSocket::readyRead, socket, [socket, &nextXmlBody]() {
+                    if (socket->property("responded").toBool()) return;
+                    const auto req = socket->property("req").toByteArray() + socket->readAll();
+                    if (!req.contains("\r\n\r\n")) {
+                        socket->setProperty("req", req);
+                        return;
+                    }
+                    socket->setProperty("responded", true);
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(nextXmlBody.size()) +
+                                  "\r\nConnection: close\r\n\r\n" + nextXmlBody);
+                    socket->disconnectFromHost();
+                });
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            }
+        });
+
+        NvHTTP http(NvAddress("127.0.0.1", 47989), httpsServer.serverPort(), pinned.cert(), true);
+        STREAM_CONFIGURATION cfg{};
+        cfg.width = 1920;
+        cfg.height = 1080;
+        cfg.fps = 60;
+        cfg.supportedVideoFormats = VIDEO_FORMAT_H264;
+
+        QString rtspUrl;
+        http.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false, rtspUrl);
+        QCOMPARE(cfg.width, 2560);
+        QCOMPARE(cfg.height, 1440);
+
+        // GFE responses never mutate cfg.width/cfg.height via sdsStreamWidth/Height
+        cfg.width = 1920;
+        cfg.height = 1080;
+        http.startApp(QStringLiteral("launch"), true, 1, &cfg, false, false, 0, false, rtspUrl);
+        QCOMPARE(cfg.width, 1920);
+        QCOMPARE(cfg.height, 1080);
+
+        // Out-of-bounds response leaves cfg.width/cfg.height untouched
+        nextXmlBody = "<root status_code=\"200\"><sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0>"
+                      "<sdsStreamWidth>16384</sdsStreamWidth><sdsStreamHeight>16384</sdsStreamHeight></root>";
+        http.startApp(QStringLiteral("resume"), false, 1, &cfg, false, false, 0, false, rtspUrl);
+        QCOMPARE(cfg.width, 1920);
+        QCOMPARE(cfg.height, 1080);
     }
 
     void sdsBuildCommitAndVersionParsing()

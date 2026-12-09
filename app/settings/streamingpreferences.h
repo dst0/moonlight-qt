@@ -276,6 +276,11 @@ public:
     Q_PROPERTY(QVariantMap hostLosslessDecoderOverrides MEMBER hostLosslessDecoderOverrides NOTIFY hostLosslessDecoderOverridesChanged)
     Q_PROPERTY(QVariantMap hostHdrOverrides MEMBER hostHdrOverrides NOTIFY hostHdrOverridesChanged)
     Q_PROPERTY(QVariantMap hostYuv444Overrides MEMBER hostYuv444Overrides NOTIFY hostYuv444OverridesChanged)
+    Q_PROPERTY(int perPcOverridesRevision READ perPcOverridesRevision NOTIFY perPcOverridesChanged)
+
+    int perPcOverridesRevision() const { return m_PerPcOverridesRevision; }
+    Q_INVOKABLE int perPcOverrideCount(const QString& category) const;
+    Q_INVOKABLE bool hasAnyPerPcLossyOverride() const;
 
     Q_INVOKABLE bool retranslate();
     Q_INVOKABLE HostEncoderConfig hostEncoderForHost(const QString& fingerprint) const;
@@ -295,6 +300,7 @@ public:
     Q_INVOKABLE int matchHostResolutionOverrideState(const QString& fingerprint) const;
     Q_INVOKABLE void setMatchHostResolutionOverride(const QString& fingerprint, int state);
     Q_INVOKABLE bool matchHostResolutionForHost(const QString& fingerprint) const;
+    Q_INVOKABLE bool effectiveMatchHostResolutionForHost(const QString& fingerprint) const;
     Q_INVOKABLE int revertHostResolutionOverrideState(const QString& fingerprint) const;
     Q_INVOKABLE void setRevertHostResolutionOverride(const QString& fingerprint, int state);
     Q_INVOKABLE bool revertHostResolutionForHost(const QString& fingerprint) const;
@@ -548,12 +554,15 @@ signals:
     void hostLosslessDecoderOverridesChanged();
     void hostHdrOverridesChanged();
     void hostYuv444OverridesChanged();
+    void perPcOverridesChanged();
 
 private:
     explicit StreamingPreferences(QQmlEngine *qmlEngine);
 
+    void notifyPerPcOverridesChanged();
     QString getSuffixFromLanguage(Language lang);
 
     QQmlEngine* m_QmlEngine;
+    int m_PerPcOverridesRevision = 0;
 };
 
