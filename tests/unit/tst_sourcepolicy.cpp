@@ -1039,6 +1039,46 @@ private slots:
         QVERIFY(pollBody.contains(QStringLiteral("CertPinning::enforce(reply, target.serverCert)")));
         QCOMPARE(manager.count(QStringLiteral("m_Nam->get(")), 1);
     }
+
+    void qt6OnlyQmlResourcesAreGatedAndInfoPlistIsRaceFree()
+    {
+        const QString qmlQrc = readFile(sourceRoot() + QStringLiteral("/app/qml.qrc"));
+        const QString qmlQt6Qrc = readFile(sourceRoot() + QStringLiteral("/app/qml_qt6.qrc"));
+        const QString appPro = readFile(sourceRoot() + QStringLiteral("/app/app.pro"));
+        QVERIFY(!qmlQrc.isEmpty());
+        QVERIFY(!qmlQt6Qrc.isEmpty());
+        QVERIFY(!appPro.isEmpty());
+
+        // Qt 5 qtquickcompiler and SDS_STARTUP_SMOKE_TEST (:/gui) must never compile Qt 6 versionless imports
+        QVERIFY(!qmlQrc.contains(QStringLiteral("StreamSegueFileDialogQt6.qml")));
+        QVERIFY(qmlQt6Qrc.contains(QStringLiteral("gui/StreamSegueFileDialogQt6.qml")));
+        QVERIFY(QFile::exists(sourceRoot() + QStringLiteral("/app/gui/StreamSegueFileDialogQt6.qml")));
+        QVERIFY(appPro.contains(QStringLiteral("greaterThan(QT_MAJOR_VERSION, 5): RESOURCES += qml_qt6.qrc")));
+
+        // Info.plist generation in app.pro must create $$OUT_PWD first, write atomically via mv -f,
+        // and never truncate Info.plist from a racing QMAKE_POST_LINK rule during parallel make -j.
+        const qsizetype macxBlock = appPro.indexOf(QStringLiteral("QMAKE_INFO_PLIST = $$OUT_PWD/Info.plist"));
+        QVERIFY(macxBlock > 0);
+        const qsizetype mkpathAt = appPro.lastIndexOf(QStringLiteral("mkpath($$OUT_PWD)"), macxBlock);
+        const qsizetype systemAt = appPro.lastIndexOf(QStringLiteral("system(sed "), macxBlock);
+        QVERIFY(mkpathAt > 0 && systemAt > mkpathAt && macxBlock > systemAt);
+        const QString plistGen = appPro.mid(mkpathAt, macxBlock - mkpathAt);
+        QVERIFY(plistGen.contains(QStringLiteral("mv -f")));
+        QVERIFY(!appPro.contains(QStringLiteral("QMAKE_POST_LINK")));
+
+        // Early Session::initialize() failure paths must clear any pending focus request
+        const QString sessionCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/streaming/session.cpp")));
+        const qsizetype initStart = sessionCpp.indexOf(QStringLiteral("bool Session::initialize(QQuickWindow* qtWindow)"));
+        const qsizetype initEnd = sessionCpp.indexOf(QStringLiteral("\nvoid Session::emitLaunchWarning("), initStart);
+        QVERIFY(initStart >= 0 && initEnd > initStart);
+        const QString initBody = sessionCpp.mid(initStart, initEnd - initStart);
+        const qsizetype clearCall = initBody.indexOf(QStringLiteral("Session::clearPendingFocus()"));
+        const qsizetype firstReturnFalse = initBody.indexOf(QStringLiteral("return false;"));
+        const qsizetype disarm = initBody.lastIndexOf(QStringLiteral(".armed = false;"));
+        const qsizetype finalReturnTrue = initBody.lastIndexOf(QStringLiteral("return true;"));
+        QVERIFY(clearCall > 0 && firstReturnFalse > clearCall);
+        QVERIFY(disarm > firstReturnFalse && finalReturnTrue > disarm);
+    }
 };
 
 int runSourcePolicyTests(int argc, char** argv)
