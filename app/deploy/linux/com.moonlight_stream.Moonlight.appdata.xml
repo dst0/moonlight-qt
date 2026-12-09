@@ -51,6 +51,11 @@
 	</screenshots>
 
 	<releases>
+		<release version="6.3.2" date="2026-12-10">
+			<description>
+				<p>Secure Desktop Stream release 6.3.2.</p>
+			</description>
+		</release>
 		<release version="6.3.1" date="2026-12-09">
 			<description>
 				<p>Secure Desktop Stream release 6.3.1.</p>
