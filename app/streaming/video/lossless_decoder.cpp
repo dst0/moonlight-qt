@@ -299,6 +299,7 @@ bool LosslessVideoDecoder::initialize(PDECODER_PARAMETERS params)
     cfg.clientCursor = params->losslessClientCursor;
     cfg.expectedWidth = params->width;
     cfg.expectedHeight = params->height;
+    cfg.allowBoundedDesktopResize = true;
 
     auto onCursorReady = [this]() {
         if (!m_Stopping.load(std::memory_order_acquire) &&
@@ -479,6 +480,8 @@ int LosslessVideoDecoder::decodeThreadProc(void* context)
 void LosslessVideoDecoder::runDecodeLoop()
 {
     const bool verifyHash = (m_Params.losslessHashMode != StreamingPreferences::LHM_OFF);
+    const int initialNegotiatedW = m_Params.width;
+    const int initialNegotiatedH = m_Params.height;
 
     auto pushRenderEvent = [this]() {
         if (!m_RenderPending.exchange(true, std::memory_order_acq_rel)) {
@@ -528,7 +531,7 @@ void LosslessVideoDecoder::runDecodeLoop()
                      w, h, m_Params.width, m_Params.height);
         if (Session* s = Session::get()) {
             s->terminateWithError(QObject::tr("The host sent %1x%2 lossless video, but this stream was set up for %3x%4. "
-                                              "Enable \"Match host resolution while streaming\" for this PC or choose the host's resolution.")
+                                              "Enable \"Host resolution matching\" for this PC or choose the host's resolution.")
                                       .arg(w).arg(h).arg(m_Params.width).arg(m_Params.height));
         }
         return true;
@@ -594,10 +597,51 @@ void LosslessVideoDecoder::runDecodeLoop()
         if (m_Stopping.load(std::memory_order_acquire)) {
             break;
         }
-        if (static_cast<int>(pkt.header.width) != m_Params.width ||
-            static_cast<int>(pkt.header.height) != m_Params.height) {
-            // SdsLosslessClient never queues such a frame; refuse it here as well.
-            continue;
+        const int pktW = static_cast<int>(pkt.header.width);
+        const int pktH = static_cast<int>(pkt.header.height);
+        const int curW = m_StreamWidth.load(std::memory_order_acquire);
+        const int curH = m_StreamHeight.load(std::memory_order_acquire);
+        if (pktW != curW || pktH != curH) {
+            const int maxW = std::max(initialNegotiatedW, SdsLosslessClient::Config::kMaxDesktopWidth);
+            const int maxH = std::max(initialNegotiatedH, SdsLosslessClient::Config::kMaxDesktopHeight);
+            const std::uint64_t maxPixels = std::max<std::uint64_t>(
+                static_cast<std::uint64_t>(initialNegotiatedW) * static_cast<std::uint64_t>(initialNegotiatedH),
+                static_cast<std::uint64_t>(SdsLosslessClient::Config::kMaxDesktopWidth) *
+                    static_cast<std::uint64_t>(SdsLosslessClient::Config::kMaxDesktopHeight));
+            const bool validBoundedKeyframe =
+                (pkt.header.flags & sds::lossless::FLAG_KEYFRAME) != 0 &&
+                pktW >= SdsLosslessClient::Config::kMinDesktopDim &&
+                pktH >= SdsLosslessClient::Config::kMinDesktopDim &&
+                pktW <= maxW &&
+                pktH <= maxH &&
+                (static_cast<std::uint64_t>(pktW) * static_cast<std::uint64_t>(pktH) <= maxPixels);
+            if (!validBoundedKeyframe) {
+                continue;
+            }
+
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "LosslessVideoDecoder: adapting stream resolution from %dx%d to %dx%d on keyframe #%llu",
+                        curW, curH, pktW, pktH,
+                        static_cast<unsigned long long>(pkt.header.frame_id));
+            m_Params.width = pktW;
+            m_Params.height = pktH;
+            m_StreamWidth.store(pktW, std::memory_order_release);
+            m_StreamHeight.store(pktH, std::memory_order_release);
+            if (m_Renderer) {
+                m_Renderer->setStreamSize(pktW, pktH);
+            }
+            if (m_Params.losslessClientCursor) {
+                m_ReapplyCursor.store(true, std::memory_order_release);
+                if (!m_CursorPending.exchange(true, std::memory_order_acq_rel)) {
+                    SDL_Event event {};
+                    event.type = SDL_USEREVENT;
+                    event.user.code = SDL_CODE_LOSSLESS_CURSOR;
+                    SDL_PushEvent(&event);
+                }
+            }
+            if (Session* s = Session::get()) {
+                s->notifyStreamResolutionChanged(pktW, pktH);
+            }
         }
 
         m_ReceivedFrames.fetch_add(1, std::memory_order_relaxed);

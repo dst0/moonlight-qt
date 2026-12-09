@@ -158,6 +158,12 @@ public:
     QVector<int>
     parseQuad(QString quad);
 
+    static
+    bool
+    parseSdsStreamResolution(const QString& xml,
+                             int& outWidth,
+                             int& outHeight);
+
     void
     quitApp();
 

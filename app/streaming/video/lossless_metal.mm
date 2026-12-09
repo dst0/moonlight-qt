@@ -892,8 +892,8 @@ bool LosslessMetalRenderer::initialize(SDL_Window* window,
                                        bool preferGpuCompute)
 {
     m_Window = window;
-    m_StreamWidth = width;
-    m_StreamHeight = height;
+    m_StreamWidth.store(width, std::memory_order_release);
+    m_StreamHeight.store(height, std::memory_order_release);
     m_EnableVsync = enableVsync;
     m_OverlayManager = overlayManager;
     m_CpuDecoder.set_expected_size(width, height);
@@ -929,15 +929,31 @@ std::uint32_t LosslessMetalRenderer::takeAsyncFaults()
     return m_Impl ? m_Impl->asyncFaults.exchange(0, std::memory_order_acq_rel) : 0u;
 }
 
+void LosslessMetalRenderer::setStreamSize(int width, int height)
+{
+    if (m_Impl) {
+        m_Impl->drainInFlight();
+        m_Impl->expectedWidth = width;
+        m_Impl->expectedHeight = height;
+        m_Impl->hasPrev = false;
+        m_Impl->crcStateValid = false;
+    }
+    m_StreamWidth.store(width, std::memory_order_release);
+    m_StreamHeight.store(height, std::memory_order_release);
+    m_CpuDecoder.set_expected_size(width, height);
+}
+
 void LosslessMetalRenderer::publishFrame(void* mtlBufferPtr, int w, int h, std::uint64_t seq)
 {
     id<MTLBuffer> buf = static_cast<id<MTLBuffer>>(mtlBufferPtr);
     if (!buf) {
         return;
     }
-    // The render thread draws w x h pixels from this buffer: only the negotiated stream size
+    // The render thread draws w x h pixels from this buffer: only the active stream size
     // is ever published, and only from a buffer that really holds that many pixels.
-    if (w != m_StreamWidth || h != m_StreamHeight || w <= 0 || h <= 0 ||
+    const int expectedW = m_StreamWidth.load(std::memory_order_acquire);
+    const int expectedH = m_StreamHeight.load(std::memory_order_acquire);
+    if (w != expectedW || h != expectedH || w <= 0 || h <= 0 ||
         [buf length] < static_cast<NSUInteger>(w) * static_cast<NSUInteger>(h) * 4u) {
         m_RejectedPublishes.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -965,7 +981,10 @@ bool LosslessMetalRenderer::presentPacket(const std::uint8_t* packet,
                                           std::uint64_t& outDecodeUs,
                                           std::uint64_t& outHashUs)
 {
-    if (!m_Impl || !matchesStreamSize(hdr, m_StreamWidth, m_StreamHeight)) {
+    if (!m_Impl ||
+        !matchesStreamSize(hdr,
+                           m_StreamWidth.load(std::memory_order_acquire),
+                           m_StreamHeight.load(std::memory_order_acquire))) {
         outHashOk = false;
         return false;
     }
@@ -1326,8 +1345,8 @@ bool LosslessMetalRenderer::runHeadlessPresentSelfTest(int streamWidth,
 {
     out = HeadlessPresentResult {};
     LosslessMetalRenderer r;
-    r.m_StreamWidth = streamWidth;
-    r.m_StreamHeight = streamHeight;
+    r.m_StreamWidth.store(streamWidth, std::memory_order_release);
+    r.m_StreamHeight.store(streamHeight, std::memory_order_release);
     r.m_CpuDecoder.set_expected_size(streamWidth, streamHeight);
     r.m_Impl = new Impl();
     r.m_Impl->owner = &r;
@@ -1371,6 +1390,69 @@ bool LosslessMetalRenderer::runHeadlessPresentSelfTest(int streamWidth,
     return true;
 }
 
+bool LosslessMetalRenderer::runHeadlessDynamicResizeSelfTest(int initialWidth,
+                                                             int initialHeight,
+                                                             int resizedWidth,
+                                                             int resizedHeight,
+                                                             bool useGpuCompute,
+                                                             const std::vector<const std::vector<std::uint8_t>*>& preResizePackets,
+                                                             const std::vector<const std::vector<std::uint8_t>*>& postResizePackets,
+                                                             HeadlessPresentResult& out)
+{
+    out = HeadlessPresentResult {};
+    LosslessMetalRenderer r;
+    r.m_StreamWidth.store(initialWidth, std::memory_order_release);
+    r.m_StreamHeight.store(initialHeight, std::memory_order_release);
+    r.m_CpuDecoder.set_expected_size(initialWidth, initialHeight);
+    r.m_Impl = new Impl();
+    r.m_Impl->owner = &r;
+    r.m_Impl->expectedWidth = initialWidth;
+    r.m_Impl->expectedHeight = initialHeight;
+    if (!r.m_Impl->init(true, nullptr, false)) {
+        return false;
+    }
+    r.m_GpuPipelineReady = true;
+
+    auto runBatch = [&](const std::vector<const std::vector<std::uint8_t>*>& batch) {
+        for (const auto* pkt : batch) {
+            sds::lossless::frame_header_t hdr {};
+            if (!pkt || !sds::lossless::parse_frame_header(pkt->data(), pkt->size(), hdr)) {
+                out.accepted.push_back(false);
+                continue;
+            }
+            bool hashOk = false;
+            std::uint64_t decodeUs = 0;
+            std::uint64_t hashUs = 0;
+            out.accepted.push_back(r.presentPacket(pkt->data(), pkt->size(), hdr, useGpuCompute, true,
+                                                   hashOk, decodeUs, hashUs));
+        }
+    };
+
+    runBatch(preResizePackets);
+    r.setStreamSize(resizedWidth, resizedHeight);
+    runBatch(postResizePackets);
+
+    r.m_Impl->drainInFlight();
+    out.asyncFaults = r.takeAsyncFaults();
+    out.rejectedPublishes = r.m_RejectedPublishes.load(std::memory_order_relaxed);
+    {
+        std::lock_guard lock(r.m_RenderMutex);
+        out.publishedFrames = r.m_PublishedCount;
+        out.publishedWidth = r.m_PublishedW;
+        out.publishedHeight = r.m_PublishedH;
+        if (r.m_PublishedBuf && r.m_PublishedW > 0 && r.m_PublishedH > 0) {
+            id<MTLBuffer> buf = static_cast<id<MTLBuffer>>(r.m_PublishedBuf);
+            const std::size_t bytes = static_cast<std::size_t>(r.m_PublishedW) * static_cast<std::size_t>(r.m_PublishedH) * 4u;
+            out.publishedBgra.assign(static_cast<const std::uint8_t*>([buf contents]),
+                                     static_cast<const std::uint8_t*>([buf contents]) + bytes);
+        }
+    }
+    for (int i = 0; i < Impl::kInFlight; ++i) {
+        out.maxRingPacketBytes = std::max(out.maxRingPacketBytes, r.m_Impl->ring[i].capPacketBytes);
+    }
+    return true;
+}
+
 bool LosslessMetalRenderer::runHeadlessInnerChecksSelfTest(int streamWidth,
                                                            int streamHeight,
                                                            const std::vector<std::uint8_t>& wrongSizePacket,
@@ -1384,8 +1466,8 @@ bool LosslessMetalRenderer::runHeadlessInnerChecksSelfTest(int streamWidth,
     }
 
     LosslessMetalRenderer r;
-    r.m_StreamWidth = streamWidth;
-    r.m_StreamHeight = streamHeight;
+    r.m_StreamWidth.store(streamWidth, std::memory_order_release);
+    r.m_StreamHeight.store(streamHeight, std::memory_order_release);
     r.m_CpuDecoder.set_expected_size(streamWidth, streamHeight);
     r.m_Impl = new Impl();
     r.m_Impl->owner = &r;

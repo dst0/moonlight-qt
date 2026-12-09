@@ -31,6 +31,7 @@ public:
                                std::uint64_t& outHashUs) = 0;
 
     virtual void renderOnMainThread() = 0;
+    virtual void setStreamSize(int width, int height) = 0;
     virtual void stopWaiting() {}
     virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) = 0;
     virtual void notifyOverlayUpdated(Overlay::OverlayType type) = 0;

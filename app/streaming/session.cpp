@@ -42,6 +42,7 @@
 #define SDL_CODE_GAMECONTROLLER_SET_CONTROLLER_LED 104
 #define SDL_CODE_GAMECONTROLLER_SET_ADAPTIVE_TRIGGERS 105
 #define SDL_CODE_FOCUS_WINDOW 106
+#define SDL_CODE_STREAM_RESOLUTION_CHANGED 107
 
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
@@ -182,6 +183,28 @@ void Session::clConnectionTerminated(int errorCode)
     SDL_Event event;
     event.type = SDL_QUIT;
     event.quit.timestamp = SDL_GetTicks();
+    SDL_PushEvent(&event);
+}
+
+void Session::notifyStreamResolutionChanged(int width, int height)
+{
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    {
+        QMutexLocker lk(&m_StreamSizeMutex);
+        m_StreamConfig.width = width;
+        m_StreamConfig.height = height;
+        if (m_InputHandler != nullptr) {
+            m_InputHandler->setStreamResolution(width, height);
+        }
+    }
+    m_ActiveVideoWidth.store(width, std::memory_order_release);
+    m_ActiveVideoHeight.store(height, std::memory_order_release);
+
+    SDL_Event event {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_STREAM_RESOLUTION_CHANGED;
     SDL_PushEvent(&event);
 }
 
@@ -780,6 +803,13 @@ bool Session::initialize(QQuickWindow* qtWindow)
 
     m_QtWindow = qtWindow;
 
+    auto normalizeEvenDim = [](int dim) -> int {
+        const int clamped = std::max(2, dim);
+        return clamped - (clamped % 2);
+    };
+    const int normalizedPrefWidth = normalizeEvenDim(m_Preferences->width);
+    const int normalizedPrefHeight = normalizeEvenDim(m_Preferences->height);
+
 #ifdef Q_OS_DARWIN
     if (qEnvironmentVariableIntValue("I_WANT_BUGGY_FULLSCREEN") == 0) {
         // If we have a notch and the user specified one of the two native display modes
@@ -793,13 +823,17 @@ bool Session::initialize(QQuickWindow* qtWindow)
             // Check if this display has a notch (safeArea != desktopMode)
             if (desktopMode.h != safeArea.h || desktopMode.w != safeArea.w) {
                 // Check if we're trying to stream at the full native resolution (including notch)
-                if (m_Preferences->width == desktopMode.w && m_Preferences->height == desktopMode.h) {
+                if ((m_Preferences->width == desktopMode.w && m_Preferences->height == desktopMode.h) ||
+                    (normalizedPrefWidth == normalizeEvenDim(desktopMode.w) &&
+                     normalizedPrefHeight == normalizeEvenDim(desktopMode.h))) {
                     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                 "Overriding default fullscreen mode for native fullscreen resolution");
                     shouldUseFullScreenSpaces = false;
                     break;
                 }
-                else if (m_Preferences->width == safeArea.w && m_Preferences->height == safeArea.h) {
+                else if ((m_Preferences->width == safeArea.w && m_Preferences->height == safeArea.h) ||
+                         (normalizedPrefWidth == normalizeEvenDim(safeArea.w) &&
+                          normalizedPrefHeight == normalizeEvenDim(safeArea.h))) {
                     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                                 "Overriding default fullscreen mode for native safe area resolution");
                     shouldUseFullScreenSpaces = true;
@@ -843,8 +877,8 @@ bool Session::initialize(QQuickWindow* qtWindow)
     SDL_StopTextInput();
 
     LiInitializeStreamConfiguration(&m_StreamConfig);
-    m_StreamConfig.width = m_Preferences->width;
-    m_StreamConfig.height = m_Preferences->height;
+    m_StreamConfig.width = normalizedPrefWidth;
+    m_StreamConfig.height = normalizedPrefHeight;
 
     int x, y, width, height;
     getWindowDimensions(x, y, width, height);
@@ -932,6 +966,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
         int maxLumaPixelsHEVC = 0;
         int sdsVersion = 0;
         QStringList sdsFeatures;
+        QStringList sdsEncoders;
         int maxPackedWidth = 0;
         int maxPackedHeight = 0;
         QString gpuModel;
@@ -948,6 +983,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
             maxLumaPixelsHEVC = m_Computer->maxLumaPixelsHEVC;
             sdsVersion = m_Computer->sdsVersion;
             sdsFeatures = m_Computer->sdsFeatures;
+            sdsEncoders = m_Computer->sdsEncoders;
             maxPackedWidth = m_Computer->maxPackedWidth;
             maxPackedHeight = m_Computer->maxPackedHeight;
             gpuModel = m_Computer->gpuModel;
@@ -999,6 +1035,43 @@ bool Session::initialize(QQuickWindow* qtWindow)
             false;
 #endif
 
+        if (!m_LosslessModeActive && m_EnableHdr &&
+            m_VideoCodecConfig == StreamingPreferences::VCC_FORCE_H264) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Overriding H.264 codec selection to Automatic for 10-bit HDR");
+            m_VideoCodecConfig = StreamingPreferences::VCC_AUTO;
+        }
+
+#ifdef Q_OS_DARWIN
+        const bool wantAdaptive = !m_LosslessModeActive &&
+                                  !m_EnableHdr &&
+                                  !certFingerprint.isEmpty() &&
+                                  m_Preferences->adaptiveRefinementForHost(certFingerprint);
+        if (wantAdaptive && metalAvailable &&
+            (m_RendererSelection == StreamingPreferences::RS_VULKAN ||
+             m_RendererSelection == StreamingPreferences::RS_AVSBDL)) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Overriding client renderer to Metal for Adaptive Lossless Text");
+            m_RendererSelection = StreamingPreferences::RS_METAL;
+        }
+
+        if (!m_LosslessModeActive &&
+            m_VideoDecoderSelection == StreamingPreferences::VDS_FORCE_SOFTWARE &&
+            m_RendererSelection == StreamingPreferences::RS_AVSBDL) {
+            if (!certFingerprint.isEmpty() &&
+                m_Preferences->rendererOverrideState(certFingerprint) == static_cast<int>(StreamingPreferences::RS_AVSBDL) &&
+                m_Preferences->videoDecoderOverrideState(certFingerprint) != static_cast<int>(StreamingPreferences::VDS_FORCE_SOFTWARE)) {
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Overriding software decoder selection to Automatic for AVSampleBufferDisplayLayer");
+                m_VideoDecoderSelection = StreamingPreferences::VDS_AUTO;
+            } else {
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Overriding AVSampleBufferDisplayLayer renderer to Automatic for forced software decoding");
+                m_RendererSelection = StreamingPreferences::RS_AUTO;
+            }
+        }
+#endif
+
         AdaptiveRefinementInputs refInputs;
         refInputs.hostToggleEnabled = !m_LosslessModeActive && !certFingerprint.isEmpty() && m_Preferences->adaptiveRefinementForHost(certFingerprint);
         refInputs.hostSupportsTileRefinement = (sdsVersion > 0) && sdsFeatures.contains(QStringLiteral("adaptive_tile_refinement"));
@@ -1021,7 +1094,8 @@ bool Session::initialize(QQuickWindow* qtWindow)
             m_RefinementInbox = std::make_shared<AdaptiveTileInbox>();
         }
 
-        const auto hostEncoderConfig = m_Preferences->hostEncoderForHost(certFingerprint);
+        const auto hostEncoderConfig = SdsLaunch::effectiveHostEncoder(
+            m_Preferences->hostEncoderForHost(certFingerprint), sdsEncoders);
 
         const int effectiveCodecModes = SdsLaunch::effectiveServerCodecModeSupport(
                     isNvidiaServerSoftware,
@@ -1274,8 +1348,10 @@ bool Session::initialize(QQuickWindow* qtWindow)
         QReadLocker lock(&m_Computer->lock);
         bool hasHostEncoder = !m_Computer->isNvidiaServerSoftware &&
                               m_Computer->hasSdsFeature(QStringLiteral("host_encoder"));
-        const auto hostEncoderConfig = m_Preferences->hostEncoderForHost(
-                    SdsLaunch::hostCertFingerprint(m_Computer->serverCert));
+        const auto hostEncoderConfig = SdsLaunch::effectiveHostEncoder(
+                    m_Preferences->hostEncoderForHost(
+                        SdsLaunch::hostCertFingerprint(m_Computer->serverCert)),
+                    m_Computer->sdsEncoders);
         int effectiveCodecModes = SdsLaunch::effectiveServerCodecModeSupport(
                     m_Computer->isNvidiaServerSoftware,
                     hasHostEncoder,
@@ -1385,6 +1461,7 @@ bool Session::validateLaunch(SDL_Window* testWindow)
     QString computerName;
     QString gfeVersion;
     QString certFingerprint;
+    QStringList sdsEncoders;
     {
         QReadLocker lock(&m_Computer->lock);
         isNvidiaServerSoftware = m_Computer->isNvidiaServerSoftware;
@@ -1396,9 +1473,11 @@ bool Session::validateLaunch(SDL_Window* testWindow)
         computerName = m_Computer->name;
         gfeVersion = m_Computer->gfeVersion;
         certFingerprint = SdsLaunch::hostCertFingerprint(m_Computer->serverCert);
+        sdsEncoders = m_Computer->sdsEncoders;
     }
 
-    const auto hostEncoderConfig = m_Preferences->hostEncoderForHost(certFingerprint);
+    const auto hostEncoderConfig = SdsLaunch::effectiveHostEncoder(
+        m_Preferences->hostEncoderForHost(certFingerprint), sdsEncoders);
     const int effectiveCodecModeSupport = SdsLaunch::effectiveServerCodecModeSupport(
                 isNvidiaServerSoftware,
                 hasHostEncoder,
@@ -1834,21 +1913,29 @@ void Session::getWindowDimensions(int& x, int& y,
         SDL_zero(usableBounds);
     }
 
+    int streamConfigW = 0;
+    int streamConfigH = 0;
+    {
+        QMutexLocker lk(&m_StreamSizeMutex);
+        streamConfigW = m_StreamConfig.width;
+        streamConfigH = m_StreamConfig.height;
+    }
+
     // Use the usable display bounds if they are valid
     if (usableBounds.w != 0 &&
             WMUtils::hasDisplayUsableBounds() &&
-            m_StreamConfig.width <= usableBounds.w &&
-            m_StreamConfig.height <= usableBounds.h) {
+            streamConfigW <= usableBounds.w &&
+            streamConfigH <= usableBounds.h) {
         // We fit pixel-perfect in the usable area, so don't scale at all
-        width = m_StreamConfig.width;
-        height = m_StreamConfig.height;
+        width = streamConfigW;
+        height = streamConfigH;
     }
     else if (usableBounds.w != 0 || SDL_GetDisplayBounds(displayIndex, &usableBounds) == 0) {
         // Otherwise, use 80% of usable bounds and preserve aspect ratio
         SDL_Rect src, dst;
         src.x = src.y = dst.x = dst.y = 0;
-        src.w = m_StreamConfig.width;
-        src.h = m_StreamConfig.height;
+        src.w = streamConfigW;
+        src.h = streamConfigH;
 
         dst.w = ((int)(usableBounds.w * 0.80f)) & ~0x1;  // even width
         dst.h = ((int)(usableBounds.h * 0.80f)) & ~0x1;  // even height
@@ -1856,19 +1943,19 @@ void Session::getWindowDimensions(int& x, int& y,
         StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
 
         // Only scale the size down, never up
-        if (m_StreamConfig.width >= dst.w || m_StreamConfig.height >= dst.h) {
+        if (streamConfigW >= dst.w || streamConfigH >= dst.h) {
             width = dst.w;
             height = dst.h;
         }
         else {
-            width = m_StreamConfig.width;
-            height = m_StreamConfig.height;
+            width = streamConfigW;
+            height = streamConfigH;
         }
     }
     else {
         // Oh well, hope for the best
-        width = m_StreamConfig.width;
-        height = m_StreamConfig.height;
+        width = streamConfigW;
+        height = streamConfigH;
     }
 
     x = y = SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex);
@@ -2063,6 +2150,9 @@ bool Session::startConnectionAsync()
     bool hasHostResolution = false;
     bool hasHostDisplayBackend = false;
     QStringList sdsDisplayBackends;
+    QStringList sdsEncoders;
+    int maxPackedWidth = 0;
+    int maxPackedHeight = 0;
     QVector<NvDisplayMode> displayModes;
     QVector<NvHostAdapter> sdsAdapters;
     NvAddress activeAddress;
@@ -2079,6 +2169,9 @@ bool Session::startConnectionAsync()
                                 m_Computer->hasSdsFeature(QStringLiteral("host_display_backend")) &&
                                 !m_Computer->sdsDisplayBackends.isEmpty();
         sdsDisplayBackends = m_Computer->sdsDisplayBackends;
+        sdsEncoders = m_Computer->sdsEncoders;
+        maxPackedWidth = m_Computer->maxPackedWidth;
+        maxPackedHeight = m_Computer->maxPackedHeight;
         displayModes = m_Computer->displayModes;
         sdsAdapters = m_Computer->sdsAdapters;
         activeAddress = m_Computer->activeAddress;
@@ -2098,7 +2191,8 @@ bool Session::startConnectionAsync()
     }
 
     const QString fingerprint = SdsLaunch::hostCertFingerprint(serverCert);
-    const auto hostEncoderConfig = m_Preferences->hostEncoderForHost(fingerprint);
+    const auto hostEncoderConfig = SdsLaunch::effectiveHostEncoder(
+        m_Preferences->hostEncoderForHost(fingerprint), sdsEncoders);
     const bool hostGameOptimizations = m_Preferences->gameOptimizationsForHost(fingerprint);
     const bool hostPlayAudio = m_Preferences->playAudioOnHostForHost(fingerprint);
 
@@ -2143,13 +2237,14 @@ bool Session::startConnectionAsync()
                 sdsAdapters,
                 selectedAdapterId,
                 hevcRequested,
-                m_Preferences->matchHostResolutionForHost(fingerprint),
+                m_Preferences->effectiveMatchHostResolutionForHost(fingerprint),
                 m_Preferences->effectiveRevertHostResolutionForHost(fingerprint),
                 hasHostCaptureAdapter,
                 selectedCaptureAdapterId,
                 hasHostDisplayBackend,
                 sdsDisplayBackends,
-                selectedDisplayBackend);
+                selectedDisplayBackend,
+                sdsEncoders);
 
     QString rtspSessionUrl;
 
@@ -2161,6 +2256,9 @@ bool Session::startConnectionAsync()
 
     const int tileRefinementThreshold = StreamingPreferences::adaptiveRefinementThresholdFromPercent(
                 m_Preferences->adaptiveRefinementToleranceForHost(fingerprint));
+
+    const int requestedStreamWidth = m_StreamConfig.width;
+    const int requestedStreamHeight = m_StreamConfig.height;
 
     try {
         NvHTTP http(activeAddress, activeHttpsPort, serverCert, !isNvidiaServerSoftware);
@@ -2187,6 +2285,30 @@ bool Session::startConnectionAsync()
         clearStreamSecrets();
         emit displayLaunchError(e.toQString());
         return false;
+    }
+
+    if (m_StreamConfig.width != requestedStreamWidth ||
+        m_StreamConfig.height != requestedStreamHeight) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "Host reported actual stream resolution %dx%d (requested %dx%d)",
+                    m_StreamConfig.width, m_StreamConfig.height,
+                    requestedStreamWidth, requestedStreamHeight);
+        m_ActiveVideoWidth.store(m_StreamConfig.width, std::memory_order_release);
+        m_ActiveVideoHeight.store(m_StreamConfig.height, std::memory_order_release);
+        {
+            QMutexLocker lk(&m_StreamSizeMutex);
+            if (m_InputHandler != nullptr) {
+                m_InputHandler->setStreamResolution(m_StreamConfig.width, m_StreamConfig.height);
+            }
+        }
+        if (m_UsePackedYCoCgRA1) {
+            const int maxW = (maxPackedWidth > 0) ? maxPackedWidth : 8192;
+            const int maxH = (maxPackedHeight > 0) ? maxPackedHeight : 4352;
+            m_Packed444Layout = computePackedYCoCgRA1Layout(m_StreamConfig.width,
+                                                            m_StreamConfig.height,
+                                                            maxW,
+                                                            maxH);
+        }
     }
 
     QString siAppVersionStr;
@@ -2821,6 +2943,23 @@ void Session::exec()
             case SDL_CODE_FOCUS_WINDOW:
                 focusWindowOnMainThread();
                 break;
+            case SDL_CODE_STREAM_RESOLUTION_CHANGED:
+                if (m_Window != nullptr) {
+                    const Uint32 winFlags = SDL_GetWindowFlags(m_Window);
+                    if ((winFlags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP |
+                                     SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) == 0) {
+                        int dummyX = 0, dummyY = 0, newWinW = 0, newWinH = 0;
+                        getWindowDimensions(dummyX, dummyY, newWinW, newWinH);
+                        if (newWinW > 0 && newWinH > 0) {
+                            SDL_SetWindowSize(m_Window, newWinW, newWinH);
+                        }
+                    }
+                    updateOptimalWindowDisplayMode();
+                }
+                if (m_InputHandler != nullptr) {
+                    m_InputHandler->updatePointerRegionLock();
+                }
+                break;
             default:
                 SDL_assert(false);
             }
@@ -3042,16 +3181,16 @@ void Session::exec()
                 if (!chooseDecoder(m_VideoDecoderSelection,
                                    m_RendererSelection,
                                    m_Window, m_ActiveVideoFormat,
-                                   m_UsePackedYCoCgRA1 ? m_Packed444Layout.encW : m_ActiveVideoWidth,
-                                   m_UsePackedYCoCgRA1 ? m_Packed444Layout.encH : m_ActiveVideoHeight,
+                                   m_UsePackedYCoCgRA1 ? m_Packed444Layout.encW : m_ActiveVideoWidth.load(std::memory_order_acquire),
+                                   m_UsePackedYCoCgRA1 ? m_Packed444Layout.encH : m_ActiveVideoHeight.load(std::memory_order_acquire),
                                    m_ActiveVideoFrameRate,
                                    enableVsync,
-                                   enableVsync && m_Preferences->framePacing,
+                                   enableVsync && !s_ActiveSession->m_LosslessModeActive && m_Preferences->framePacing,
                                    false,
                                    s_ActiveSession->m_VideoDecoder,
                                    m_UsePackedYCoCgRA1 ? 1 : 0,
-                                   m_ActiveVideoWidth,
-                                   m_ActiveVideoHeight,
+                                   m_ActiveVideoWidth.load(std::memory_order_acquire),
+                                   m_ActiveVideoHeight.load(std::memory_order_acquire),
                                    s_ActiveSession->m_AdaptiveRefinementActive,
                                    s_ActiveSession->m_RefinementInbox,
                                    s_ActiveSession->m_LosslessModeActive,
@@ -3197,8 +3336,15 @@ DispatchDeferredCleanup:
     // Destroy the input handler now. This must be destroyed
     // before allowwing the UI to continue execution or it could
     // interfere with SDLGamepadKeyNavigation.
-    delete m_InputHandler;
-    m_InputHandler = nullptr;
+    {
+        SdlInputHandler* inputToDelete = nullptr;
+        {
+            QMutexLocker lk(&m_StreamSizeMutex);
+            inputToDelete = m_InputHandler;
+            m_InputHandler = nullptr;
+        }
+        delete inputToDelete;
+    }
 
     // Destroy the decoder, since this must be done on the main thread
     // NB: This must happen before LiStopConnection() for pull-based

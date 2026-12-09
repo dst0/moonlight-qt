@@ -318,6 +318,17 @@ bool LosslessD3D11Renderer::initialize(SDL_Window* window,
     return true;
 }
 
+void LosslessD3D11Renderer::setStreamSize(int width, int height)
+{
+    QMutexLocker lk(&m_FrameMutex);
+    m_StreamWidth = width;
+    m_StreamHeight = height;
+    if (m_Impl) {
+        m_Impl->hasPrev = false;
+    }
+    m_CpuDecoder.set_expected_size(width, height);
+}
+
 bool LosslessD3D11Renderer::presentPacket(const std::uint8_t* packet,
                                           std::size_t len,
                                           const sds::lossless::frame_header_t& hdr,
@@ -327,13 +338,13 @@ bool LosslessD3D11Renderer::presentPacket(const std::uint8_t* packet,
                                           std::uint64_t& outDecodeUs,
                                           std::uint64_t& outHashUs)
 {
+    QMutexLocker lk(&m_FrameMutex);
     if (!m_Impl || !matchesStreamSize(hdr, m_StreamWidth, m_StreamHeight)) {
         outHashOk = false;
         return false;
     }
     QElapsedTimer timer;
     timer.start();
-    QMutexLocker lk(&m_FrameMutex);
 
     const int w = static_cast<int>(hdr.width);
     const int h = static_cast<int>(hdr.height);

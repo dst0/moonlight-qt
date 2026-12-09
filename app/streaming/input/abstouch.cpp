@@ -67,8 +67,8 @@ void SdlInputHandler::handleAbsoluteFingerEvent(SDL_TouchFingerEvent* event)
     SDL_GetWindowSize(m_Window, &windowWidth, &windowHeight);
 
     src.x = src.y = 0;
-    src.w = m_StreamWidth;
-    src.h = m_StreamHeight;
+    src.w = m_StreamWidth.load(std::memory_order_acquire);
+    src.h = m_StreamHeight.load(std::memory_order_acquire);
 
     dst.x = dst.y = 0;
     dst.w = windowWidth;
@@ -178,8 +178,8 @@ void SdlInputHandler::emulateAbsoluteFingerEvent(SDL_TouchFingerEvent* event)
     SDL_GetWindowSize(m_Window, &windowWidth, &windowHeight);
 
     src.x = src.y = 0;
-    src.w = m_StreamWidth;
-    src.h = m_StreamHeight;
+    src.w = m_StreamWidth.load(std::memory_order_acquire);
+    src.h = m_StreamHeight.load(std::memory_order_acquire);
 
     dst.x = dst.y = 0;
     dst.w = windowWidth;

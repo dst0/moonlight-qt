@@ -1953,6 +1953,19 @@ bool LosslessVulkanRenderer::initialize(SDL_Window* window,
     return true;
 }
 
+void LosslessVulkanRenderer::setStreamSize(int width, int height)
+{
+    m_StreamWidth = width;
+    m_StreamHeight = height;
+    m_CpuDecoder.set_expected_size(width, height);
+#if SDS_HAS_VULKAN_HEADERS
+    if (m_Impl) {
+        m_Impl->hasPrev = false;
+    }
+#endif
+    m_Presenter.setStreamSize(width, height);
+}
+
 bool LosslessVulkanRenderer::presentPacket(const std::uint8_t* packet,
                                            std::size_t len,
                                            const sds::lossless::frame_header_t& hdr,

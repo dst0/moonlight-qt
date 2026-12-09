@@ -240,6 +240,14 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     SDL_zero(m_TouchDownEvent);
 }
 
+void SdlInputHandler::setStreamResolution(int width, int height)
+{
+    if (width > 0 && height > 0) {
+        m_StreamWidth.store(width, std::memory_order_release);
+        m_StreamHeight.store(height, std::memory_order_release);
+    }
+}
+
 SdlInputHandler::~SdlInputHandler()
 {
     for (int i = 0; i < MAX_GAMEPADS; i++) {
