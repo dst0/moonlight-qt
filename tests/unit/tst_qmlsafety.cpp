@@ -93,12 +93,15 @@ QString sourceRoot()
 
 } // namespace
 
-// Minimal stand-ins for the C++ singletons AutoResizingComboBox.qml imports
+// Minimal stand-ins for the C++ singletons/types AutoResizingComboBox.qml and StreamSegue.qml import
 class SdsTestStubGamepadNavigation : public QObject
 {
     Q_OBJECT
 public:
     Q_INVOKABLE void setUiNavMode(bool) {}
+    Q_INVOKABLE void enable() {}
+    Q_INVOKABLE void disable() {}
+    Q_INVOKABLE int getConnectedGamepads() { return 0; }
 };
 
 class SdsTestStubSystemProperties : public QObject
@@ -107,7 +110,55 @@ class SdsTestStubSystemProperties : public QObject
     Q_PROPERTY(bool usesMaterial3Theme READ usesMaterial3Theme CONSTANT)
 public:
     bool usesMaterial3Theme() const { return false; }
+    Q_INVOKABLE void waitForAsyncLoad() {}
 };
+
+class SdsTestStubSession : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString computerName READ computerName CONSTANT)
+    Q_PROPERTY(QStringList launchWarnings READ launchWarnings NOTIFY launchWarningsChanged)
+public:
+    using QObject::QObject;
+    QString computerName() const { return QStringLiteral("TestHost"); }
+    QStringList launchWarnings() const { return {}; }
+    bool initResult = true;
+    int finishPickerCalls = 0;
+    QList<QUrl> lastSentFiles;
+
+    Q_INVOKABLE bool initialize(QObject*) { return initResult; }
+    Q_INVOKABLE void start() {}
+    Q_INVOKABLE void finishSdsFilePicker() { ++finishPickerCalls; }
+    Q_INVOKABLE void sendFilesToHost(const QList<QUrl>& urls) { lastSentFiles = urls; }
+
+signals:
+    void stageStarting(QString stage);
+    void stageFailed(QString stage, int errorCode, QString failingPorts);
+    void connectionStarted();
+    void sdsFilePickerRequested();
+    void displayLaunchError(QString text);
+    void quitStarting();
+    void sessionFinished(int portTestResult);
+    void readyForDeletion();
+    void launchWarningsChanged();
+};
+
+namespace {
+
+void ensureQmlTestStubsRegistered()
+{
+    static bool registered = false;
+    static SdsTestStubGamepadNavigation nav;
+    static SdsTestStubSystemProperties props;
+    if (!registered) {
+        qmlRegisterSingletonInstance("SdlGamepadKeyNavigation", 1, 0, "SdlGamepadKeyNavigation", &nav);
+        qmlRegisterSingletonInstance("SystemProperties", 1, 0, "SystemProperties", &props);
+        qmlRegisterType<SdsTestStubSession>("Session", 1, 0, "Session");
+        registered = true;
+    }
+}
+
+} // namespace
 
 class TestQmlSafety : public QObject
 {
@@ -339,10 +390,7 @@ private slots:
         const QString guiDir = sourceRoot() + QStringLiteral("/app/gui");
         QVERIFY2(QFile::exists(guiDir + QStringLiteral("/AutoResizingComboBox.qml")), qPrintable(guiDir));
 
-        static SdsTestStubGamepadNavigation nav;
-        static SdsTestStubSystemProperties props;
-        qmlRegisterSingletonInstance("SdlGamepadKeyNavigation", 1, 0, "SdlGamepadKeyNavigation", &nav);
-        qmlRegisterSingletonInstance("SystemProperties", 1, 0, "SystemProperties", &props);
+        ensureQmlTestStubsRegistered();
         QQuickStyle::setStyle(QStringLiteral("Material"));
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
 
@@ -599,6 +647,152 @@ private slots:
             const qreal styledWidth = styledBold->property("implicitWidth").toReal();
             QVERIFY2(styledWidth > 0 && plainWidth > 3 * styledWidth,
                      qPrintable(QStringLiteral("plain %1 styled %2").arg(plainWidth).arg(styledWidth)));
+        }
+    }
+
+    void streamSegueFilePickerPreservesWindowVisibility()
+    {
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = sourceRoot() + QStringLiteral("/app/gui");
+        QVERIFY2(QFile::exists(guiDir + QStringLiteral("/StreamSegue.qml")), qPrintable(guiDir));
+
+        ensureQmlTestStubsRegistered();
+        if (QQuickStyle::name() != QLatin1String("Material")) {
+            QQuickStyle::setStyle(QStringLiteral("Material"));
+        }
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Software) {
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+        }
+
+        const QByteArray harnessQml = QByteArrayLiteral(
+            "import QtQuick 2.0\n"
+            "import QtQuick.Controls 2.2\n"
+            "import Session 1.0\n"
+            "Item {\n"
+            "    id: root\n"
+            "    property alias windowObj: fakeWindow\n"
+            "    property alias stack: stackView\n"
+            "    property var window: fakeWindow\n"
+            "    property var toolBar: fakeToolBar\n"
+            "    property var stackView: stackView\n"
+            "    property var streamSegueErrorDialog: fakeErrDialog\n"
+            "    QtObject {\n"
+            "        id: fakeWindow\n"
+            "        property bool visible: true\n"
+            "        property int visibleChanges: 0\n"
+            "        onVisibleChanged: ++visibleChanges\n"
+            "        function updateWindowTitleForPc(name) {}\n"
+            "    }\n"
+            "    QtObject { id: fakeToolBar; property bool visible: true }\n"
+            "    QtObject {\n"
+            "        id: fakeErrDialog\n"
+            "        property string text: \"\"\n"
+            "        property bool quitAfter: false\n"
+            "        property bool opened: false\n"
+            "        function open() { opened = true }\n"
+            "    }\n"
+            "    StackView { id: stackView; anchors.fill: parent }\n"
+            "    function pushSegue(sess) {\n"
+            "        var comp = Qt.createComponent(\"StreamSegue.qml\")\n"
+            "        var item = comp.createObject(stackView, { \"session\": sess, \"appName\": \"Desktop\" })\n"
+            "        comp.destroy()\n"
+            "        return stackView.push(item, StackView.Immediate)\n"
+            "    }\n"
+            "    function triggerDialogRejected(segue) { segue.sdsSendFileDialog.rejected() }\n"
+            "    function triggerDialogAccepted(segue) { segue.sdsSendFileDialog.accepted() }\n"
+            "}\n");
+
+        // 1. Real StreamSegue + StreamSegueFileDialogQt6.qml lifecycle:
+        //    - Active streaming hides window; dialog dismissal re-hides window while active.
+        //    - After sessionFinished (which pops StreamSegue and shows window), a late async
+        //      rejected/accepted signal must NOT hide the main window.
+        {
+            QQmlEngine engine;
+            QmlNetworkPolicy::install(engine);
+            QQmlComponent component(&engine);
+            component.setData(harnessQml, QUrl::fromLocalFile(guiDir + QStringLiteral("/SdsStreamSegueProbe.qml")));
+            std::unique_ptr<QObject> root(component.create());
+            QVERIFY2(root, qPrintable(component.errorString()));
+
+            SdsTestStubSession sess;
+            QVariant segueVar;
+            QVERIFY(QMetaObject::invokeMethod(root.get(), "pushSegue",
+                                              Q_RETURN_ARG(QVariant, segueVar),
+                                              Q_ARG(QVariant, QVariant::fromValue<QObject*>(&sess))));
+            QObject* segue = segueVar.value<QObject*>();
+            QVERIFY(segue != nullptr);
+            QObject* win = root->property("windowObj").value<QObject*>();
+            QVERIFY(win != nullptr);
+            QObject* dlg = segue->property("sdsSendFileDialog").value<QObject*>();
+            QVERIFY2(dlg != nullptr, "ensureSendFileDialog() failed to instantiate StreamSegueFileDialogQt6.qml");
+
+            // Simulate streaming started -> window hidden
+            emit sess.connectionStarted();
+            QCOMPARE(win->property("visible").toBool(), false);
+            QCOMPARE(segue->property("sdsStreamingWindowHidden").toBool(), true);
+
+            // Simulate picker visible during active stream, then dismissed -> re-hides window
+            win->setProperty("visible", true);
+            QVERIFY(QMetaObject::invokeMethod(root.get(), "triggerDialogRejected",
+                                              Q_ARG(QVariant, QVariant::fromValue(segue))));
+            QCOMPARE(sess.finishPickerCalls, 1);
+            QCOMPARE(win->property("visible").toBool(), false);
+
+            // Now simulate picker open when session terminates with an error:
+            // sessionFinished restores window.visible = true and pops StreamSegue; a late
+            // rejected/accepted signal arriving afterwards must NOT hide the window!
+            win->setProperty("visible", true);
+            emit sess.displayLaunchError(QStringLiteral("Connection terminated"));
+            emit sess.sessionFinished(0);
+            QCOMPARE(win->property("visible").toBool(), true);
+            QCOMPARE(segue->property("sdsStreamingWindowHidden").toBool(), false);
+
+            QVERIFY(QMetaObject::invokeMethod(root.get(), "triggerDialogRejected",
+                                              Q_ARG(QVariant, QVariant::fromValue(segue))));
+            QCOMPARE(win->property("visible").toBool(), true);
+            QVERIFY(QMetaObject::invokeMethod(root.get(), "triggerDialogAccepted",
+                                              Q_ARG(QVariant, QVariant::fromValue(segue))));
+            QCOMPARE(win->property("visible").toBool(), true);
+        }
+
+        // 2. If ensureSendFileDialog() returns null (no dialog backend available),
+        //    onSdsFilePickerRequested must not flash window.visible to true.
+        {
+            QTemporaryDir isolatedGuiDir;
+            QVERIFY(isolatedGuiDir.isValid());
+            QVERIFY(QFile::copy(guiDir + QStringLiteral("/StreamSegue.qml"),
+                                isolatedGuiDir.filePath(QStringLiteral("StreamSegue.qml"))));
+
+            QQmlEngine engine;
+            QmlNetworkPolicy::install(engine);
+            QQmlComponent component(&engine);
+            component.setData(harnessQml,
+                              QUrl::fromLocalFile(isolatedGuiDir.filePath(QStringLiteral("SdsStreamSegueNullProbe.qml"))));
+            std::unique_ptr<QObject> root(component.create());
+            QVERIFY2(root, qPrintable(component.errorString()));
+
+            SdsTestStubSession sess;
+            QVariant segueVar;
+            QVERIFY(QMetaObject::invokeMethod(root.get(), "pushSegue",
+                                              Q_RETURN_ARG(QVariant, segueVar),
+                                              Q_ARG(QVariant, QVariant::fromValue<QObject*>(&sess))));
+            QObject* segue = segueVar.value<QObject*>();
+            QVERIFY(segue != nullptr);
+            QVERIFY(segue->property("sdsSendFileDialog").isNull() ||
+                    segue->property("sdsSendFileDialog").value<QObject*>() == nullptr);
+
+            QObject* win = root->property("windowObj").value<QObject*>();
+            QVERIFY(win != nullptr);
+            emit sess.connectionStarted();
+            QCOMPARE(win->property("visible").toBool(), false);
+            const int changesBefore = win->property("visibleChanges").toInt();
+
+            emit sess.sdsFilePickerRequested();
+            QCOMPARE(sess.finishPickerCalls, 1);
+            QCOMPARE(win->property("visible").toBool(), false);
+            QCOMPARE(win->property("visibleChanges").toInt(), changesBefore);
         }
     }
 };
