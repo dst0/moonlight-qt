@@ -29,6 +29,7 @@ public:
                        std::uint64_t& outHashUs) override;
 
     void renderOnMainThread() override;
+    void setStreamSize(int width, int height) override;
     bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;
     void notifyOverlayUpdated(Overlay::OverlayType type) override;
 

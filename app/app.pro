@@ -649,10 +649,17 @@ win32 {
     QMAKE_LFLAGS += /MANIFEST:embed /MANIFESTINPUT:$${PWD}/Moonlight.exe.manifest
 }
 macx {
-    # Create Info.plist in object dir with the correct version string
+    # Re-run qmake automatically whenever version.txt or Info.plist changes
+    QMAKE_INTERNAL_INCLUDED_FILES += $$PWD/version.txt $$PWD/Info.plist
+
+    # Create Info.plist in object dir with the correct version string; when its contents
+    # change, also remove the bundle's Contents/Info.plist so qmake's prerequisite-less
+    # bundle rule regenerates it on incremental builds.
     mkpath($$OUT_PWD)
     PLIST_TMP = $$shell_quote($$OUT_PWD/Info.plist.tmp).$$LITERAL_DOLLAR$$LITERAL_DOLLAR
-    system(sed $$shell_quote(s/VERSION/$$cat($$PWD/version.txt)/g) $$shell_quote($$PWD/Info.plist) > $$PLIST_TMP && mv -f $$PLIST_TMP $$shell_quote($$OUT_PWD/Info.plist))
+    OUT_PLIST = $$shell_quote($$OUT_PWD/Info.plist)
+    BUNDLE_PLIST = $$shell_quote($$OUT_PWD/$${TARGET}.app/Contents/Info.plist)
+    system(sed $$shell_quote(s/VERSION/$$cat($$PWD/version.txt)/g) $$shell_quote($$PWD/Info.plist) > $$PLIST_TMP && if cmp -s $$PLIST_TMP $$OUT_PLIST; then rm -f $$PLIST_TMP; else mv -f $$PLIST_TMP $$OUT_PLIST && rm -f $$BUNDLE_PLIST; fi)
 
     QMAKE_INFO_PLIST = $$OUT_PWD/Info.plist
 

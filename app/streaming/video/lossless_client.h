@@ -31,10 +31,17 @@ public:
         bool clientCursor = false;
         int retryBaseMs = 50;
         int retryMaxMs = 2000;
-        // Negotiated stream size. Every SDLL frame must have exactly these dimensions; any
-        // other frame is rejected before it is buffered or queued. Required (1..16384).
+        // Negotiated stream size. When allowBoundedDesktopResize is false (the default), every
+        // SDLL frame must have exactly these dimensions; when true, keyframes within bounded
+        // desktop limits [kMinDesktopDim .. max(expected, kMaxDesktop*)] dynamically update the
+        // active stream size while out-of-bounds frames are still rejected before buffering.
         int expectedWidth = 0;
         int expectedHeight = 0;
+        bool allowBoundedDesktopResize = false;
+
+        static constexpr int kMinDesktopDim = 64;
+        static constexpr int kMaxDesktopWidth = 7680;
+        static constexpr int kMaxDesktopHeight = 4320;
     };
 
     struct FramePacket

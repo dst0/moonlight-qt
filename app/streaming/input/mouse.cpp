@@ -127,8 +127,8 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
         bool mouseInVideoRegion;
 
         src.x = src.y = 0;
-        src.w = m_StreamWidth;
-        src.h = m_StreamHeight;
+        src.w = m_StreamWidth.load(std::memory_order_acquire);
+        src.h = m_StreamHeight.load(std::memory_order_acquire);
 
         dst.x = dst.y = 0;
         dst.w = windowWidth;
@@ -268,8 +268,8 @@ bool SdlInputHandler::isMouseInVideoRegion(int mouseX, int mouseY, int windowWid
     }
 
     src.x = src.y = 0;
-    src.w = m_StreamWidth;
-    src.h = m_StreamHeight;
+    src.w = m_StreamWidth.load(std::memory_order_acquire);
+    src.h = m_StreamHeight.load(std::memory_order_acquire);
 
     dst.x = dst.y = 0;
     dst.w = windowWidth;
@@ -305,8 +305,8 @@ void SdlInputHandler::updatePointerRegionLock()
         SDL_Rect src, dst;
 
         src.x = src.y = 0;
-        src.w = m_StreamWidth;
-        src.h = m_StreamHeight;
+        src.w = m_StreamWidth.load(std::memory_order_acquire);
+        src.h = m_StreamHeight.load(std::memory_order_acquire);
 
         dst.x = dst.y = 0;
         SDL_GetWindowSize(m_Window, &dst.w, &dst.h);

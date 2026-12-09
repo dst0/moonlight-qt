@@ -1,10 +1,13 @@
 #pragma once
 
+#include <QMutex>
 #include <QSemaphore>
 #include <QSslCertificate>
 #include <QSslKey>
 #include <QQuickWindow>
 #include <QUrl>
+
+#include <atomic>
 
 #include <Limelight.h>
 #include <opus_multistream.h>
@@ -145,6 +148,8 @@ public:
     void postVideoStats(QByteArray stats) { m_PendingOverlays.setStats(std::move(stats)); }
 
     void setShouldExit(bool quitHostApp = false);
+
+    void notifyStreamResolutionChanged(int width, int height);
 
     void terminateWithError(const QString& message);
 
@@ -322,9 +327,10 @@ private:
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;
 
+    mutable QMutex m_StreamSizeMutex;
     int m_ActiveVideoFormat;
-    int m_ActiveVideoWidth;
-    int m_ActiveVideoHeight;
+    std::atomic<int> m_ActiveVideoWidth;
+    std::atomic<int> m_ActiveVideoHeight;
     int m_ActiveVideoFrameRate;
     Packed444Decision m_Packed444Decision;
     PackedYCoCgRLayout m_Packed444Layout;
