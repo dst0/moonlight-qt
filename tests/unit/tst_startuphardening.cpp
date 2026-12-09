@@ -332,6 +332,22 @@ private slots:
         QCOMPARE(StartupHardening::processArguments(0, nullptr), QStringList());
 #endif
     }
+
+    void safeQtArg0HandlesEmptyAndNullArgv()
+    {
+        char arg0[] = "moonlight";
+        char arg1[] = "stream";
+        char* normalArgv[] = { arg0, arg1, nullptr };
+        QCOMPARE(StartupHardening::safeQtArg0(2, normalArgv), arg0);
+
+        char* nullSlotArgv[] = { nullptr };
+        QCOMPARE(QString::fromUtf8(StartupHardening::safeQtArg0(0, nullptr)), QString());
+        QVERIFY(StartupHardening::safeQtArg0(0, nullptr) != nullptr);
+        QCOMPARE(QString::fromUtf8(StartupHardening::safeQtArg0(0, normalArgv)), QString());
+        QCOMPARE(QString::fromUtf8(StartupHardening::safeQtArg0(-1, normalArgv)), QString());
+        QCOMPARE(QString::fromUtf8(StartupHardening::safeQtArg0(1, nullSlotArgv)), QString());
+        QVERIFY(StartupHardening::safeQtArg0(1, nullSlotArgv) != nullptr);
+    }
 };
 
 int runPluginPathProbe(const char* plantedDir, const char* bundlePlugins, const char* mode)

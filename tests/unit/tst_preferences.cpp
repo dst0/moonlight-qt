@@ -734,6 +734,18 @@ private slots:
         prefs->setVideoModeForHost(fpHdr, StreamingPreferences::VM_HDR);
         QVERIFY(prefs->videoCodecForHost(fpHdr) != StreamingPreferences::VCC_FORCE_H264);
 
+        // Inherited global VCC_FORCE_H264 is also overridden to VCC_AUTO when per-PC HDR is enabled
+        const QString fpGlobalHdr = QStringLiteral("fp_excl_global_hdr");
+        prefs->setVideoMode(StreamingPreferences::VM_STANDARD);
+        prefs->videoCodecConfig = StreamingPreferences::VCC_FORCE_H264;
+        QCOMPARE(prefs->videoCodecOverrideState(fpGlobalHdr), -1);
+        QCOMPARE(prefs->videoCodecForHost(fpGlobalHdr), StreamingPreferences::VCC_FORCE_H264);
+        prefs->setVideoModeForHost(fpGlobalHdr, StreamingPreferences::VM_HDR);
+        QCOMPARE(prefs->videoCodecOverrideState(fpGlobalHdr), static_cast<int>(StreamingPreferences::VCC_AUTO));
+        QCOMPARE(prefs->videoCodecForHost(fpGlobalHdr), StreamingPreferences::VCC_AUTO);
+        QVERIFY(prefs->clearHostOverrides(fpGlobalHdr));
+        prefs->videoCodecConfig = StreamingPreferences::VCC_AUTO;
+
         // 2. Adaptive Lossless Text forces effective host resolution matching on Darwin
         //    (and defaults to revert=true when HRM_OFF was selected, while preserving HRM_MATCH_KEEP -> revert=false)
         const QString fpAdapt = QStringLiteral("fp_excl_adapt");

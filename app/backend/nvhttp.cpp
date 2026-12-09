@@ -284,7 +284,7 @@ NvHTTP::startApp(QString verb,
     if (!isGfe && streamConfig != nullptr) {
         int sdsStreamW = 0;
         int sdsStreamH = 0;
-        if (parseSdsStreamResolution(response, sdsStreamW, sdsStreamH)) {
+        if (parseSdsStreamResolution(response, sdsStreamW, sdsStreamH, sdsLosslessMode)) {
             streamConfig->width = sdsStreamW;
             streamConfig->height = sdsStreamH;
         }
@@ -294,15 +294,16 @@ NvHTTP::startApp(QString verb,
 bool
 NvHTTP::parseSdsStreamResolution(const QString& xml,
                                  int& outWidth,
-                                 int& outHeight)
+                                 int& outHeight,
+                                 bool allowOddDimensions)
 {
     bool wOk = false;
     bool hOk = false;
     const int w = getXmlString(xml, QStringLiteral("sdsStreamWidth")).trimmed().toInt(&wOk);
     const int h = getXmlString(xml, QStringLiteral("sdsStreamHeight")).trimmed().toInt(&hOk);
     if (!wOk || !hOk ||
-        w < 64 || w > 7680 || (w % 2) != 0 ||
-        h < 64 || h > 4320 || (h % 2) != 0) {
+        w < 64 || w > 7680 || (!allowOddDimensions && (w % 2) != 0) ||
+        h < 64 || h > 4320 || (!allowOddDimensions && (h % 2) != 0)) {
         return false;
     }
     outWidth = w;

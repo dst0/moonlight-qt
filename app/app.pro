@@ -251,6 +251,7 @@ HEADERS += \
     settings/streamingpreferences.h \
     streaming/input/input.h \
     streaming/input/keymapping.h \
+    streaming/macfullscreenhints.h \
     streaming/pendingoverlays.h \
     streaming/session.h \
     streaming/sessionquitfilter.h \
@@ -659,7 +660,7 @@ macx {
     PLIST_TMP = $$shell_quote($$OUT_PWD/Info.plist.tmp).$$LITERAL_DOLLAR$$LITERAL_DOLLAR
     OUT_PLIST = $$shell_quote($$OUT_PWD/Info.plist)
     BUNDLE_PLIST = $$shell_quote($$OUT_PWD/$${TARGET}.app/Contents/Info.plist)
-    system(sed $$shell_quote(s/VERSION/$$cat($$PWD/version.txt)/g) $$shell_quote($$PWD/Info.plist) > $$PLIST_TMP && if cmp -s $$PLIST_TMP $$OUT_PLIST; then rm -f $$PLIST_TMP; else mv -f $$PLIST_TMP $$OUT_PLIST && rm -f $$BUNDLE_PLIST; fi)
+    system(sed $$shell_quote(s|<string>VERSION</string>|<string>$$cat($$PWD/version.txt)</string>|g) $$shell_quote($$PWD/Info.plist) > $$PLIST_TMP && if cmp -s $$PLIST_TMP $$OUT_PLIST; then rm -f $$PLIST_TMP; else mv -f $$PLIST_TMP $$OUT_PLIST; fi && if [ -f $$BUNDLE_PLIST ] && ! cmp -s $$OUT_PLIST $$BUNDLE_PLIST; then rm -f $$BUNDLE_PLIST; fi)
 
     QMAKE_INFO_PLIST = $$OUT_PWD/Info.plist
 

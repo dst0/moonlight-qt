@@ -1000,9 +1000,9 @@ Flickable {
 
                     Connections {
                         target: StreamingPreferences
-                        function onEnableLosslessModeChanged() { videoModeComboBox.syncIndex() }
-                        function onEnableHdrChanged() { videoModeComboBox.syncIndex() }
-                        function onEnableYUV444Changed() { videoModeComboBox.syncIndex() }
+                        function onEnableLosslessModeChanged() { videoModeComboBox.reinitialize() }
+                        function onEnableHdrChanged() { videoModeComboBox.reinitialize() }
+                        function onEnableYUV444Changed() { videoModeComboBox.reinitialize() }
                     }
 
                     onActivated: function(idx) {
@@ -1602,7 +1602,7 @@ Flickable {
 
                 Label {
                     width: parent.width
-                    visible: StreamingPreferences.enableLosslessMode && StreamingPreferences.framePacing
+                    visible: StreamingPreferences.enableLosslessMode && StreamingPreferences.enableVsync && StreamingPreferences.framePacing
                     textFormat: Text.PlainText
                     text: qsTr("Overridden to V-Sync while Bit-Exact Lossless is active (frame pacing applies to compressed video only).")
                     font.pointSize: 9
@@ -2737,10 +2737,6 @@ Flickable {
                         }
 
                         function syncIndex() {
-                            if (avsbdlActive &&
-                                StreamingPreferences.videoDecoderSelection === StreamingPreferences.VDS_FORCE_SOFTWARE) {
-                                StreamingPreferences.videoDecoderSelection = StreamingPreferences.VDS_AUTO
-                            }
                             var saved_vds = StreamingPreferences.videoDecoderSelection
                             for (var i = 0; i < model.length; i++) {
                                 if (saved_vds === model[i].val) {

@@ -162,7 +162,8 @@ public:
     bool
     parseSdsStreamResolution(const QString& xml,
                              int& outWidth,
-                             int& outHeight);
+                             int& outHeight,
+                             bool allowOddDimensions = false);
 
     void
     quitApp();

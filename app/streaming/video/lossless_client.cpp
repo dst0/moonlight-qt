@@ -186,6 +186,9 @@ private slots:
         }
         cleanupSocket();
 
+        m_ActiveWidth = m_Cfg.expectedWidth;
+        m_ActiveHeight = m_Cfg.expectedHeight;
+        m_MaxPacketBytes = SdsLosslessClient::maxPacketBytes(m_ActiveWidth, m_ActiveHeight);
         m_Upgraded = false;
         m_ReadPaused = false;
         resetRxStateMachine();
@@ -434,16 +437,16 @@ private slots:
 
                     // By default every frame must match the negotiated stream size; when bounded
                     // desktop resize is enabled, keyframes within bounded desktop dimensions update
-                    // the active stream size while transient mid-resize deltas are discarded cleanly.
+                    // the active stream size (committed once the full payload is received) while
+                    // transient mid-resize deltas are discarded cleanly.
                     const int frameW = static_cast<int>(hdr.width);
                     const int frameH = static_cast<int>(hdr.height);
+                    std::uint64_t candidateMaxPacketBytes = m_MaxPacketBytes;
                     if (frameW != m_ActiveWidth || frameH != m_ActiveHeight) {
                         if (m_Cfg.allowBoundedDesktopResize &&
                             isWithinBoundedDesktopResize(frameW, frameH, m_Cfg.expectedWidth, m_Cfg.expectedHeight)) {
                             if ((hdr.flags & sds::lossless::FLAG_KEYFRAME) != 0) {
-                                m_ActiveWidth = frameW;
-                                m_ActiveHeight = frameH;
-                                m_MaxPacketBytes = SdsLosslessClient::maxPacketBytes(m_ActiveWidth, m_ActiveHeight);
+                                candidateMaxPacketBytes = SdsLosslessClient::maxPacketBytes(frameW, frameH);
                             } else {
                                 const std::uint64_t maxTransitionPayload =
                                     SdsLosslessClient::maxPacketBytes(frameW, frameH) - sds::lossless::HEADER_SIZE;
@@ -453,6 +456,7 @@ private slots:
                                 }
                                 m_HeaderFill = 0;
                                 m_HeaderTarget = 4u;
+                                m_DiscardFrameId = static_cast<std::uint32_t>(hdr.frame_id);
                                 beginDiscard(static_cast<std::size_t>(hdr.payload_len),
                                              DiscardReason::ResolutionTransitionDelta);
                                 continue;
@@ -469,8 +473,8 @@ private slots:
                         }
                     }
 
-                    // The payload bound follows the active stream size, not an unchecked header.
-                    const std::uint64_t maxPayload = m_MaxPacketBytes - sds::lossless::HEADER_SIZE;
+                    // The payload bound follows the active (or validated resize-keyframe) stream size, not an unchecked header.
+                    const std::uint64_t maxPayload = candidateMaxPacketBytes - sds::lossless::HEADER_SIZE;
                     if (hdr.payload_len > maxPayload) {
                         abortAndReconnect(QStringLiteral("Implausible SDLL payload length"));
                         return;
@@ -483,6 +487,7 @@ private slots:
                     if (!allocateRxBuffer(m_PayloadBuf, totalPacketSize)) {
                         // Out of memory: drop this frame (skip its payload so the stream stays in
                         // sync) and ask the host for a keyframe instead of crashing.
+                        m_DiscardFrameId = static_cast<std::uint32_t>(hdr.frame_id);
                         beginDiscard(static_cast<std::size_t>(hdr.payload_len), DiscardReason::OutOfMemoryFrame);
                         continue;
                     }
@@ -510,13 +515,20 @@ private slots:
                 m_PayloadTarget = 0;
                 m_RxStage = RxStage::ReadHeader;
                 const DiscardReason reason = m_DiscardReason;
+                const std::uint32_t discardFrameId = m_DiscardFrameId;
                 m_DiscardReason = DiscardReason::None;
+                m_DiscardFrameId = 0;
                 if (reason == DiscardReason::OutOfMemoryFrame || reason == DiscardReason::OutOfMemoryCursor) {
                     m_Owner->noteAllocationDrop();
                 }
                 if (reason == DiscardReason::OutOfMemoryFrame ||
                     reason == DiscardReason::ResolutionTransitionDelta) {
+                    // Acknowledge discarded frames first so ACK pacing cannot deadlock waiting for
+                    // an unacked window slot before the host can encode the requested keyframe.
                     // Queued, so sendControlSlot()'s flush() cannot re-enter this loop.
+                    QMetaObject::invokeMethod(this, "sendControlSlot", Qt::QueuedConnection,
+                                              Q_ARG(quint8, static_cast<quint8>(sds::lossless::control_msg_e::ack_frame)),
+                                              Q_ARG(quint32, static_cast<quint32>(discardFrameId)));
                     QMetaObject::invokeMethod(this, "sendControlSlot", Qt::QueuedConnection,
                                               Q_ARG(quint8, static_cast<quint8>(sds::lossless::control_msg_e::request_keyframe)),
                                               Q_ARG(quint32, 0u));
@@ -559,6 +571,14 @@ private slots:
                 }
                 if (m_PayloadFill < m_PayloadTarget) {
                     break;
+                }
+
+                if ((m_CurHdr.flags & sds::lossless::FLAG_KEYFRAME) != 0 &&
+                    (static_cast<int>(m_CurHdr.width) != m_ActiveWidth ||
+                     static_cast<int>(m_CurHdr.height) != m_ActiveHeight)) {
+                    m_ActiveWidth = static_cast<int>(m_CurHdr.width);
+                    m_ActiveHeight = static_cast<int>(m_CurHdr.height);
+                    m_MaxPacketBytes = SdsLosslessClient::maxPacketBytes(m_ActiveWidth, m_ActiveHeight);
                 }
 
                 SdsLosslessClient::FramePacket pkt;
@@ -660,6 +680,7 @@ private:
         m_CurHdr = {};
         m_CurCursor = {};
         m_DiscardReason = DiscardReason::None;
+        m_DiscardFrameId = 0;
     }
 
     qint64 readNextBytes(char* dst, std::size_t maxBytes)
@@ -736,6 +757,7 @@ private:
     int m_ActiveWidth = 0;
     int m_ActiveHeight = 0;
     DiscardReason m_DiscardReason = DiscardReason::None;
+    std::uint32_t m_DiscardFrameId = 0;
     std::atomic_bool m_Stopped {false};
     bool m_Upgraded = false;
     bool m_ReadPaused = false;

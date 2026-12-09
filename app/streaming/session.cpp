@@ -5,6 +5,7 @@
 #include "backend/sdslaunchparams.h"
 #include "backend/windowactivation.h"
 #include "settings/streamingpreferences.h"
+#include "streaming/macfullscreenhints.h"
 #include "streaming/sessionquitfilter.h"
 #include "streaming/streamutils.h"
 #include "streaming/sds/sdssession.h"
@@ -852,14 +853,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
         // https://github.com/moonlight-stream/moonlight-qt/issues/999
         // https://github.com/moonlight-stream/moonlight-qt/issues/1211
         // https://github.com/moonlight-stream/moonlight-qt/issues/1218
-        SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, shouldUseFullScreenSpaces ? "1" : "0");
-
-        // Under sdl2-compat / SDL3, programmatic Fullscreen Spaces otherwise call
-        // [NSMenu setMenuBarVisible:NO] on key-window focus, forcing global AllHidden
-        // presentation across non-fullscreen displays and triggering MenuBarAgent focus
-        // oscillation on multi-monitor setups. Let macOS Fullscreen Spaces manage per-space
-        // menu bar auto-hide natively instead.
-        SDL_SetHint("SDL_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY", shouldUseFullScreenSpaces ? "1" : "0");
+        MacFullscreenHints::apply(shouldUseFullScreenSpaces);
     }
 #endif
 
@@ -1043,8 +1037,11 @@ bool Session::initialize(QQuickWindow* qtWindow)
         }
 
 #ifdef Q_OS_DARWIN
+        const bool hostSupportsTileRefinement =
+            (sdsVersion > 0) && sdsFeatures.contains(QStringLiteral("adaptive_tile_refinement"));
         const bool wantAdaptive = !m_LosslessModeActive &&
                                   !m_EnableHdr &&
+                                  hostSupportsTileRefinement &&
                                   !certFingerprint.isEmpty() &&
                                   m_Preferences->adaptiveRefinementForHost(certFingerprint);
         if (wantAdaptive && metalAvailable &&
@@ -2237,8 +2234,12 @@ bool Session::startConnectionAsync()
                 sdsAdapters,
                 selectedAdapterId,
                 hevcRequested,
-                m_Preferences->effectiveMatchHostResolutionForHost(fingerprint),
-                m_Preferences->effectiveRevertHostResolutionForHost(fingerprint),
+                m_AdaptiveRefinementActive
+                    ? m_Preferences->effectiveMatchHostResolutionForHost(fingerprint)
+                    : m_Preferences->matchHostResolutionForHost(fingerprint),
+                m_AdaptiveRefinementActive
+                    ? m_Preferences->effectiveRevertHostResolutionForHost(fingerprint)
+                    : m_Preferences->revertHostResolutionForHost(fingerprint),
                 hasHostCaptureAdapter,
                 selectedCaptureAdapterId,
                 hasHostDisplayBackend,
@@ -2403,8 +2404,8 @@ bool Session::startConnectionAsync()
     if (m_EnableYUV444 &&
         !m_Packed444Decision.keep444Bitrate &&
         !(m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_YUV444) &&
-        m_StreamConfig.bitrate == StreamingPreferences::getDefaultBitrate(m_StreamConfig.width,
-                                                                          m_StreamConfig.height,
+        m_StreamConfig.bitrate == StreamingPreferences::getDefaultBitrate(requestedStreamWidth,
+                                                                          requestedStreamHeight,
                                                                           m_StreamConfig.fps,
                                                                           true)) {
         m_StreamConfig.bitrate = StreamingPreferences::getDefaultBitrate(m_StreamConfig.width,

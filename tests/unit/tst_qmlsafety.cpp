@@ -893,7 +893,8 @@ private slots:
             "        model: [\n"
             "            { text: \"Auto\", val: 10, itemEnabled: true },\n"
             "            { text: \"Disabled H264\", val: 20, itemEnabled: false },\n"
-            "            { text: \"HEVC\", val: 30, itemEnabled: true }\n"
+            "            { text: \"HEVC\", val: 30, itemEnabled: true },\n"
+            "            { text: \"Disabled Last\", val: 40, itemEnabled: false }\n"
             "        ]\n"
             "        onActivated: function(idx) {\n"
             "            var targetIdx = (idx !== undefined) ? idx : currentIndex\n"
@@ -960,6 +961,63 @@ private slots:
         QCOMPARE(combo->property("currentIndex").toInt(), 2);
         QCOMPARE(window->property("acceptedVal").toInt(), 30);
         QCOMPARE(window->property("activatedCount").toInt(), countBeforeDirect);
+
+        // 4. Home/End select first/last enabled items when closed; Left/Right do not mutate while popup is open
+        QTest::keyClick(window.get(), Qt::Key_Home);
+        QCOMPARE(combo->property("currentIndex").toInt(), 0);
+        QCOMPARE(window->property("acceptedVal").toInt(), 10);
+        QTest::keyClick(window.get(), Qt::Key_End);
+        QCOMPARE(combo->property("currentIndex").toInt(), 2);
+        QCOMPARE(window->property("acceptedVal").toInt(), 30);
+
+        QVERIFY(QMetaObject::invokeMethod(popup, "open"));
+        QTRY_VERIFY_WITH_TIMEOUT(popup->property("visible").toBool(), 5000);
+        const int countBeforeOpenLR = window->property("activatedCount").toInt();
+        QTest::keyClick(window.get(), Qt::Key_Left);
+        QTest::keyClick(window.get(), Qt::Key_Right);
+        QCoreApplication::processEvents();
+        QCOMPARE(combo->property("currentIndex").toInt(), 2);
+        QCOMPARE(window->property("acceptedVal").toInt(), 30);
+        QCOMPARE(window->property("activatedCount").toInt(), countBeforeOpenLR);
+        QMetaObject::invokeMethod(popup, "close");
+    }
+
+    void settingsAndPcViewExclusivityInvariants()
+    {
+        const QString guiDir = sourceRoot() + QStringLiteral("/app/gui");
+        auto readGui = [&](const QString& name) {
+            QFile f(guiDir + QLatin1Char('/') + name);
+            if (!f.open(QIODevice::ReadOnly)) {
+                return QString();
+            }
+            return QString::fromUtf8(f.readAll());
+        };
+
+        const QString settingsQml = readGui(QStringLiteral("SettingsView.qml"));
+        QVERIFY(!settingsQml.isEmpty());
+        // SettingsView decoderComboBox must not mutate videoDecoderSelection when resolving VDS_FORCE_SOFTWARE + RS_AVSBDL
+        const qsizetype decoderStart = settingsQml.indexOf(QStringLiteral("id: decoderComboBox"));
+        QVERIFY(decoderStart >= 0);
+        const qsizetype decoderEnd = settingsQml.indexOf(QStringLiteral("function reinitialize()"), decoderStart);
+        QVERIFY(decoderEnd > decoderStart);
+        const QString decoderSyncSection = settingsQml.mid(decoderStart, decoderEnd - decoderStart);
+        QVERIFY(decoderSyncSection.contains(QStringLiteral("function syncIndex()")));
+        QVERIFY(!decoderSyncSection.contains(QStringLiteral("StreamingPreferences.videoDecoderSelection =")));
+        // SettingsView videoModeComboBox must rebuild model via reinitialize() when mode flags change
+        QVERIFY(settingsQml.contains(QStringLiteral("function onEnableLosslessModeChanged() { videoModeComboBox.reinitialize() }")));
+        QVERIFY(settingsQml.contains(QStringLiteral("function onEnableHdrChanged() { videoModeComboBox.reinitialize() }")));
+        QVERIFY(settingsQml.contains(QStringLiteral("function onEnableYUV444Changed() { videoModeComboBox.reinitialize() }")));
+        // V-Sync lossless notice only shows when V-Sync is actually enabled
+        QVERIFY(settingsQml.contains(QStringLiteral("visible: StreamingPreferences.enableLosslessMode && StreamingPreferences.enableVsync && StreamingPreferences.framePacing")));
+
+        const QString pcQml = readGui(QStringLiteral("PcView.qml"));
+        QVERIFY(!pcQml.isEmpty());
+        // PcView pcVideoModeComboBox must rebuild model on override changes
+        QVERIFY(pcQml.contains(QStringLiteral("onCurrentOverrideValChanged: {\n                                model = buildModel()\n                                syncIndex()\n                            }")));
+        // PcView pcVideoModeBanner must expose secondaryActionText when both 4:4:4 codec and renderer conflicts are active
+        QVERIFY(pcQml.contains(QStringLiteral("secondaryActionText: (yuv444CodecConflict && yuv444RendererConflict)")));
+        // PcView Vulkan host encoder packed-4:4:4 warning must be gated on VM_YUV444 (not HDR+4:4:4)
+        QVERIFY(pcQml.contains(QStringLiteral("(pcSettingsDialog.effectiveVideoMode === StreamingPreferences.VM_YUV444 &&")));
     }
 };
 

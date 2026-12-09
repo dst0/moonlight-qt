@@ -50,6 +50,24 @@ ComboBox {
         return true
     }
 
+    function firstEnabledIndex() {
+        for (var i = 0; i < count; i++) {
+            if (isIndexEnabled(i)) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    function lastSelectableIndex() {
+        for (var i = count - 1; i >= 0; i--) {
+            if (isIndexEnabled(i)) {
+                return i
+            }
+        }
+        return -1
+    }
+
     function stepEnabled(delta) {
         if (count <= 0) {
             return
@@ -121,7 +139,10 @@ ComboBox {
     onActivated: function(idx) {
         var targetIdx = (idx !== undefined) ? idx : currentIndex
         if (!isIndexEnabled(targetIdx)) {
-            currentIndex = lastEnabledIndex
+            var fallbackIdx = isIndexEnabled(lastEnabledIndex) ? lastEnabledIndex : firstEnabledIndex()
+            if (fallbackIdx >= 0) {
+                currentIndex = fallbackIdx
+            }
             return
         }
         lastEnabledIndex = targetIdx
@@ -186,12 +207,42 @@ ComboBox {
         }
     }
 
-    Keys.onLeftPressed: {
-        stepEnabled(-1)
+    Keys.onLeftPressed: function(event) {
+        if (!popup.visible) {
+            stepEnabled(-1)
+            event.accepted = true
+        } else {
+            event.accepted = false
+        }
     }
 
-    Keys.onRightPressed: {
-        stepEnabled(1)
+    Keys.onRightPressed: function(event) {
+        if (!popup.visible) {
+            stepEnabled(1)
+            event.accepted = true
+        } else {
+            event.accepted = false
+        }
+    }
+
+    Keys.onPressed: function(event) {
+        if (!popup.visible) {
+            if (event.key === Qt.Key_Home) {
+                var firstIdx = firstEnabledIndex()
+                if (firstIdx >= 0) {
+                    currentIndex = firstIdx
+                    activated(firstIdx)
+                }
+                event.accepted = true
+            } else if (event.key === Qt.Key_End) {
+                var lastIdx = lastSelectableIndex()
+                if (lastIdx >= 0) {
+                    currentIndex = lastIdx
+                    activated(lastIdx)
+                }
+                event.accepted = true
+            }
+        }
     }
 
     Keys.onUpPressed: function(event) {

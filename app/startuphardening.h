@@ -43,6 +43,10 @@ int lockDownOpenSsl();
 // main() therefore gives Qt argv[0] only, and the app's own parsers (stream, pair, quit,
 // list) read the saved original arguments.
 
+// Returns a safe argv[0] pointer for QGuiApplication: `argv[0]` when `argc > 0`, `argv != nullptr`,
+// and `argv[0] != nullptr`, or a stable non-null empty string `""` otherwise.
+char* safeQtArg0(int argc, char** argv);
+
 // The process arguments as QCoreApplication::arguments() would return them for the real
 // argv: on Windows from GetCommandLineW() (so non-ANSI characters survive), elsewhere decoded
 // with fromLocal8Bit(). Call after the application object exists.
