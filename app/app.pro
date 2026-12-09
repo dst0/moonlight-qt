@@ -546,6 +546,7 @@ wayland {
 RESOURCES += \
     resources.qrc \
     qml.qrc
+greaterThan(QT_MAJOR_VERSION, 5): RESOURCES += qml_qt6.qrc
 
 TRANSLATIONS += \
     languages/qml_zh_CN.ts \
@@ -649,13 +650,11 @@ win32 {
 }
 macx {
     # Create Info.plist in object dir with the correct version string
-    system(sed 's/VERSION/$$cat(version.txt)/g' $$shell_quote($$PWD/Info.plist) > $$shell_quote($$OUT_PWD/Info.plist))
+    mkpath($$OUT_PWD)
+    PLIST_TMP = $$shell_quote($$OUT_PWD/Info.plist.tmp).$$LITERAL_DOLLAR$$LITERAL_DOLLAR
+    system(sed $$shell_quote(s/VERSION/$$cat($$PWD/version.txt)/g) $$shell_quote($$PWD/Info.plist) > $$PLIST_TMP && mv -f $$PLIST_TMP $$shell_quote($$OUT_PWD/Info.plist))
 
     QMAKE_INFO_PLIST = $$OUT_PWD/Info.plist
-    app_bundle {
-        !isEmpty(QMAKE_POST_LINK): QMAKE_POST_LINK += &&
-        QMAKE_POST_LINK += sed 's/VERSION/$$cat(version.txt)/g' $$shell_quote($$PWD/Info.plist) > $$shell_quote($$OUT_PWD/Info.plist) && cp -f $$shell_quote($$OUT_PWD/Info.plist) $$shell_quote($$OUT_PWD/$${TARGET}.app/Contents/Info.plist)
-    }
 
     APP_BUNDLE_RESOURCES.files = moonlight.icns
     APP_BUNDLE_RESOURCES.path = Contents/Resources

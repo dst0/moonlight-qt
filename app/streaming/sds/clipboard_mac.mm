@@ -16,6 +16,7 @@
 #include <QPointer>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QTimer>
 
 #include <algorithm>
@@ -191,7 +192,7 @@ void reapFileStages()
     }
 
     QCoreApplication* app = QCoreApplication::instance();
-    if (app == nullptr) {
+    if (app == nullptr || QThread::currentThread() != app->thread()) {
         return;
     }
 
@@ -593,10 +594,14 @@ struct LazyBindingHolder
     if (holder == nullptr || !holder->binding) {
         return;
     }
+    Sds::IClipboardBackend::LazyDemandCallback releasedOnDemand;
     {
         std::lock_guard<std::mutex> lock(holder->binding->stateMutex);
         holder->binding->abandoned = true;
+        releasedOnDemand = std::move(holder->binding->onDemand);
+        holder->binding->onDemand = nullptr;
     }
+    releasedOnDemand = nullptr;
     if (holder->binding->transfer) {
         holder->binding->transfer->cv.notify_all();
     }
@@ -1223,8 +1228,11 @@ std::unique_ptr<IClipboardBackend> createPlatformClipboard(const QString& privat
 
 void flushRetiredFileStagesForTest()
 {
-    if (QPointer<QTimer>& timer = fileStageReapTimer()) {
-        timer->stop();
+    QCoreApplication* app = QCoreApplication::instance();
+    if (app != nullptr && QThread::currentThread() == app->thread()) {
+        if (QPointer<QTimer>& timer = fileStageReapTimer()) {
+            timer->stop();
+        }
     }
     retiredFileStages().clear();
 }

@@ -277,6 +277,23 @@ bool startEngineLocked(const std::shared_ptr<CaptureState>& st, bool allowVoiceP
                     scheduleRestart(weakSt, observerGen + 1, 0, 150);
                 }] retain];
 
+    if (st->stopping.load()) {
+        tearDownEngineLocked(*st);
+        return false;
+    }
+
+    if (!st->engine.isRunning) {
+        uint64_t currentGen = observerGen;
+        if (st->restartGeneration.compare_exchange_strong(currentGen, observerGen + 1)) {
+            if (expectedGen != nullptr) {
+                *expectedGen = observerGen + 1;
+            }
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Microphone: engine stopped before observer registration; scheduling capture restart");
+            scheduleRestart(weakSt, observerGen + 1, 0, 150);
+        }
+    }
+
     st->running.store(true);
     return true;
 }
@@ -381,6 +398,8 @@ public:
         detachObserver(*m_State);
 
         std::lock_guard<std::mutex> lock(m_State->lock);
+        m_State->stopping.store(true);
+        m_State->restartGeneration.fetch_add(1);
         tearDownEngineLocked(*m_State);
         endActivityLocked(*m_State);
         m_State->callback = nullptr;

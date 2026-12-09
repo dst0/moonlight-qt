@@ -767,6 +767,17 @@ void Session::sendFilesToHost(const QList<QUrl>& fileUrls)
 
 bool Session::initialize(QQuickWindow* qtWindow)
 {
+    struct InitPendingFocusGuard
+    {
+        bool armed = true;
+        ~InitPendingFocusGuard()
+        {
+            if (armed) {
+                Session::clearPendingFocus();
+            }
+        }
+    } initPendingFocusGuard;
+
     m_QtWindow = qtWindow;
 
 #ifdef Q_OS_DARWIN
@@ -1350,6 +1361,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
         return false;
     }
 
+    initPendingFocusGuard.armed = false;
     return true;
 }
 
