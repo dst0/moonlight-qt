@@ -15,6 +15,7 @@ Item {
     property bool isResume : false
     property bool quitAfter : false
     property var sdsSendFileDialog: null
+    property bool sdsStreamingWindowHidden: false
 
     function ensureSendFileDialog()
     {
@@ -27,7 +28,8 @@ Item {
         var comp = Qt.createComponent("StreamSegueFileDialogQt6.qml")
         if (comp.status === Component.Ready) {
             dlg = comp.createObject(streamSegueRoot)
-        } else if (comp.status === Component.Error) {
+            comp.destroy()
+        } else if (comp) {
             comp.destroy()
         }
 
@@ -62,13 +64,17 @@ Item {
             if (session) {
                 session.finishSdsFilePicker()
             }
-            window.visible = false
+            if (sdsStreamingWindowHidden && streamSegueRoot.StackView.status === StackView.Active) {
+                window.visible = false
+            }
         })
         dlg.rejected.connect(function() {
             if (session) {
                 session.finishSdsFilePicker()
             }
-            window.visible = false
+            if (sdsStreamingWindowHidden && streamSegueRoot.StackView.status === StackView.Active) {
+                window.visible = false
+            }
         })
 
         sdsSendFileDialog = dlg
@@ -80,20 +86,20 @@ Item {
     Connections {
         target: session
         onSdsFilePickerRequested: {
-            window.visible = true
             var dlg = ensureSendFileDialog()
             if (dlg) {
+                window.visible = true
                 dlg.open()
             }
             else {
                 if (session) {
                     session.finishSdsFilePicker()
                 }
-                window.visible = false
             }
         }
 
         onSessionFinished: {
+            sdsStreamingWindowHidden = false
             if (sdsSendFileDialog) {
                 sdsSendFileDialog.close()
             }
@@ -125,6 +131,7 @@ Item {
         hintText.visible = false
 
         // Hide the window now that streaming has begun
+        sdsStreamingWindowHidden = true
         window.visible = false
     }
 
@@ -137,6 +144,11 @@ Item {
 
     function quitStarting()
     {
+        sdsStreamingWindowHidden = false
+        if (sdsSendFileDialog) {
+            sdsSendFileDialog.close()
+        }
+
         // Avoid the push transition animation
         var component = Qt.createComponent("QuitSegue.qml")
         stackView.replace(stackView.currentItem, component.createObject(stackView, {"appName": appName}), StackView.Immediate)
@@ -147,6 +159,11 @@ Item {
 
     function sessionFinished(portTestResult)
     {
+        sdsStreamingWindowHidden = false
+        if (sdsSendFileDialog) {
+            sdsSendFileDialog.close()
+        }
+
         if (portTestResult !== 0 && portTestResult !== -1 && streamSegueErrorDialog.text) {
             streamSegueErrorDialog.text += "\n\n" + qsTr("This PC's Internet connection is blocking Moonlight. Streaming over the Internet may not work while connected to this network.")
         }
@@ -187,6 +204,11 @@ Item {
     }
 
     StackView.onDeactivating: {
+        sdsStreamingWindowHidden = false
+        if (sdsSendFileDialog) {
+            sdsSendFileDialog.close()
+        }
+
         // Show the toolbar again when popped off the stack
         toolBar.visible = true
 

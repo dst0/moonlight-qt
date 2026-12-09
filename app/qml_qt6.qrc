@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <file>gui/StreamSegueFileDialogQt6.qml</file>
+    </qresource>
+</RCC>

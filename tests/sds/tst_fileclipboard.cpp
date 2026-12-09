@@ -11,6 +11,8 @@
 #include <QTest>
 #include <QUuid>
 
+#include <thread>
+
 #ifdef Q_OS_UNIX
 #include <sys/stat.h>
 #include <unistd.h>
@@ -813,13 +815,20 @@ void TestFileClipboard::lazyProviderDeallocatesWithoutLeak()
 
     auto fileTransfer = std::make_shared<LazyTransferResult>();
     std::weak_ptr<LazyTransferResult> weakFileTransfer = fileTransfer;
+    auto fileDemandToken = std::make_shared<int>(1);
+    std::weak_ptr<int> weakFileDemandToken = fileDemandToken;
     QString err;
-    QVERIFY2(backend->writeLazyOffer(fileOffer, fileTransfer, [](const QString&) {}, &err) >= 0,
+    QVERIFY2(backend->writeLazyOffer(fileOffer, fileTransfer,
+                                     [fileDemandToken](const QString&) { (void)fileDemandToken; }, &err) >= 0,
              qPrintable(err));
-    fileTransfer.reset();
-    QVERIFY(!weakFileTransfer.expired());
+    fileDemandToken.reset();
+    QVERIFY(!weakFileDemandToken.expired());
 
+    // Keep fileTransfer alive externally to verify [SdsLazyPasteboardProvider abandon] clears
+    // binding->onDemand immediately under lock without waiting for transfer/provider teardown.
     backend->retireFiles();
+    QVERIFY2(weakFileDemandToken.expired(), "SdsLazyPasteboardProvider retained onDemand lambda after abandon");
+    fileTransfer.reset();
     QVERIFY2(weakFileTransfer.expired(), "SdsLazyPasteboardProvider leaked file LazyTransferResult after retireFiles");
 
     LazyClipboardOffer imgOffer;
@@ -831,13 +840,27 @@ void TestFileClipboard::lazyProviderDeallocatesWithoutLeak()
 
     auto imgTransfer = std::make_shared<LazyTransferResult>();
     std::weak_ptr<LazyTransferResult> weakImgTransfer = imgTransfer;
-    QVERIFY2(backend->writeLazyOffer(imgOffer, imgTransfer, [](const QString&) {}, &err) >= 0,
+    auto imgDemandToken = std::make_shared<int>(2);
+    std::weak_ptr<int> weakImgDemandToken = imgDemandToken;
+    QVERIFY2(backend->writeLazyOffer(imgOffer, imgTransfer,
+                                     [imgDemandToken](const QString&) { (void)imgDemandToken; }, &err) >= 0,
              qPrintable(err));
+    imgDemandToken.reset();
     imgTransfer.reset();
+    QVERIFY(!weakImgDemandToken.expired());
     QVERIFY(!weakImgTransfer.expired());
 
+    const QString stageDir = backend->createLazyStageDir(&err);
+    QVERIFY2(!stageDir.isEmpty(), qPrintable(err));
+    backend->retireStageDir(stageDir);
+
     backend.reset();
+    QVERIFY2(weakImgDemandToken.expired(), "SdsLazyPasteboardProvider leaked image onDemand lambda after backend destruction");
     QVERIFY2(weakImgTransfer.expired(), "SdsLazyPasteboardProvider leaked image LazyTransferResult after backend destruction");
+
+    // Off-main-thread flushRetiredFileStagesForTest() must not touch main-thread QTimer
+    std::thread([]() { flushRetiredFileStagesForTest(); }).join();
+    flushRetiredFileStagesForTest();
 #else
     QSKIP("macOS named pasteboard only");
 #endif
