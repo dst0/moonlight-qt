@@ -176,14 +176,21 @@ void ensureQmlTestStubsRegistered()
     static SdsTestStubSingletonObject streamSessionMgr;
     static SdsTestStubSingletonObject updateMgr;
     if (!registered) {
-        StreamingPreferences* prefs = StreamingPreferences::get();
-        QQmlEngine::setObjectOwnership(prefs, QQmlEngine::CppOwnership);
-        qmlRegisterSingletonInstance("SdlGamepadKeyNavigation", 1, 0, "SdlGamepadKeyNavigation", &nav);
-        qmlRegisterSingletonInstance("SystemProperties", 1, 0, "SystemProperties", &props);
-        qmlRegisterSingletonInstance("StreamingPreferences", 1, 0, "StreamingPreferences", prefs);
-        qmlRegisterSingletonInstance("ComputerManager", 1, 0, "ComputerManager", &computerMgr);
-        qmlRegisterSingletonInstance("StreamSessionManager", 1, 0, "StreamSessionManager", &streamSessionMgr);
-        qmlRegisterSingletonInstance("UpdateManager", 1, 0, "UpdateManager", &updateMgr);
+        auto registerCppSingleton = [](const char* uri, const char* name, auto* instance) {
+            using T = std::remove_pointer_t<decltype(instance)>;
+            QQmlEngine::setObjectOwnership(instance, QQmlEngine::CppOwnership);
+            qmlRegisterSingletonType<T>(uri, 1, 0, name,
+                                        [instance](QQmlEngine*, QJSEngine*) -> QObject* {
+                                            QQmlEngine::setObjectOwnership(instance, QQmlEngine::CppOwnership);
+                                            return instance;
+                                        });
+        };
+        registerCppSingleton("SdlGamepadKeyNavigation", "SdlGamepadKeyNavigation", &nav);
+        registerCppSingleton("SystemProperties", "SystemProperties", &props);
+        registerCppSingleton("StreamingPreferences", "StreamingPreferences", StreamingPreferences::get());
+        registerCppSingleton("ComputerManager", "ComputerManager", &computerMgr);
+        registerCppSingleton("StreamSessionManager", "StreamSessionManager", &streamSessionMgr);
+        registerCppSingleton("UpdateManager", "UpdateManager", &updateMgr);
         qmlRegisterType<SdsTestStubComputerModel>("ComputerModel", 1, 0, "ComputerModel");
         qmlRegisterType<SdsTestStubAppModel>("AppModel", 1, 0, "AppModel");
         qmlRegisterType<SdsTestStubSession>("Session", 1, 0, "Session");
@@ -850,6 +857,109 @@ private slots:
             QVERIFY2(component.isReady(), qPrintable(component.errorString()));
             QVERIFY2(component.errors().isEmpty(), qPrintable(component.errorString()));
         }
+    }
+
+    void comboBoxKeyboardRejectsDisabledPopupItems()
+    {
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = sourceRoot() + QStringLiteral("/app/gui");
+        ensureQmlTestStubsRegistered();
+        if (QQuickStyle::name() != QLatin1String("Material")) {
+            QQuickStyle::setStyle(QStringLiteral("Material"));
+        }
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Software) {
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+        }
+
+        QQmlEngine engine;
+        QmlNetworkPolicy::install(engine);
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral(
+            "import QtQuick\n"
+            "import QtQuick.Window\n"
+            "Window {\n"
+            "    id: win\n"
+            "    width: 400; height: 300; visible: true\n"
+            "    property alias combo: combo\n"
+            "    property int acceptedVal: 10\n"
+            "    property int activatedCount: 0\n"
+            "    AutoResizingComboBox {\n"
+            "        id: combo\n"
+            "        focus: true\n"
+            "        textRole: \"text\"\n"
+            "        enabledRole: \"itemEnabled\"\n"
+            "        model: [\n"
+            "            { text: \"Auto\", val: 10, itemEnabled: true },\n"
+            "            { text: \"Disabled H264\", val: 20, itemEnabled: false },\n"
+            "            { text: \"HEVC\", val: 30, itemEnabled: true }\n"
+            "        ]\n"
+            "        onActivated: function(idx) {\n"
+            "            var targetIdx = (idx !== undefined) ? idx : currentIndex\n"
+            "            if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {\n"
+            "                return\n"
+            "            }\n"
+            "            ++win.activatedCount\n"
+            "            win.acceptedVal = model[currentIndex].val\n"
+            "        }\n"
+            "    }\n"
+            "    function triggerDirectActivated(i) {\n"
+            "        combo.currentIndex = i\n"
+            "        combo.activated(i)\n"
+            "    }\n"
+            "}\n"),
+            QUrl::fromLocalFile(guiDir + QStringLiteral("/SdsDisabledComboKeyProbe.qml")));
+        std::unique_ptr<QQuickWindow> window(qobject_cast<QQuickWindow*>(component.create()));
+        QVERIFY2(window, qPrintable(component.errorString()));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowExposed(window.get()));
+
+        QObject* combo = window->property("combo").value<QObject*>();
+        QVERIFY(combo);
+        QObject* popup = combo->property("popup").value<QObject*>();
+        QVERIFY(popup);
+        QMetaObject::invokeMethod(combo, "forceActiveFocus");
+
+        // 1. Closed combo box: Down/Right arrow skips disabled index 1 directly to enabled index 2
+        QTest::keyClick(window.get(), Qt::Key_Down);
+        QCOMPARE(combo->property("currentIndex").toInt(), 2);
+        QCOMPARE(window->property("acceptedVal").toInt(), 30);
+        QTest::keyClick(window.get(), Qt::Key_Up);
+        QCOMPARE(combo->property("currentIndex").toInt(), 0);
+        QCOMPARE(window->property("acceptedVal").toInt(), 10);
+
+        // 2. Open popup: move highlight to disabled index 1 and press Return, Enter, and Space —
+        //    none of them may select or activate the disabled item!
+        QVERIFY(QMetaObject::invokeMethod(popup, "open"));
+        QTRY_VERIFY_WITH_TIMEOUT(popup->property("visible").toBool(), 5000);
+        QTest::keyClick(window.get(), Qt::Key_Down);
+        QCOMPARE(combo->property("highlightedIndex").toInt(), 1);
+        const int countBeforeDisabledKeys = window->property("activatedCount").toInt();
+        QTest::keyClick(window.get(), Qt::Key_Return);
+        QTest::keyClick(window.get(), Qt::Key_Enter);
+        QTest::keyClick(window.get(), Qt::Key_Space);
+        QCoreApplication::processEvents();
+        QVERIFY(popup->property("visible").toBool());
+        QCOMPARE(combo->property("currentIndex").toInt(), 0);
+        QCOMPARE(window->property("acceptedVal").toInt(), 10);
+        QCOMPARE(window->property("activatedCount").toInt(), countBeforeDisabledKeys);
+
+        // Pressing Down once more reaches enabled index 2, and Return selects & closes cleanly
+        QTest::keyClick(window.get(), Qt::Key_Down);
+        QCOMPARE(combo->property("highlightedIndex").toInt(), 2);
+        QTest::keyClick(window.get(), Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(!popup->property("visible").toBool(), 5000);
+        QCOMPARE(combo->property("currentIndex").toInt(), 2);
+        QCOMPARE(window->property("acceptedVal").toInt(), 30);
+
+        // 3. Defense-in-depth: even a direct activated(1) signal on disabled index 1 rolls back
+        //    currentIndex to lastEnabledIndex (2) and never mutates acceptedVal
+        const int countBeforeDirect = window->property("activatedCount").toInt();
+        QVERIFY(QMetaObject::invokeMethod(window.get(), "triggerDirectActivated", Q_ARG(QVariant, 1)));
+        QCOMPARE(combo->property("currentIndex").toInt(), 2);
+        QCOMPARE(window->property("acceptedVal").toInt(), 30);
+        QCOMPARE(window->property("activatedCount").toInt(), countBeforeDirect);
     }
 };
 

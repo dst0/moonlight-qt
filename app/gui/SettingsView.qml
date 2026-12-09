@@ -280,7 +280,10 @@ Flickable {
                         }
 
                         id: resolutionComboBox
-                        enabled: !(StreamingPreferences.enableLosslessMode && !StreamingPreferences.matchHostResolution)
+                        enabled: !(StreamingPreferences.enableLosslessMode &&
+                                   !StreamingPreferences.matchHostResolution &&
+                                   !settingsPage.hasPerPcLossyOverrides &&
+                                   settingsPage.perPcCount("hostResolution") === 0)
                         opacity: enabled ? 1.0 : 0.45
                         maximumWidth: parent.width / 2
                         textRole: "text"
@@ -376,20 +379,24 @@ Flickable {
                                 return { w: parseInt(wStr, 10), h: parseInt(hStr, 10) }
                             }
 
-                            function validationHintText() {
-                                var wStr = widthField.text ? widthField.text : widthField.placeholderText
-                                var hStr = heightField.text ? heightField.text : heightField.placeholderText
+                            function validationHintText(wText, wPlaceholder, hText, hPlaceholder) {
+                                var wStr = wText ? wText : wPlaceholder
+                                var hStr = hText ? hText : hPlaceholder
                                 if (!wStr || !hStr) {
                                     return qsTr("Video encoders and host display modes require even dimensions between 640x480 and 7680x4320.")
                                 }
-                                var dims = parsedDimensions()
-                                if (!dims || dims.w < 640 || dims.w > 7680 || dims.h < 480 || dims.h > 4320) {
+                                if (!/^\d+$/.test(wStr) || !/^\d+$/.test(hStr)) {
                                     return qsTr("Enter an even width between 640 and 7680 and an even height between 480 and 4320.")
                                 }
-                                if ((dims.w % 2) !== 0 || (dims.h % 2) !== 0) {
+                                var wVal = parseInt(wStr, 10)
+                                var hVal = parseInt(hStr, 10)
+                                if (wVal < 640 || wVal > 7680 || hVal < 480 || hVal > 4320) {
+                                    return qsTr("Enter an even width between 640 and 7680 and an even height between 480 and 4320.")
+                                }
+                                if ((wVal % 2) !== 0 || (hVal % 2) !== 0) {
                                     return qsTr("Width and height must be even numbers (for example, %1x%2). Video encoders and host display modes require even dimensions between 640x480 and 7680x4320.")
-                                        .arg(dims.w - (dims.w % 2))
-                                        .arg(dims.h - (dims.h % 2))
+                                        .arg(wVal - (wVal % 2))
+                                        .arg(hVal - (hVal % 2))
                                 }
                                 return qsTr("Video encoders and host display modes require even dimensions between 640x480 and 7680x4320.")
                             }
@@ -455,7 +462,6 @@ Flickable {
                                         focus: true
 
                                         onTextChanged: {
-                                            customResHintLabel.text = customResolutionDialog.validationHintText()
                                             // standardButton() was added in Qt 5.10, so we must check for it first
                                             if (customResolutionDialog.standardButton) {
                                                 customResolutionDialog.standardButton(Dialog.Ok).enabled = customResolutionDialog.isInputValid()
@@ -488,7 +494,6 @@ Flickable {
                                         validator: IntValidator{bottom:480; top:4320}
 
                                         onTextChanged: {
-                                            customResHintLabel.text = customResolutionDialog.validationHintText()
                                             // standardButton() was added in Qt 5.10, so we must check for it first
                                             if (customResolutionDialog.standardButton) {
                                                 customResolutionDialog.standardButton(Dialog.Ok).enabled = customResolutionDialog.isInputValid()
@@ -511,8 +516,18 @@ Flickable {
 
                                 Label {
                                     id: customResHintLabel
+                                    property int langRev: 0
+                                    Connections {
+                                        target: settingsPage
+                                        function onLanguageChanged() { customResHintLabel.langRev += 1 }
+                                    }
                                     textFormat: Text.PlainText
-                                    text: customResolutionDialog.validationHintText()
+                                    text: customResHintLabel.langRev >= 0
+                                          ? customResolutionDialog.validationHintText(widthField.text,
+                                                                                      widthField.placeholderText,
+                                                                                      heightField.text,
+                                                                                      heightField.placeholderText)
+                                          : ""
                                     wrapMode: Label.WordWrap
                                     font.pointSize: 9
                                     color: ((widthField.text !== "" || heightField.text !== "") && !customResolutionDialog.isInputValid())
@@ -762,7 +777,7 @@ Flickable {
 
                 Label {
                     width: parent.width
-                    visible: StreamingPreferences.enableLosslessMode && !StreamingPreferences.matchHostResolution
+                    visible: !resolutionComboBox.enabled
                     textFormat: Text.PlainText
                     text: qsTr("Resolution is overridden by the host's desktop resolution while Bit-Exact Lossless is active and Host resolution matching is Off. Enable Host resolution matching below to switch the host to a chosen resolution.")
                     font.pointSize: 9
@@ -990,7 +1005,11 @@ Flickable {
                         function onEnableYUV444Changed() { videoModeComboBox.syncIndex() }
                     }
 
-                    onActivated: {
+                    onActivated: function(idx) {
+                        var targetIdx = (idx !== undefined) ? idx : currentIndex
+                        if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                            return
+                        }
                         var prevYuv444 = StreamingPreferences.enableYUV444
                         StreamingPreferences.setVideoMode(model[currentIndex].val)
                         if (StreamingPreferences.enableYUV444 !== prevYuv444 && StreamingPreferences.autoAdjustBitrate) {
@@ -1567,7 +1586,11 @@ Flickable {
                         function onFramePacingChanged() { vsyncModeComboBox.syncIndex() }
                     }
 
-                    onActivated: {
+                    onActivated: function(idx) {
+                        var targetIdx = (idx !== undefined) ? idx : currentIndex
+                        if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                            return
+                        }
                         StreamingPreferences.setVsyncMode(model[currentIndex].val)
                     }
 
@@ -2746,7 +2769,11 @@ Flickable {
                             function onRendererSelectionChanged() { decoderComboBox.reinitialize() }
                         }
 
-                        onActivated: {
+                        onActivated: function(idx) {
+                            var targetIdx = (idx !== undefined) ? idx : currentIndex
+                            if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                return
+                            }
                             if (enabled && currentIndex >= 0 && currentIndex < model.length) {
                                 var chosen = model[currentIndex].val
                                 if (chosen === StreamingPreferences.VDS_FORCE_SOFTWARE &&
@@ -2842,7 +2869,11 @@ Flickable {
                             function onEnableLosslessModeChanged() { codecComboBox.reinitialize() }
                         }
 
-                        onActivated: {
+                        onActivated: function(idx) {
+                            var targetIdx = (idx !== undefined) ? idx : currentIndex
+                            if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                return
+                            }
                             if (enabled && currentIndex >= 0 && currentIndex < model.length) {
                                 StreamingPreferences.videoCodecConfig = model[currentIndex].val
                             }
@@ -2941,7 +2972,11 @@ Flickable {
                             function onVideoDecoderSelectionChanged() { rendererComboBox.reinitialize() }
                         }
 
-                        onActivated: {
+                        onActivated: function(idx) {
+                            var targetIdx = (idx !== undefined) ? idx : currentIndex
+                            if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
+                                return
+                            }
                             if (currentIndex >= 0 && currentIndex < model.length) {
                                 var chosen = model[currentIndex].val
                                 if (chosen === StreamingPreferences.RS_AVSBDL &&

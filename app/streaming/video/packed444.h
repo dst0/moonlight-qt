@@ -73,3 +73,15 @@ struct Packed444Decision
  *        for the given host capabilities and client settings.
  */
 Packed444Decision resolvePacked444Decision(const Packed444Inputs& in);
+
+/**
+ * @brief Recomputes Layout A1 packed YCoCg-R P010 geometry when a host reports an
+ *        updated actual stream resolution (e.g. via <sdsStreamWidth>/<sdsStreamHeight>),
+ *        disabling packed 4:4:4 cleanly if the reported resolution exceeds bounds.
+ */
+bool reconcilePackedYCoCgRA1ForReportedResolution(bool& inOutUsePackedYCoCgRA1,
+                                                  PackedYCoCgRLayout& inOutLayout,
+                                                  int reportedLogicalW,
+                                                  int reportedLogicalH,
+                                                  int maxPackedW = 8192,
+                                                  int maxPackedH = 4352);

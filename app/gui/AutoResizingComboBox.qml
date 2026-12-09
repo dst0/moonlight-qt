@@ -155,6 +155,37 @@ ComboBox {
         SdlGamepadKeyNavigation.setUiNavMode(true)
     }
 
+    Keys.onReturnPressed: function(event) {
+        if (popup.visible && highlightedIndex >= 0 && !isIndexEnabled(highlightedIndex)) {
+            event.accepted = true
+        } else {
+            event.accepted = false
+        }
+    }
+
+    Keys.onEnterPressed: function(event) {
+        if (popup.visible && highlightedIndex >= 0 && !isIndexEnabled(highlightedIndex)) {
+            event.accepted = true
+        } else {
+            event.accepted = false
+        }
+    }
+
+    Keys.onSpacePressed: function(event) {
+        if (popup.visible && highlightedIndex >= 0 && !isIndexEnabled(highlightedIndex)) {
+            event.accepted = true
+        } else {
+            event.accepted = false
+        }
+    }
+
+    Keys.onReleased: function(event) {
+        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) &&
+            popup.visible && highlightedIndex >= 0 && !isIndexEnabled(highlightedIndex)) {
+            event.accepted = true
+        }
+    }
+
     Keys.onLeftPressed: {
         stepEnabled(-1)
     }

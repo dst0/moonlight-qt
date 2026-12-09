@@ -2301,13 +2301,16 @@ bool Session::startConnectionAsync()
                 m_InputHandler->setStreamResolution(m_StreamConfig.width, m_StreamConfig.height);
             }
         }
-        if (m_UsePackedYCoCgRA1) {
-            const int maxW = (maxPackedWidth > 0) ? maxPackedWidth : 8192;
-            const int maxH = (maxPackedHeight > 0) ? maxPackedHeight : 4352;
-            m_Packed444Layout = computePackedYCoCgRA1Layout(m_StreamConfig.width,
-                                                            m_StreamConfig.height,
-                                                            maxW,
-                                                            maxH);
+        if (m_UsePackedYCoCgRA1 &&
+            !reconcilePackedYCoCgRA1ForReportedResolution(m_UsePackedYCoCgRA1,
+                                                          m_Packed444Layout,
+                                                          m_StreamConfig.width,
+                                                          m_StreamConfig.height,
+                                                          maxPackedWidth,
+                                                          maxPackedHeight)) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Disabling Packed YCoCg-R 4:4:4 after host reported %dx%d exceeding packed bounds",
+                        m_StreamConfig.width, m_StreamConfig.height);
         }
     }
 
