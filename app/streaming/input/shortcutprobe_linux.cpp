@@ -1,6 +1,6 @@
 #include "shortcutprobe.h"
 
-#include "wm.h"
+#include "utils.h"
 
 #include <QGuiApplication>
 #include <cstring>
