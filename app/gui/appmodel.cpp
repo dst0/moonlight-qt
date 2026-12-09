@@ -65,6 +65,27 @@ QString AppModel::computerName() const
     return m_Computer->name;
 }
 
+QString AppModel::computerHostOs() const
+{
+    if (!m_Computer) {
+        return QStringLiteral("unknown");
+    }
+    QReadLocker lock(&m_Computer->lock);
+    return m_Computer->resolvedHostOs();
+}
+
+QString AppModel::computerFingerprint() const
+{
+    if (!m_Computer) {
+        return QString();
+    }
+    QReadLocker lock(&m_Computer->lock);
+    if (m_Computer->pairState != NvComputer::PS_PAIRED || m_Computer->serverCert.isNull()) {
+        return QString();
+    }
+    return QString::fromLatin1(m_Computer->serverCert.digest(QCryptographicHash::Sha256).toHex());
+}
+
 int AppModel::getDirectLaunchAppIndex()
 {
     for (int i = 0; i < m_VisibleApps.count(); i++) {

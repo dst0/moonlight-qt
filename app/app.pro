@@ -51,7 +51,7 @@ win32 {
     }
 
     INCLUDEPATH += $$PWD/../libs/windows/include
-    LIBS += ws2_32.lib winmm.lib dxva2.lib ole32.lib gdi32.lib user32.lib d3d9.lib dwmapi.lib dbghelp.lib advapi32.lib
+    LIBS += ws2_32.lib winmm.lib dxva2.lib ole32.lib gdi32.lib user32.lib d3d9.lib dwmapi.lib dbghelp.lib advapi32.lib shell32.lib
 }
 macx:!disable-prebuilts {
     !exists($$PWD/../libs/mac) {
@@ -163,12 +163,20 @@ macx {
     CONFIG += ffmpeg
 
     # The client private key is stored in the macOS Keychain
-    LIBS += -framework Security -framework CoreFoundation
+    LIBS += -framework Security -framework CoreFoundation -framework Carbon -framework ApplicationServices
     SOURCES += backend/keychain_mac.cpp \
-               backend/windowactivation_mac.mm
+               backend/windowactivation_mac.mm \
+               streaming/input/shortcutprobe_mac.mm \
+               streaming/input/shortcutcapture_mac.mm
     HEADERS += backend/keychain_mac.h
 } else {
-    SOURCES += backend/windowactivation.cpp
+    SOURCES += backend/windowactivation.cpp \
+               streaming/input/shortcutcapture_stub.cpp
+    win32 {
+        SOURCES += streaming/input/shortcutprobe_win.cpp
+    } else {
+        SOURCES += streaming/input/shortcutprobe_linux.cpp
+    }
 }
 
 SOURCES += \
@@ -183,6 +191,7 @@ SOURCES += \
     backend/nvpairingmanager.cpp \
     backend/computermanager.cpp \
     backend/processmetrics.cpp \
+    backend/shortcutconflictscontroller.cpp \
     backend/streamsessionmanager.cpp \
     backend/streamwindowlaunch.cpp \
     backend/updatemanager.cpp \
@@ -200,6 +209,8 @@ SOURCES += \
     streaming/input/input.cpp \
     streaming/input/keyboard.cpp \
     streaming/input/keymapping.cpp \
+    streaming/input/shortcutconflicts.cpp \
+    streaming/input/shortcuttranslator.cpp \
     streaming/input/mouse.cpp \
     streaming/input/reltouch.cpp \
     streaming/session.cpp \
@@ -236,6 +247,7 @@ HEADERS += \
     backend/nvpairingmanager.h \
     backend/computermanager.h \
     backend/processmetrics.h \
+    backend/shortcutconflictscontroller.h \
     backend/streamsessionmanager.h \
     backend/streamwindowlaunch.h \
     backend/updatemanager.h \
@@ -251,6 +263,10 @@ HEADERS += \
     settings/streamingpreferences.h \
     streaming/input/input.h \
     streaming/input/keymapping.h \
+    streaming/input/shortcutcapture.h \
+    streaming/input/shortcutconflicts.h \
+    streaming/input/shortcutprobe.h \
+    streaming/input/shortcuttranslator.h \
     streaming/macfullscreenhints.h \
     streaming/pendingoverlays.h \
     streaming/session.h \

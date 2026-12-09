@@ -5,6 +5,7 @@ import QtQuick.Controls.Material 2.2
 import AppModel 1.0
 import ComputerManager 1.0
 import SdlGamepadKeyNavigation 1.0
+import ShortcutConflictsController 1.0
 import StreamingPreferences 1.0
 import StreamSessionManager 1.0
 import SystemProperties 1.0
@@ -15,6 +16,7 @@ CenteredGridView {
     property bool activated
     property bool showHiddenGames
     property bool showGames
+    property var pendingLaunchCallback: null
 
     id: appGrid
     focus: true
@@ -223,8 +225,24 @@ CenteredGridView {
             }
         }
 
-        function launchOrResumeSelectedApp(quitExistingApp)
+        function launchOrResumeSelectedApp(quitExistingApp, bypassShortcutCheck)
         {
+            if (useSeparateWindow() && StreamSessionManager.isComputerStreaming(appModel.computerUuid()) && model.running) {
+                return StreamSessionManager.focusStream(appModel.computerUuid())
+            }
+
+            if (!bypassShortcutCheck &&
+                StreamingPreferences.configurationWarnings &&
+                ShortcutConflictsController.hasUnsnoozedLaunchConflicts(appModel.computerHostOs(), appModel.computerFingerprint())) {
+                appGrid.pendingLaunchCallback = function() {
+                    launchOrResumeSelectedApp(quitExistingApp, true)
+                }
+                appLaunchConflictsDialog.targetHostOs = appModel.computerHostOs()
+                appLaunchConflictsDialog.targetHostFingerprint = appModel.computerFingerprint()
+                appLaunchConflictsDialog.open()
+                return false
+            }
+
             if (useSeparateWindow() && StreamSessionManager.isComputerStreaming(appModel.computerUuid())) {
                 if (model.running) {
                     return StreamSessionManager.focusStream(appModel.computerUuid())
@@ -411,6 +429,21 @@ CenteredGridView {
         }
 
         onAccepted: quitApp()
+    }
+
+    ShortcutConflictsDialog {
+        id: appLaunchConflictsDialog
+        launchMode: true
+        onContinueStreamRequested: {
+            var fn = appGrid.pendingLaunchCallback
+            appGrid.pendingLaunchCallback = null
+            if (fn) {
+                fn()
+            }
+        }
+        onRejected: {
+            appGrid.pendingLaunchCallback = null
+        }
     }
 
     ScrollBar.vertical: ScrollBar {}

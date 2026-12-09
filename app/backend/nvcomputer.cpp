@@ -322,6 +322,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     // secure-desktop-stream feature discovery (DESIGN 3.1). The authoritative per-client
     // answer comes from /sds/v1/capabilities once a stream is up.
     this->sdsVersion = qMax(0, NvHTTP::getXmlString(serverInfo, "sdsVersion").toInt());
+    this->sdsHostOs.clear();
     this->sdsFeatures.clear();
     this->sdsEncoders.clear();
     this->sdsLosslessBackends.clear();
@@ -332,10 +333,17 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     this->sdsBuildCommit.clear();
     this->sdsBuildVersion.clear();
     if (this->sdsVersion > 0) {
+        const QString rawHostOs = NvHTTP::getXmlString(serverInfo, "sdsHostOs").trimmed().toLower();
+        if (rawHostOs == QLatin1String("linux") ||
+            rawHostOs == QLatin1String("windows") ||
+            rawHostOs == QLatin1String("macos")) {
+            this->sdsHostOs = rawHostOs;
+        }
         const QStringList features = NvHTTP::getXmlString(serverInfo, "sdsFeatures").split(',', Qt::SkipEmptyParts);
         for (const QString& feature : features) {
             QString f = feature.trimmed().toLower();
             if ((f == "clipboard" || f == "files" || f == "mic" || f == "file_clipboard" ||
+                 f == "focus_context" ||
                  f == "host_encoder" || f == "host_capture_adapter" || f == "host_resolution" ||
                  f == "host_display_backend" ||
                  f == "lazy_clipboard" || f == "xdnd_drop" || f == "hw_ycocgr_444" ||
@@ -875,6 +883,7 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(maxLumaPixelsHEVC);
     ASSIGN_IF_CHANGED(gpuModel);
     ASSIGN_IF_CHANGED(sdsVersion);
+    ASSIGN_IF_CHANGED(sdsHostOs);
     ASSIGN_IF_CHANGED(sdsFeatures);
     ASSIGN_IF_CHANGED(sdsEncoders);
     ASSIGN_IF_CHANGED(sdsLosslessBackends);

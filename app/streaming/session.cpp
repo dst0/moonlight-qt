@@ -11,6 +11,7 @@
 #include "streaming/sds/sdssession.h"
 #include "streaming/sds/sdstypes.h"
 #include "streaming/audio/micsession.h"
+#include "streaming/input/shortcutcapture.h"
 
 #include <Limelight.h>
 #include "SDL_compat.h"
@@ -723,7 +724,8 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_AudioRenderer(nullptr),
       m_AudioSampleCount(0),
       m_DropAudioEndTime(0),
-      m_Mic(nullptr)
+      m_Mic(nullptr),
+      m_TransientOverlayHideAt(0)
 {
 }
 
@@ -2119,6 +2121,46 @@ void Session::notifyMouseEmulationMode(bool enabled)
     }
 }
 
+void Session::showTransientStatusOverlay(const QString& text, Uint32 durationMs)
+{
+    if (text.isEmpty() || m_MouseEmulationRefCount > 0) {
+        return;
+    }
+    const QByteArray existing(m_OverlayManager.getOverlayText(Overlay::OverlayStatusUpdate));
+    if (m_OverlayManager.isOverlayEnabled(Overlay::OverlayStatusUpdate) &&
+        existing != m_TransientOverlayText &&
+        m_TransientOverlayHideAt == 0) {
+        // Do not clobber another subsystem's active status message (e.g. poor connection warning)
+        return;
+    }
+
+    m_TransientOverlayText = text.toUtf8().left(m_OverlayManager.getOverlayMaxTextLength() - 1);
+    m_OverlayManager.updateOverlayText(Overlay::OverlayStatusUpdate, m_TransientOverlayText.constData());
+    m_TransientOverlayText = QByteArray(m_OverlayManager.getOverlayText(Overlay::OverlayStatusUpdate));
+    m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, true);
+    m_TransientOverlayHideAt = SDL_GetTicks() + durationMs;
+    if (m_TransientOverlayHideAt == 0) {
+        m_TransientOverlayHideAt = 1;
+    }
+}
+
+void Session::updateTransientStatusOverlay()
+{
+    if (m_TransientOverlayHideAt == 0) {
+        return;
+    }
+    if (SDL_TICKS_PASSED(SDL_GetTicks(), m_TransientOverlayHideAt)) {
+        m_TransientOverlayHideAt = 0;
+        if (m_MouseEmulationRefCount == 0 &&
+            m_OverlayManager.isOverlayEnabled(Overlay::OverlayStatusUpdate) &&
+            qstrcmp(m_OverlayManager.getOverlayText(Overlay::OverlayStatusUpdate),
+                    m_TransientOverlayText.constData()) == 0) {
+            m_OverlayManager.setOverlayState(Overlay::OverlayStatusUpdate, false);
+        }
+        m_TransientOverlayText.clear();
+    }
+}
+
 class AsyncConnectionStartThread : public QThread
 {
 public:
@@ -2657,6 +2699,7 @@ void Session::exec()
     }
 
     m_InputHandler->setWindow(m_Window);
+    m_InputHandler->configureShortcuts(*m_Preferences, m_Computer);
 
     QSvgRenderer svgIconRenderer(QString(":/res/moonlight.svg"));
     QImage svgImage(ICON_SIZE, ICON_SIZE, QImage::Format_RGBA8888);
@@ -2748,12 +2791,22 @@ void Session::exec()
     // (m_UnexpectedTermination is set back to true).
     m_UnexpectedTermination = false;
 
-    // secure-desktop-stream: clipboard sync and file transfer while the stream is up
+    // secure-desktop-stream: clipboard sync, file transfer, and focus_context while the stream is up
     std::unique_ptr<SdsSession> sds = SdsSession::create(m_Computer, m_Preferences, m_OverlayManager,
                                                          [this]() { return m_MouseEmulationRefCount > 0; },
                                                          [this]() {
                                                              return m_Window != nullptr &&
                                                                     SDL_GetKeyboardFocus() == m_Window;
+                                                         },
+                                                         [this](bool isTerminal) {
+                                                             if (m_InputHandler != nullptr) {
+                                                                 m_InputHandler->setHostFocusContext(isTerminal);
+                                                             }
+                                                         },
+                                                         [this](const QString& hostOs) {
+                                                             if (m_InputHandler != nullptr) {
+                                                                 m_InputHandler->updateDetectedHostOs(hostOs);
+                                                             }
                                                          });
     m_Sds = sds.get();
 
@@ -2834,6 +2887,10 @@ void Session::exec()
 
     SDL_Event event;
     for (;;) {
+        updateTransientStatusOverlay();
+        if (m_InputHandler != nullptr) {
+            m_InputHandler->pollShortcutCapture();
+        }
         const auto overlays = m_PendingOverlays.take();
         if (!overlays.stats.isEmpty() && m_OverlayManager.isOverlayEnabled(Overlay::OverlayDebug)) {
             m_OverlayManager.updateOverlayText(Overlay::OverlayDebug, overlays.stats.constData());
@@ -2942,6 +2999,11 @@ void Session::exec()
                 // secure-desktop-stream: macOS microphone prompt answered
                 if (m_Mic != nullptr) {
                     m_Mic->onPermissionResult(event.user.data1 != nullptr);
+                }
+                break;
+            case SDL_CODE_SHORTCUT_TAP_DRAIN:
+                if (m_InputHandler != nullptr) {
+                    m_InputHandler->drainShortcutTapEvents();
                 }
                 break;
             case SDL_CODE_FOCUS_WINDOW:

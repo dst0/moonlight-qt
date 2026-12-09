@@ -36,16 +36,19 @@ public:
         bool clipboard = false;        // user setting on and host advertises "clipboard"
         bool files = false;            // user setting on and host advertises "files"
         bool fileClipboard = false;    // separate opt-in plus both settings and host feature
+        bool focusContext = false;     // host advertises "focus_context" and auto shortcuts active
         bool xdndDrop = false;         // host supports coordinate-aware /sds/v1/drops
         QString unavailableReason;     // shown when the user drops a file but files == false
     };
 
     struct Hooks
     {
-        std::function<void()> wake;                       // any thread: schedule processPendingEvents()
-        std::function<void(const QString&)> showStatus;   // main thread
-        std::function<void()> hideStatus;                 // main thread
-        std::function<bool()> windowFocused;              // main thread; unset: always focused
+        std::function<void()> wake;                              // any thread: schedule processPendingEvents()
+        std::function<void(const QString&)> showStatus;          // main thread
+        std::function<void()> hideStatus;                        // main thread
+        std::function<bool()> windowFocused;                     // main thread; unset: always focused
+        std::function<void(bool isTerminal)> onFocusContextChanged; // main thread
+        std::function<void(const QString& hostOs)> onHostOsDetected; // main thread
     };
 
     static constexpr int kMessageMs = 4000;

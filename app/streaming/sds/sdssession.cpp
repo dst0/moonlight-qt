@@ -39,13 +39,11 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
                                                StreamingPreferences* prefs,
                                                Overlay::OverlayManager& overlay,
                                                std::function<bool()> otherOverlayActive,
-                                               std::function<bool()> windowFocused)
+                                               std::function<bool()> windowFocused,
+                                               std::function<void(bool isTerminal)> onFocusContextChanged,
+                                               std::function<void(const QString& hostOs)> onHostOsDetected)
 {
-    if (!prefs->clipboardSync && !prefs->fileTransfer) {
-        return nullptr;
-    }
-
-    int sdsVersion;
+    int sdsVersion = 0;
     QStringList sdsFeatures;
     SdsClient::Config cfg;
     {
@@ -57,13 +55,22 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
         cfg.serverCert = computer->serverCert;
     }
 
+    const auto hostFingerprint = QString::fromLatin1(cfg.serverCert.digest(QCryptographicHash::Sha256).toHex());
+    const bool hostFocusContext = sdsVersion >= 1 && sdsFeatures.contains(QStringLiteral("focus_context"));
+    const bool wantFocusContext = hostFocusContext &&
+            prefs->effectiveShortcutTranslationMode(hostFingerprint) == StreamingPreferences::STM_AUTO;
+
+    if (!prefs->clipboardSync && !prefs->fileTransfer && !wantFocusContext) {
+        return nullptr;
+    }
+
     bool hostClipboard = sdsVersion >= 1 && sdsFeatures.contains(QStringLiteral("clipboard"));
     bool hostFiles = sdsVersion >= 1 && sdsFeatures.contains(QStringLiteral("files"));
 
     SdsController::Options options;
     options.clipboard = prefs->clipboardSync && hostClipboard;
     options.files = prefs->fileTransfer && hostFiles;
-    const auto hostFingerprint = QString::fromLatin1(cfg.serverCert.digest(QCryptographicHash::Sha256).toHex());
+    options.focusContext = wantFocusContext;
     options.fileClipboard = options.clipboard && options.files && prefs->fileClipboard &&
             Sds::platformClipboardSupportsNativeFileClipboard() &&
             prefs->fileClipboardHosts.contains(hostFingerprint) &&
@@ -81,6 +88,7 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
         options.clipboard = false;
         options.files = false;
         options.fileClipboard = false;
+        options.focusContext = false;
         options.unavailableReason = QStringLiteral("File transfer needs a paired host");
     }
 
@@ -93,13 +101,15 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
     hooks.hideStatus = [self]() { self->hideStatus(); };
     // Clipboard sync only while this stream window has keyboard focus (review F4)
     hooks.windowFocused = windowFocused ? std::move(windowFocused) : []() { return false; };
+    hooks.onFocusContextChanged = std::move(onFocusContextChanged);
+    hooks.onHostOsDetected = std::move(onHostOsDetected);
 
     session->m_Controller = std::make_unique<SdsController>(
                 options,
                 options.clipboard ? Sds::createPlatformClipboard() : std::unique_ptr<Sds::IClipboardBackend>(),
                 hooks);
 
-    if (options.clipboard || options.files) {
+    if (options.clipboard || options.files || options.focusContext) {
         QSslConfiguration identity = IdentityManager::get()->getSslConfig();
         cfg.clientCert = identity.localCertificate();
         cfg.clientKey = identity.privateKey();
@@ -107,14 +117,16 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
         cfg.clipboardEnabled = options.clipboard;
         cfg.filesEnabled = options.files;
         cfg.fileClipboardEnabled = options.fileClipboard;
+        cfg.focusContextEnabled = options.focusContext;
         cfg.xdndDropEnabled = options.xdndDrop;
         cfg.autoDownload = prefs->autoDownloadOutbox;
 
         session->m_Controller->attachClient(std::make_unique<SdsClient>(cfg, session->m_Controller.get()));
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                    "SDS: clipboard %s, file transfer %s",
+                    "SDS: clipboard %s, file transfer %s, focus_context %s",
                     options.clipboard ? "on" : "off",
-                    options.files ? "on" : "off");
+                    options.files ? "on" : "off",
+                    options.focusContext ? "on" : "off");
     }
 
     session->m_Controller->start(nowMs());

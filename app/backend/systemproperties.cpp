@@ -98,9 +98,17 @@ SystemProperties::SystemProperties()
 
 #ifdef Q_OS_DARWIN
     isDarwin = true;
+    clientOs = QStringLiteral("macos");
     buildCommit = readMacBuildCommit();
 #else
     isDarwin = false;
+#if defined(Q_OS_WIN32)
+    clientOs = QStringLiteral("windows");
+#elif defined(Q_OS_LINUX)
+    clientOs = QStringLiteral("linux");
+#else
+    clientOs = QStringLiteral("other");
+#endif
 #endif
 
     QString nativeArch = QSysInfo::currentCpuArchitecture();

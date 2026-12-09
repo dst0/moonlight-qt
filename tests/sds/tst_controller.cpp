@@ -218,6 +218,7 @@ private slots:
     void startupPushWaitsForFocus();
     void lazyOffersFollowFocus();
     void nativeFileClipboardFollowsFocus();
+    void focusContextRunsWithoutClipboardOrFilesAndResetsOnStop();
 
 private:
     void make(bool clipboard = true, bool files = true, const QString& reason = QString(), bool nativeFiles = false);
@@ -991,6 +992,65 @@ void TestController::nativeFileClipboardFollowsFocus()
     event.localGeneration = m_Clip->count;
     deliver(event);
     QCOMPARE(m_Clip->fileWrites, 1);
+}
+
+void TestController::focusContextRunsWithoutClipboardOrFilesAndResetsOnStop()
+{
+    SdsController::Options o;
+    o.clipboard = false;
+    o.files = false;
+    o.focusContext = true;
+
+    bool lastTerminal = false;
+    int contextCalls = 0;
+    QString detectedHostOs;
+
+    SdsController::Hooks h;
+    h.wake = [this]() { m_Wakes++; };
+    h.showStatus = [this](const QString& t) { m_Shown.append(t); };
+    h.hideStatus = [this]() { m_Hidden++; };
+    h.windowFocused = [this]() { return m_Focused; };
+    h.onFocusContextChanged = [&](bool isTerminal) {
+        lastTerminal = isTerminal;
+        ++contextCalls;
+    };
+    h.onHostOsDetected = [&](const QString& os) {
+        detectedHostOs = os;
+    };
+
+    auto ctl = std::make_unique<SdsController>(o, nullptr, h);
+    auto client = std::make_unique<FakeClient>();
+    FakeClient* fake = client.get();
+    ctl->attachClient(std::move(client));
+
+    ctl->start(0);
+    QCOMPARE(fake->started, 1);
+    QVERIFY(!ctl->isStopped());
+
+    Capabilities c = caps({});
+    c.hostOs = QStringLiteral("linux");
+    c.features.insert(QStringLiteral("focus_context"));
+    ctl->onSdsClientEvent(ready(c, false));
+    ctl->processPendingEvents(100);
+    QCOMPARE(detectedHostOs, QStringLiteral("linux"));
+
+    // Tick with null clipboard must remain safe
+    ctl->tick(500);
+
+    ClientEvent fc;
+    fc.type = ClientEvent::FocusContextChanged;
+    fc.isTerminal = true;
+    ctl->onSdsClientEvent(fc);
+    ctl->processPendingEvents(600);
+    QVERIFY(lastTerminal);
+    QCOMPARE(contextCalls, 1);
+
+    ClientEvent stoppedEv;
+    stoppedEv.type = ClientEvent::Stopped;
+    ctl->onSdsClientEvent(stoppedEv);
+    ctl->processPendingEvents(700);
+    QVERIFY(!lastTerminal);
+    QCOMPARE(contextCalls, 2);
 }
 
 int runControllerTests(int argc, char** argv)

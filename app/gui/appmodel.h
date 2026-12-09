@@ -45,6 +45,10 @@ public:
 
     Q_INVOKABLE QString computerName() const;
 
+    Q_INVOKABLE QString computerHostOs() const;
+
+    Q_INVOKABLE QString computerFingerprint() const;
+
     QVariant data(const QModelIndex &index, int role) const override;
 
     int rowCount(const QModelIndex &parent) const override;

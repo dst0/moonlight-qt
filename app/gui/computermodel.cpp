@@ -243,6 +243,7 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
     bool supportsLosslessVideo = false;
     bool hasHostCaptureAdapter = false;
     bool hasHostDisplayBackend = false;
+    QString detectedHostOs = QStringLiteral("unknown");
     QStringList sdsDisplayBackends;
     QString sdsDefaultDisplayBackend;
     QStringList sdsLosslessBackends;
@@ -269,6 +270,7 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
                                 computer->sdsDisplayBackends.size() > 1;
         sdsDisplayBackends = computer->sdsDisplayBackends;
         sdsDefaultDisplayBackend = computer->sdsDefaultDisplayBackend;
+        detectedHostOs = computer->resolvedHostOs();
         for (const NvHostAdapter& adapter : computer->sdsAdapters) {
             QVariantMap entry;
             entry.insert(QStringLiteral("id"), adapter.id);
@@ -318,6 +320,9 @@ QVariantMap ComputerModel::getPcSettings(int computerIndex) const
     result.insert(QStringLiteral("muteHostSpeakersOverride"), muteState);
     result.insert(QStringLiteral("gameOptimizationsOverride"), prefs->gameOptimizationsOverrideState(fp));
     result.insert(QStringLiteral("quitAppAfterOverride"), prefs->quitAppAfterOverrideState(fp));
+    result.insert(QStringLiteral("detectedHostOs"), detectedHostOs);
+    result.insert(QStringLiteral("hostOsOverride"), prefs->hostOsOverride(fp));
+    result.insert(QStringLiteral("shortcutTranslationOverride"), prefs->shortcutTranslationOverrideState(fp));
     return result;
 }
 
@@ -408,6 +413,12 @@ bool ComputerModel::setPcSettings(int computerIndex, const QString& expectedFing
     }
     if (settings.contains(QStringLiteral("quitAppAfterOverride"))) {
         prefs->setQuitAppAfterOverride(fingerprint, settings.value(QStringLiteral("quitAppAfterOverride")).toInt());
+    }
+    if (settings.contains(QStringLiteral("hostOsOverride"))) {
+        prefs->setHostOsOverride(fingerprint, settings.value(QStringLiteral("hostOsOverride")).toString());
+    }
+    if (settings.contains(QStringLiteral("shortcutTranslationOverride"))) {
+        prefs->setShortcutTranslationOverride(fingerprint, settings.value(QStringLiteral("shortcutTranslationOverride")).toInt());
     }
 
     if (prefs->hdrForHost(fingerprint) &&

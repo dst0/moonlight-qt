@@ -704,6 +704,9 @@ CenteredGridView {
         property int videoCodecOverride: -1
         property int rendererOverride: -1
         property int losslessDecoderOverride: -1
+        property string detectedHostOs: "unknown"
+        property string hostOsOverride: ""
+        property int shortcutTranslationOverride: -1
         property bool supportsLosslessVideo: false
         property int openGeneration: 0
 
@@ -841,6 +844,9 @@ CenteredGridView {
             videoCodecOverride = cfg.videoCodecOverride !== undefined ? cfg.videoCodecOverride : -1
             rendererOverride = cfg.rendererOverride !== undefined ? cfg.rendererOverride : -1
             losslessDecoderOverride = cfg.losslessDecoderOverride !== undefined ? cfg.losslessDecoderOverride : -1
+            detectedHostOs = cfg.detectedHostOs || "unknown"
+            hostOsOverride = cfg.hostOsOverride || ""
+            shortcutTranslationOverride = cfg.shortcutTranslationOverride !== undefined ? cfg.shortcutTranslationOverride : -1
 
             normalizeExclusiveOverrides()
 
@@ -1145,6 +1151,25 @@ CenteredGridView {
             }
         }
 
+        function shortcutTranslationShortLabel(mode) {
+            switch (mode) {
+            case StreamingPreferences.STM_AUTO: return qsTr("Idiomatic")
+            case StreamingPreferences.STM_SWAP_CMD_CTRL: return qsTr("Swap Cmd/Ctrl")
+            case StreamingPreferences.STM_OFF:
+            default:
+                return qsTr("Off")
+            }
+        }
+
+        function hostOsShortLabel(osStr) {
+            switch (osStr) {
+            case "linux": return "Linux"
+            case "windows": return "Windows"
+            case "macos": return "macOS"
+            default: return qsTr("Unknown")
+            }
+        }
+
         function overrideGlobalDefault(key) {
             switch (key) {
             case "muteHostSpeakers": return !StreamingPreferences.playAudioOnHost
@@ -1203,7 +1228,9 @@ CenteredGridView {
                     "videoDecoderOverride": videoDecoderOverride,
                     "videoCodecOverride": videoCodecOverride,
                     "rendererOverride": rendererOverride,
-                    "losslessDecoderOverride": losslessDecoderOverride
+                    "losslessDecoderOverride": losslessDecoderOverride,
+                    "hostOsOverride": hostOsOverride,
+                    "shortcutTranslationOverride": shortcutTranslationOverride
                 }
                 if (hasMultipleAdapters) {
                     payload["selectedAdapterId"] = selectedAdapterId
@@ -2109,6 +2136,108 @@ CenteredGridView {
                                 onActivated: {
                                     var nextState = (currentIndex === 0) ? -1 : (currentIndex === 1 ? 1 : 0)
                                     pcSettingsDialog.setOverrideValue(modelData.key, nextState)
+                                }
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Label {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: qsTr("Keyboard shortcut translation")
+                            wrapMode: Text.Wrap
+                        }
+
+                        AutoResizingComboBox {
+                            id: pcShortcutTranslationComboBox
+                            maximumWidth: 260
+                            textRole: "text"
+                            readonly property int dialogOpenGen: pcSettingsDialog.openGeneration
+                            readonly property int currentVal: pcSettingsDialog.shortcutTranslationOverride
+                            model: (SystemProperties.isDarwin ||
+                                    StreamingPreferences.shortcutTranslationMode === StreamingPreferences.STM_SWAP_CMD_CTRL ||
+                                    pcSettingsDialog.shortcutTranslationOverride === StreamingPreferences.STM_SWAP_CMD_CTRL)
+                                   ? [
+                                         { text: qsTr("Global Default (%1)").arg(pcSettingsDialog.shortcutTranslationShortLabel(StreamingPreferences.shortcutTranslationMode)), val: -1 },
+                                         { text: qsTr("Match remote OS (Idiomatic)"), val: StreamingPreferences.STM_AUTO },
+                                         { text: qsTr("Off (Raw passthrough)"), val: StreamingPreferences.STM_OFF },
+                                         { text: qsTr("Swap Command & Control (Legacy)"), val: StreamingPreferences.STM_SWAP_CMD_CTRL }
+                                     ]
+                                   : [
+                                         { text: qsTr("Global Default (%1)").arg(pcSettingsDialog.shortcutTranslationShortLabel(StreamingPreferences.shortcutTranslationMode)), val: -1 },
+                                         { text: qsTr("Match remote OS (Idiomatic)"), val: StreamingPreferences.STM_AUTO },
+                                         { text: qsTr("Off (Raw passthrough)"), val: StreamingPreferences.STM_OFF }
+                                     ]
+                            function syncIndex() {
+                                var target = pcSettingsDialog.shortcutTranslationOverride
+                                var idx = 0
+                                for (var i = 0; i < model.length; i++) {
+                                    if (model[i].val === target) {
+                                        idx = i
+                                        break
+                                    }
+                                }
+                                currentIndex = idx
+                                recalculateWidth()
+                            }
+                            Component.onCompleted: syncIndex()
+                            onDialogOpenGenChanged: syncIndex()
+                            onCurrentValChanged: syncIndex()
+                            onModelChanged: syncIndex()
+                            onActivated: {
+                                if (currentIndex >= 0 && currentIndex < model.length) {
+                                    pcSettingsDialog.shortcutTranslationOverride = model[currentIndex].val
+                                }
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        Label {
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            text: qsTr("Remote OS for shortcuts")
+                            wrapMode: Text.Wrap
+                        }
+
+                        AutoResizingComboBox {
+                            id: pcHostOsComboBox
+                            maximumWidth: 260
+                            textRole: "text"
+                            readonly property int dialogOpenGen: pcSettingsDialog.openGeneration
+                            readonly property string currentVal: pcSettingsDialog.hostOsOverride
+                            model: [
+                                { text: qsTr("Auto-detect (%1)").arg(pcSettingsDialog.hostOsShortLabel(pcSettingsDialog.detectedHostOs)), val: "" },
+                                { text: "Linux", val: "linux" },
+                                { text: "Windows", val: "windows" },
+                                { text: "macOS", val: "macos" }
+                            ]
+                            function syncIndex() {
+                                var target = pcSettingsDialog.hostOsOverride
+                                var idx = 0
+                                for (var i = 0; i < model.length; i++) {
+                                    if (model[i].val === target) {
+                                        idx = i
+                                        break
+                                    }
+                                }
+                                currentIndex = idx
+                                recalculateWidth()
+                            }
+                            Component.onCompleted: syncIndex()
+                            onDialogOpenGenChanged: syncIndex()
+                            onCurrentValChanged: syncIndex()
+                            onModelChanged: syncIndex()
+                            onActivated: {
+                                if (currentIndex >= 0 && currentIndex < model.length) {
+                                    pcSettingsDialog.hostOsOverride = model[currentIndex].val
                                 }
                             }
                         }

@@ -1,25 +1,29 @@
 #include <Limelight.h>
 #include "SDL_compat.h"
+#include "backend/shortcutconflictscontroller.h"
 #include "streaming/session.h"
 #include "settings/mappingmanager.h"
 #include "path.h"
 #include "utils.h"
 
 #include <QtGlobal>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QGuiApplication>
 
+#include <cstdio>
 #include <utility>
 
 SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, int streamHeight)
     : m_MultiController(prefs.multiController),
       m_GamepadMouse(prefs.gamepadMouse),
       m_SwapMouseButtons(prefs.swapMouseButtons),
-#ifdef Q_OS_DARWIN
-      m_SwapCmdCtrl(prefs.swapCmdCtrl),
-#else
       m_SwapCmdCtrl(false),
-#endif
+      m_ShortcutTranslationMode(prefs.shortcutTranslationMode),
+      m_ShortcutTranslationEnabled(true),
+      m_ModalDialogOpen(false),
+      m_ShortcutMenuSuppression(prefs.macMenuShortcutSuppression),
+      m_ShortcutCaptureSysKeysOverride(false),
       m_ReverseScrollDirection(prefs.reverseScrollDirection),
       m_SwapFaceButtons(prefs.swapFaceButtons),
       m_MouseWasInVideoRegion(false),
@@ -158,6 +162,11 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
     m_SpecialKeyCombos[KeyComboToggleMicMute].keyCode = SDLK_u;
     m_SpecialKeyCombos[KeyComboToggleMicMute].scanCode = SDL_SCANCODE_U;
     m_SpecialKeyCombos[KeyComboToggleMicMute].enabled = true;
+    // secure-desktop-stream: toggle idiomatic OS shortcut translation (Ctrl+Alt+Shift+T)
+    m_SpecialKeyCombos[KeyComboToggleShortcutTranslation].keyCombo = KeyComboToggleShortcutTranslation;
+    m_SpecialKeyCombos[KeyComboToggleShortcutTranslation].keyCode = SDLK_t;
+    m_SpecialKeyCombos[KeyComboToggleShortcutTranslation].scanCode = SDL_SCANCODE_T;
+    m_SpecialKeyCombos[KeyComboToggleShortcutTranslation].enabled = true;
 
     m_OldIgnoreDevices = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
     m_OldIgnoreDevicesExcept = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT);
@@ -304,6 +313,9 @@ void SdlInputHandler::setWindow(SDL_Window *window)
 
 void SdlInputHandler::notifyFocusLost()
 {
+    m_ShortcutCapture.suspendCapture();
+    updateShortcutCaptureState();
+
     // Release mouse cursor when another window is activated (e.g. by using ALT+TAB).
     // This lets user to interact with our window's title bar and with the buttons in it.
     // Doing this while the window is full-screen breaks the transition out of FS
@@ -319,6 +331,9 @@ void SdlInputHandler::notifyFocusLost()
 
 void SdlInputHandler::releaseInputForModalDialog()
 {
+    m_ModalDialogOpen = true;
+    m_ShortcutCapture.suspendCapture();
+    updateShortcutCaptureState();
     raiseAllKeys();
 
     for (int button : {BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2}) {
@@ -381,6 +396,8 @@ void SdlInputHandler::releaseInputForModalDialog()
 
 void SdlInputHandler::notifyFocusGained()
 {
+    m_ModalDialogOpen = false;
+    updateShortcutCaptureState();
 }
 
 bool SdlInputHandler::isCaptureActive()
@@ -415,6 +432,7 @@ void SdlInputHandler::updateKeyboardGrabState()
 #endif
 
     m_KeyboardCaptureActive = shouldGrab;
+    updateShortcutCaptureState();
 }
 
 bool SdlInputHandler::isSystemKeyCaptureActive()
@@ -498,6 +516,118 @@ void SdlInputHandler::setCaptureActive(bool active)
 
     // Now update the keyboard grab
     updateKeyboardGrabState();
+    updateShortcutCaptureState();
+}
+
+void SdlInputHandler::configureShortcuts(StreamingPreferences& prefs, NvComputer* computer)
+{
+    m_HostFingerprint.clear();
+    m_DetectedHostOs = QStringLiteral("unknown");
+    if (computer != nullptr) {
+        QReadLocker lock(&computer->lock);
+        if (computer->pairState == NvComputer::PS_PAIRED && !computer->serverCert.isNull()) {
+            m_HostFingerprint = QString::fromLatin1(computer->serverCert.digest(QCryptographicHash::Sha256).toHex());
+        }
+        m_DetectedHostOs = computer->resolvedHostOs();
+    }
+
+    m_ShortcutTranslationMode = prefs.effectiveShortcutTranslationMode(m_HostFingerprint);
+    m_ShortcutMenuSuppression = prefs.macMenuShortcutSuppression;
+#ifdef Q_OS_DARWIN
+    m_SwapCmdCtrl = (m_ShortcutTranslationMode == StreamingPreferences::STM_SWAP_CMD_CTRL);
+#else
+    m_SwapCmdCtrl = false;
+#endif
+
+    const QString effectiveHostStr = prefs.effectiveHostOs(m_HostFingerprint, m_DetectedHostOs);
+    const SdsInput::OsKind clientOs = SdsInput::localClientOs();
+    const SdsInput::OsKind hostOs = SdsInput::osFromString(effectiveHostStr);
+    const bool enableTranslator =
+            (m_ShortcutTranslationMode == StreamingPreferences::STM_AUTO) && m_ShortcutTranslationEnabled;
+    m_ShortcutTranslator.configure(clientOs, hostOs, enableTranslator);
+
+    const QVector<SdsInput::TapInterceptRule> tapRules =
+            ShortcutConflictsController::buildActiveMacTapRules(&prefs, hostOs, m_HostFingerprint);
+
+    m_ShortcutCapture.configure(
+                clientOs,
+                hostOs,
+                m_ShortcutTranslationMode,
+                m_CaptureSystemKeysMode,
+                m_ShortcutMenuSuppression,
+                prefs.macCaptureCmdSpace,
+                tapRules,
+                [](const SdsInput::RuntimeConflictNotification& note) {
+                    const QByteArray safeId = note.conflictId.toLatin1();
+                    if (!safeId.isEmpty()) {
+                        std::printf("SDS_SHORTCUT_CONFLICT %s\n", safeId.constData());
+                        std::fflush(stdout);
+                        if (auto* ctrl = ShortcutConflictsController::instanceIfCreated()) {
+                            ctrl->recordRuntimeConflict(note.conflictId);
+                        }
+                    }
+                    if (Session::s_ActiveSession != nullptr) {
+                        Session::s_ActiveSession->showTransientStatusOverlay(note.toastMessage, 4000);
+                    }
+                },
+                [](const QString& warningText) {
+                    if (Session::s_ActiveSession != nullptr) {
+                        Session::s_ActiveSession->showTransientStatusOverlay(warningText, 4000);
+                    }
+                });
+    updateShortcutCaptureState();
+}
+
+void SdlInputHandler::setHostFocusContext(bool isTerminal)
+{
+    m_ShortcutTranslator.setHostTerminal(isTerminal);
+}
+
+void SdlInputHandler::updateDetectedHostOs(const QString& hostOs)
+{
+    const QString clean = hostOs.trimmed().toLower();
+    if (clean.isEmpty() || clean == m_DetectedHostOs) {
+        return;
+    }
+    m_DetectedHostOs = clean;
+    auto* prefs = StreamingPreferences::get();
+    if (!prefs) {
+        return;
+    }
+    const QString effectiveHostStr = prefs->effectiveHostOs(m_HostFingerprint, m_DetectedHostOs);
+    const SdsInput::OsKind nextHost = SdsInput::osFromString(effectiveHostStr);
+    if (nextHost != m_ShortcutTranslator.hostOs()) {
+        raiseAllKeys();
+        const bool enableTranslator =
+                (m_ShortcutTranslationMode == StreamingPreferences::STM_AUTO) && m_ShortcutTranslationEnabled;
+        m_ShortcutTranslator.configure(SdsInput::localClientOs(), nextHost, enableTranslator);
+    }
+}
+
+void SdlInputHandler::drainShortcutTapEvents()
+{
+    std::vector<SDL_KeyboardEvent> events;
+    m_ShortcutCapture.drainCapturedKeyEvents(events);
+    for (SDL_KeyboardEvent& ev : events) {
+        handleKeyEvent(&ev);
+    }
+}
+
+void SdlInputHandler::pollShortcutCapture()
+{
+    m_ShortcutCapture.pollStatus();
+}
+
+void SdlInputHandler::updateShortcutCaptureState()
+{
+    if (m_Window == nullptr) {
+        m_ShortcutCapture.setCaptureState(false, false, m_ModalDialogOpen);
+        return;
+    }
+    const Uint32 flags = SDL_GetWindowFlags(m_Window);
+    const bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+    const bool capture = isCaptureActive() || isSystemKeyCaptureActive();
+    m_ShortcutCapture.setCaptureState(focused, capture, m_ModalDialogOpen);
 }
 
 void SdlInputHandler::setClientSideCursorActive(bool active)

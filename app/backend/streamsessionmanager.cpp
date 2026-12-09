@@ -37,6 +37,7 @@ constexpr qint64 kMaxHostMetricsBodyBytes = 16384;
 constexpr qint64 kMaxControlPipeBacklogBytes = 4096;
 constexpr int kMetricsPollIntervalMs = 2000;
 constexpr const char kClientGpuPrefix[] = "SDS_CLIENT_GPU ";
+constexpr const char kShortcutConflictPrefix[] = "SDS_SHORTCUT_CONFLICT ";
 constexpr const char kControlFocusCommand[] = "FOCUS\n";
 
 bool parseOptionalPercent(const QJsonValue& val, double& out)
@@ -379,6 +380,28 @@ bool StreamSessionManager::parseClientGpuMetricsLine(const QByteArray& line, dou
     return true;
 }
 
+bool StreamSessionManager::parseShortcutConflictLine(const QByteArray& line, QString& outConflictId)
+{
+    const QByteArray trimmed = line.trimmed();
+    constexpr qsizetype prefixLen = static_cast<qsizetype>(sizeof(kShortcutConflictPrefix) - 1);
+    if (!trimmed.startsWith(kShortcutConflictPrefix) || trimmed.size() <= prefixLen) {
+        return false;
+    }
+
+    const QByteArray raw = trimmed.mid(prefixLen).trimmed();
+    if (raw.isEmpty() || raw.size() > 64) {
+        return false;
+    }
+    for (char ch : raw) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+              ch == '.' || ch == '_' || ch == '-')) {
+            return false;
+        }
+    }
+    outConflictId = QString::fromLatin1(raw);
+    return true;
+}
+
 bool StreamSessionManager::parseHostMetricsJson(const QByteArray& jsonBytes,
                                                 double& cpuPercent,
                                                 double& gpuPercent,
@@ -669,12 +692,18 @@ void StreamSessionManager::handleProcessReadyReadStdOut(const QString& computerU
 
             double gpu = -1.0;
             qint64 vram = -1;
-            if (!fullLine.isEmpty() && parseClientGpuMetricsLine(fullLine, gpu, vram)) {
-                it->clientGpuPercent = gpu;
-                if (vram >= 0) {
-                    it->clientVramBytes = vram;
+            QString conflictId;
+            if (!fullLine.isEmpty()) {
+                if (parseClientGpuMetricsLine(fullLine, gpu, vram)) {
+                    it->clientGpuPercent = gpu;
+                    if (vram >= 0) {
+                        it->clientVramBytes = vram;
+                    }
+                    updated = true;
                 }
-                updated = true;
+                else if (parseShortcutConflictLine(fullLine, conflictId)) {
+                    emit shortcutConflictReported(conflictId);
+                }
             }
         }
         start = nl + 1;

@@ -4,6 +4,7 @@ import QtQuick.Layouts 1.2
 import QtQuick.Window 2.2
 
 import StreamingPreferences 1.0
+import ShortcutConflictsController 1.0
 import ComputerManager 1.0
 import SdlGamepadKeyNavigation 1.0
 import SystemProperties 1.0
@@ -2414,22 +2415,108 @@ Flickable {
                     }
                 }
 
-                CheckBox {
-                    id: swapCmdCtrlCheck
-                    visible: SystemProperties.isDarwin
-                    hoverEnabled: true
+                Row {
+                    id: shortcutTranslationRow
+                    spacing: 8
                     width: parent.width
-                    text: qsTr("Swap Command and Control keys")
-                    font.pointSize: 12
-                    checked: StreamingPreferences.swapCmdCtrl
-                    onCheckedChanged: {
-                        StreamingPreferences.swapCmdCtrl = checked
+
+                    Label {
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        text: qsTr("Keyboard shortcut translation:")
+                        font.pointSize: 12
+
+                        MouseArea {
+                            id: shortcutTranslationHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            acceptedButtons: Qt.NoButton
+                        }
+
+                        ToolTip.delay: 1000
+                        ToolTip.timeout: 7000
+                        ToolTip.visible: shortcutTranslationHover.containsMouse
+                        ToolTip.text: qsTr("Translates familiar OS shortcuts (copy/paste, undo, word/line navigation, terminal shortcuts, and Cmd/Ctrl equivalents) between your client OS and the remote host OS. Press Ctrl+Alt+Shift+T in stream to toggle.")
                     }
 
-                    ToolTip.delay: 1000
-                    ToolTip.timeout: 5000
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Sends Command as Control and Control as the Windows key, so shortcuts like Command+C and Command+V act as Ctrl+C and Ctrl+V on the host.")
+                    AutoResizingComboBox {
+                        id: shortcutTranslationCombo
+                        textRole: "text"
+                        model: (SystemProperties.isDarwin ||
+                                StreamingPreferences.shortcutTranslationMode === StreamingPreferences.STM_SWAP_CMD_CTRL)
+                               ? [
+                                     { text: qsTr("Match remote OS (Idiomatic)"), val: StreamingPreferences.STM_AUTO },
+                                     { text: qsTr("Off (Raw passthrough)"), val: StreamingPreferences.STM_OFF },
+                                     { text: qsTr("Swap Command & Control (Legacy)"), val: StreamingPreferences.STM_SWAP_CMD_CTRL }
+                                 ]
+                               : [
+                                     { text: qsTr("Match remote OS (Idiomatic)"), val: StreamingPreferences.STM_AUTO },
+                                     { text: qsTr("Off (Raw passthrough)"), val: StreamingPreferences.STM_OFF }
+                                 ]
+
+                        function syncIndex() {
+                            var saved = StreamingPreferences.shortcutTranslationMode
+                            for (var i = 0; i < model.length; i++) {
+                                if (model[i].val === saved) {
+                                    currentIndex = i
+                                    return
+                                }
+                            }
+                            currentIndex = 0
+                        }
+
+                        Component.onCompleted: {
+                            syncIndex()
+                            recalculateWidth()
+                        }
+
+                        Connections {
+                            target: StreamingPreferences
+                            onShortcutTranslationModeChanged: shortcutTranslationCombo.syncIndex()
+                        }
+
+                        onActivated: {
+                            var nextVal = model[currentIndex].val
+                            StreamingPreferences.shortcutTranslationMode = nextVal
+                            StreamingPreferences.swapCmdCtrl = (nextVal === StreamingPreferences.STM_SWAP_CMD_CTRL)
+                            StreamingPreferences.save()
+                            ShortcutConflictsController.refresh()
+                        }
+                    }
+                }
+
+                Label {
+                    width: parent.width
+                    visible: settingsPage.perPcCount("shortcutTranslation") > 0
+                    textFormat: Text.PlainText
+                    text: settingsPage.perPcBadgeText("shortcutTranslation")
+                    font.pointSize: 9
+                    color: window.theme.infoText
+                    wrapMode: Text.Wrap
+                }
+
+                InlineNoticeBanner {
+                    id: shortcutConflictsBanner
+                    width: parent.width
+                    visible: ShortcutConflictsController.activeFixableCount > 0
+                    severity: "warning"
+                    text: qsTr("%1 local OS shortcut conflict(s) may intercept remote shortcuts while streaming.")
+                          .arg(ShortcutConflictsController.activeFixableCount)
+                    actionText: qsTr("Fix shortcuts...")
+                    onActionTriggered: shortcutConflictsSettingsDialog.open()
+                }
+
+                Button {
+                    text: qsTr("Blocked & OS shortcuts...")
+                    font.pointSize: 11
+                    onClicked: shortcutConflictsSettingsDialog.open()
+                }
+
+                ShortcutConflictsDialog {
+                    id: shortcutConflictsSettingsDialog
+                    launchMode: false
+                    targetHostOs: ""
+                    targetHostFingerprint: ""
                 }
 
                 CheckBox {

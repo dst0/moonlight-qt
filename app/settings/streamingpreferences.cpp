@@ -48,6 +48,13 @@
 #define SER_SHOWPERFOVERLAY "showperfoverlay"
 #define SER_SWAPMOUSEBUTTONS "swapmousebuttons"
 #define SER_SWAPCMDCTRL "swapcmdctrl"
+#define SER_SHORTCUTTRANSLATION "shortcuttranslation"
+#define SER_HOSTSHORTCUTTRANSLATION "hostshortcuttranslation"
+#define SER_HOSTOSOVERRIDES "sdshostosoverrides"
+#define SER_SHORTCUTMACMENUSUPPRESS "shortcutmacmenusuppress"
+#define SER_SHORTCUTMACCAPTURECMDTAB "shortcutmaccapturecmdtab"
+#define SER_SHORTCUTMACCAPTURECMDSPACE "shortcutmaccapturecmdspace"
+#define SER_SHORTCUTIGNOREDCONFLICTS "shortcutignoredconflicts"
 #define SER_MUTEONFOCUSLOSS "muteonfocusloss"
 #define SER_BACKGROUNDGAMEPAD "backgroundgamepad"
 #define SER_REVERSESCROLL "reversescroll"
@@ -185,6 +192,25 @@ void StreamingPreferences::reload()
     packetSize = settings.value(SER_PACKETSIZE, 0).toInt();
     swapMouseButtons = settings.value(SER_SWAPMOUSEBUTTONS, false).toBool();
     swapCmdCtrl = settings.value(SER_SWAPCMDCTRL, false).toBool();
+    if (settings.contains(SER_SHORTCUTTRANSLATION)) {
+        int rawStm = settings.value(SER_SHORTCUTTRANSLATION, static_cast<int>(ShortcutTranslationMode::STM_AUTO)).toInt();
+        if (rawStm < static_cast<int>(ShortcutTranslationMode::STM_OFF) ||
+            rawStm > static_cast<int>(ShortcutTranslationMode::STM_SWAP_CMD_CTRL)) {
+            rawStm = static_cast<int>(ShortcutTranslationMode::STM_AUTO);
+        }
+        shortcutTranslationMode = static_cast<ShortcutTranslationMode>(rawStm);
+    }
+    else {
+        shortcutTranslationMode = swapCmdCtrl
+                ? ShortcutTranslationMode::STM_SWAP_CMD_CTRL
+                : ShortcutTranslationMode::STM_AUTO;
+    }
+    hostShortcutTranslationOverrides = settings.value(SER_HOSTSHORTCUTTRANSLATION, QVariantMap()).toMap();
+    hostOsOverrides = settings.value(SER_HOSTOSOVERRIDES, QVariantMap()).toMap();
+    macMenuShortcutSuppression = settings.value(SER_SHORTCUTMACMENUSUPPRESS, true).toBool();
+    macCaptureCmdTab = settings.value(SER_SHORTCUTMACCAPTURECMDTAB, false).toBool();
+    macCaptureCmdSpace = settings.value(SER_SHORTCUTMACCAPTURECMDSPACE, false).toBool();
+    ignoredShortcutConflicts = settings.value(SER_SHORTCUTIGNOREDCONFLICTS, QVariantMap()).toMap();
     muteOnFocusLoss = settings.value(SER_MUTEONFOCUSLOSS, false).toBool();
     backgroundGamepad = settings.value(SER_BACKGROUNDGAMEPAD, false).toBool();
     reverseScrollDirection = settings.value(SER_REVERSESCROLL, false).toBool();
@@ -462,6 +488,13 @@ void StreamingPreferences::save()
     settings.setValue(SER_DEFAULTVER, CURRENT_DEFAULT_VER);
     settings.setValue(SER_SWAPMOUSEBUTTONS, swapMouseButtons);
     settings.setValue(SER_SWAPCMDCTRL, swapCmdCtrl);
+    settings.setValue(SER_SHORTCUTTRANSLATION, static_cast<int>(shortcutTranslationMode));
+    settings.setValue(SER_HOSTSHORTCUTTRANSLATION, hostShortcutTranslationOverrides);
+    settings.setValue(SER_HOSTOSOVERRIDES, hostOsOverrides);
+    settings.setValue(SER_SHORTCUTMACMENUSUPPRESS, macMenuShortcutSuppression);
+    settings.setValue(SER_SHORTCUTMACCAPTURECMDTAB, macCaptureCmdTab);
+    settings.setValue(SER_SHORTCUTMACCAPTURECMDSPACE, macCaptureCmdSpace);
+    settings.setValue(SER_SHORTCUTIGNOREDCONFLICTS, ignoredShortcutConflicts);
     settings.setValue(SER_MUTEONFOCUSLOSS, muteOnFocusLoss);
     settings.setValue(SER_BACKGROUNDGAMEPAD, backgroundGamepad);
     settings.setValue(SER_REVERSESCROLL, reverseScrollDirection);
@@ -945,6 +978,8 @@ bool StreamingPreferences::clearHostOverrides(const QString& fingerprint)
     removeMapEntry(hostLosslessDecoderOverrides, [this]() { emit hostLosslessDecoderOverridesChanged(); });
     removeMapEntry(hostHdrOverrides, [this]() { emit hostHdrOverridesChanged(); });
     removeMapEntry(hostYuv444Overrides, [this]() { emit hostYuv444OverridesChanged(); });
+    removeMapEntry(hostShortcutTranslationOverrides, [this]() { emit hostShortcutTranslationOverridesChanged(); });
+    removeMapEntry(hostOsOverrides, [this]() { emit hostOsOverridesChanged(); });
     if (changed) {
         notifyPerPcOverridesChanged();
     }
@@ -1452,6 +1487,12 @@ int StreamingPreferences::perPcOverrideCount(const QString& category) const
         return countKeysWhere({&hostEncoderOverrides},
                               [](const QString&) { return true; });
     }
+    if (category == QLatin1String("shortcutTranslation")) {
+        return countKeysWhere({&hostShortcutTranslationOverrides, &hostOsOverrides},
+                              [this](const QString& fp) {
+                                  return shortcutTranslationOverrideState(fp) >= 0 || !hostOsOverride(fp).isEmpty();
+                              });
+    }
     return 0;
 }
 
@@ -1555,4 +1596,91 @@ int StreamingPreferences::getDefaultBitrate(int width, int height, int fps, bool
     }
 
     return qRound(resolutionFactor * frameRateFactor) * 1000;
+}
+
+namespace {
+bool isValidShortcutTranslationMode(int value)
+{
+    return value >= static_cast<int>(StreamingPreferences::STM_OFF) &&
+           value <= static_cast<int>(StreamingPreferences::STM_SWAP_CMD_CTRL);
+}
+
+QString normalizeHostOsOverride(const QString& raw)
+{
+    const QString clean = raw.trimmed().toLower();
+    if (clean == QLatin1String("linux") ||
+        clean == QLatin1String("windows") ||
+        clean == QLatin1String("macos")) {
+        return clean;
+    }
+    return QString();
+}
+}
+
+int StreamingPreferences::shortcutTranslationOverrideState(const QString& fingerprint) const
+{
+    return lookupEnumOverrideState(hostShortcutTranslationOverrides, fingerprint, isValidShortcutTranslationMode);
+}
+
+void StreamingPreferences::setShortcutTranslationOverride(const QString& fingerprint, int state)
+{
+    if (updateEnumOverrideState(hostShortcutTranslationOverrides,
+                                fingerprint,
+                                state,
+                                static_cast<int>(ShortcutTranslationMode::STM_AUTO),
+                                isValidShortcutTranslationMode)) {
+        emit hostShortcutTranslationOverridesChanged();
+        notifyPerPcOverridesChanged();
+    }
+}
+
+StreamingPreferences::ShortcutTranslationMode StreamingPreferences::effectiveShortcutTranslationMode(const QString& fingerprint) const
+{
+    return resolveEnumOverride<ShortcutTranslationMode>(hostShortcutTranslationOverrides,
+                                                        fingerprint,
+                                                        shortcutTranslationMode,
+                                                        isValidShortcutTranslationMode);
+}
+
+QString StreamingPreferences::hostOsOverride(const QString& fingerprint) const
+{
+    return normalizeHostOsOverride(lookupPerHostOverride(hostOsOverrides, fingerprint));
+}
+
+void StreamingPreferences::setHostOsOverride(const QString& fingerprint, const QString& os)
+{
+    const QString normalized = normalizeHostOsOverride(os);
+    if (updatePerHostOverride(hostOsOverrides, fingerprint, normalized)) {
+        emit hostOsOverridesChanged();
+        notifyPerPcOverridesChanged();
+    }
+}
+
+QString StreamingPreferences::effectiveHostOs(const QString& fingerprint, const QString& detectedOs) const
+{
+    const QString overrideOs = hostOsOverride(fingerprint);
+    if (!overrideOs.isEmpty()) {
+        return overrideOs;
+    }
+    const QString normalizedDetected = normalizeHostOsOverride(detectedOs);
+    return normalizedDetected.isEmpty() ? QStringLiteral("unknown") : normalizedDetected;
+}
+
+void StreamingPreferences::setShortcutConflictIgnored(const QString& conflictId, const QString& fingerprint, bool ignored)
+{
+    const QString cleanId = conflictId.trimmed();
+    if (cleanId.isEmpty()) {
+        return;
+    }
+    if (!ignored) {
+        if (ignoredShortcutConflicts.remove(cleanId) > 0) {
+            emit ignoredShortcutConflictsChanged();
+        }
+        return;
+    }
+    const QString fp = fingerprint.trimmed();
+    if (ignoredShortcutConflicts.value(cleanId).toString() != fp || !ignoredShortcutConflicts.contains(cleanId)) {
+        ignoredShortcutConflicts.insert(cleanId, fp);
+        emit ignoredShortcutConflictsChanged();
+    }
 }
