@@ -410,6 +410,15 @@ bool ComputerModel::setPcSettings(int computerIndex, const QString& expectedFing
         prefs->setQuitAppAfterOverride(fingerprint, settings.value(QStringLiteral("quitAppAfterOverride")).toInt());
     }
 
+    if (prefs->hdrForHost(fingerprint) &&
+        prefs->videoCodecForHost(fingerprint) == StreamingPreferences::VCC_FORCE_H264) {
+        prefs->setVideoCodecOverride(
+            fingerprint,
+            prefs->videoCodecConfig == StreamingPreferences::VCC_FORCE_H264
+                ? static_cast<int>(StreamingPreferences::VCC_AUTO)
+                : -1);
+    }
+
     prefs->save();
     emit dataChanged(index(targetIndex), index(targetIndex), {
         SelectedAdapterIdRole,

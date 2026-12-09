@@ -236,6 +236,15 @@ bool isOneOf(const QString& name, const char* const* list, size_t count)
 
 } // namespace
 
+char* StartupHardening::safeQtArg0(int argc, char** argv)
+{
+    static char kEmptyArg0[] = "";
+    if (argc > 0 && argv != nullptr && argv[0] != nullptr) {
+        return argv[0];
+    }
+    return kEmptyArg0;
+}
+
 QStringList StartupHardening::processArguments(int argc, char** argv)
 {
     QStringList args;

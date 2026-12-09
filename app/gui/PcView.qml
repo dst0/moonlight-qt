@@ -1426,7 +1426,10 @@ CenteredGridView {
                                 model = buildModel()
                                 syncIndex()
                             }
-                            onCurrentOverrideValChanged: syncIndex()
+                            onCurrentOverrideValChanged: {
+                                model = buildModel()
+                                syncIndex()
+                            }
                             onActivated: function(idx) {
                                 var targetIdx = (idx !== undefined) ? idx : currentIndex
                                 if (!isIndexEnabled(targetIdx) || !isIndexEnabled(currentIndex)) {
@@ -1494,11 +1497,15 @@ CenteredGridView {
                             if (mode === StreamingPreferences.VM_HDR) {
                                 return qsTr("10-bit HDR streaming active for this PC.")
                             }
-                            if (yuv444CodecConflict) {
-                                return qsTr("Packed hardware 4:4:4 requires Automatic or HEVC codec; H.264/AV1 falls back to 4:2:0 on hosts without native 4:4:4.")
-                            }
-                            if (yuv444RendererConflict) {
-                                return qsTr("Packed hardware 4:4:4 requires Automatic or Metal renderer on macOS; Vulkan/AVSampleBufferDisplayLayer falls back to 4:2:0.")
+                            if (yuv444CodecConflict || yuv444RendererConflict) {
+                                var yuv444Warnings = []
+                                if (yuv444CodecConflict) {
+                                    yuv444Warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or HEVC codec; H.264/AV1 falls back to 4:2:0 on hosts without native 4:4:4."))
+                                }
+                                if (yuv444RendererConflict) {
+                                    yuv444Warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or Metal renderer on macOS; Vulkan/AVSampleBufferDisplayLayer falls back to 4:2:0."))
+                                }
+                                return yuv444Warnings.join("\n")
                             }
                             if (mode === StreamingPreferences.VM_YUV444) {
                                 return SystemProperties.isDarwin
@@ -1511,22 +1518,28 @@ CenteredGridView {
                             if (hostMissingLossless || adaptiveNotDarwin || hostMissingAdaptive || clientMissingHdr) {
                                 return qsTr("Use Standard for this PC")
                             }
-                            if (yuv444RendererConflict) {
-                                return qsTr("Use Metal for this PC")
-                            }
                             if (yuv444CodecConflict) {
                                 return qsTr("Use Automatic codec for this PC")
                             }
+                            if (yuv444RendererConflict) {
+                                return qsTr("Use Metal for this PC")
+                            }
                             return ""
                         }
+                        secondaryActionText: (yuv444CodecConflict && yuv444RendererConflict)
+                                             ? qsTr("Use Metal for this PC")
+                                             : ""
                         onActionTriggered: {
                             if (hostMissingLossless || adaptiveNotDarwin || hostMissingAdaptive || clientMissingHdr) {
                                 pcSettingsDialog.videoModeOverride = StreamingPreferences.VM_STANDARD
-                            } else if (yuv444RendererConflict) {
-                                pcSettingsDialog.rendererOverride = StreamingPreferences.RS_METAL
                             } else if (yuv444CodecConflict) {
                                 pcSettingsDialog.videoCodecOverride = StreamingPreferences.VCC_AUTO
+                            } else if (yuv444RendererConflict) {
+                                pcSettingsDialog.rendererOverride = StreamingPreferences.RS_METAL
                             }
+                        }
+                        onSecondaryActionTriggered: {
+                            pcSettingsDialog.rendererOverride = StreamingPreferences.RS_METAL
                         }
                     }
 
@@ -1806,8 +1819,10 @@ CenteredGridView {
                                  !pcSettingsDialog.supportsHostEncoder ||
                                  (pcSettingsDialog.effectiveYuv444 &&
                                   !pcSettingsDialog.adaptiveRefinementWillActivate &&
-                                  (pcSettingsDialog.hostEncoderConfig === StreamingPreferences.HEC_SOFTWARE ||
-                                   pcSettingsDialog.hostEncoderConfig === StreamingPreferences.HEC_HARDWARE_VULKAN))
+                                  pcSettingsDialog.hostEncoderConfig === StreamingPreferences.HEC_SOFTWARE) ||
+                                 (pcSettingsDialog.effectiveVideoMode === StreamingPreferences.VM_YUV444 &&
+                                  !pcSettingsDialog.adaptiveRefinementWillActivate &&
+                                  pcSettingsDialog.hostEncoderConfig === StreamingPreferences.HEC_HARDWARE_VULKAN)
                         color: (!pcSettingsDialog.capabilitiesKnown || pcSettingsDialog.effectiveLosslessMode)
                                ? window.theme.infoText
                                : (!pcSettingsDialog.supportsHostEncoder || pcSettingsDialog.hostEncoderConfig === StreamingPreferences.HEC_HARDWARE_VULKAN
@@ -2010,7 +2025,10 @@ CenteredGridView {
                             }
                             Component.onCompleted: syncIndex()
                             onDialogOpenGenChanged: syncIndex()
-                            onCurrentOverrideValChanged: syncIndex()
+                            onCurrentOverrideValChanged: {
+                                model = buildModel()
+                                syncIndex()
+                            }
                             onModelChanged: syncIndex()
                             onActivated: function(idx) {
                                 var targetIdx = (idx !== undefined) ? idx : currentIndex

@@ -761,6 +761,27 @@ private slots:
         settings.sync();
     }
 
+    void parseSdsStreamResolutionAllowsOddOnlyForLossless()
+    {
+        const QString oddXml = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<sdsStreamWidth>1729</sdsStreamWidth>"
+            "<sdsStreamHeight>1117</sdsStreamHeight>"
+            "</root>");
+        int w = 0, h = 0;
+        QVERIFY(!NvHTTP::parseSdsStreamResolution(oddXml, w, h, false));
+        QVERIFY(NvHTTP::parseSdsStreamResolution(oddXml, w, h, true));
+        QCOMPARE(w, 1729);
+        QCOMPARE(h, 1117);
+
+        const QString outOfBoundsXml = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<sdsStreamWidth>63</sdsStreamWidth>"
+            "<sdsStreamHeight>1081</sdsStreamHeight>"
+            "</root>");
+        QVERIFY(!NvHTTP::parseSdsStreamResolution(outOfBoundsXml, w, h, true));
+    }
+
 private:
     void respond(QTcpServer& server, int& count, const QByteArray& response)
     {

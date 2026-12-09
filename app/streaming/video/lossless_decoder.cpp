@@ -618,6 +618,8 @@ void LosslessVideoDecoder::runDecodeLoop()
                 pktH <= maxH &&
                 (static_cast<std::uint64_t>(pktW) * static_cast<std::uint64_t>(pktH) <= maxPixels);
             if (!validBoundedKeyframe) {
+                m_Client->ackFrame(static_cast<std::uint32_t>(pkt.header.frame_id));
+                m_Client->requestKeyframe();
                 continue;
             }
 

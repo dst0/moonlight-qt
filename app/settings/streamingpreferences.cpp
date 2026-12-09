@@ -1343,7 +1343,7 @@ void StreamingPreferences::setVideoModeForHost(const QString& fingerprint, int s
     setYuv444Override(fingerprint, yuv444);
     setAdaptiveRefinementForHost(fingerprint, adaptive);
 
-    if (hdr == 1 && videoCodecOverrideState(fingerprint) == static_cast<int>(VCC_FORCE_H264)) {
+    if (hdr == 1 && videoCodecForHost(fingerprint) == VCC_FORCE_H264) {
         setVideoCodecOverride(fingerprint,
                               videoCodecConfig == VCC_FORCE_H264 ? static_cast<int>(VCC_AUTO) : -1);
     }

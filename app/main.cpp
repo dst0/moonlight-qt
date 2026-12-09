@@ -959,7 +959,7 @@ int main(int argc, char *argv[])
     // and loads plugins inside this constructor. The app's own parsers read the saved original
     // arguments below (StartupHardening::processArguments).
     static int qtArgc = 1;
-    static char* qtArgv[] = { argv[0], nullptr };
+    static char* qtArgv[] = { StartupHardening::safeQtArg0(argc, argv), nullptr };
     QGuiApplication app(qtArgc, qtArgv);
 
     QStringList droppedToolkitOptions;

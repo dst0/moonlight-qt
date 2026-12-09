@@ -131,6 +131,7 @@ HEADERS += \
     $$APP_DIR/backend/windowactivation.h \
     $$APP_DIR/settings/streamingpreferences.h \
     $$APP_DIR/streaming/bandwidth.h \
+    $$APP_DIR/streaming/macfullscreenhints.h \
     $$APP_DIR/streaming/sessionquitfilter.h \
     $$APP_DIR/streaming/video/adaptiverefinement.h \
     $$APP_DIR/streaming/video/adaptiverefinement_codec.h \

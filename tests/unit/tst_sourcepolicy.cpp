@@ -7,6 +7,7 @@
 #include <QRegularExpression>
 
 #include "path.h"
+#include "streaming/macfullscreenhints.h"
 #include "tests.h"
 
 namespace {
@@ -834,10 +835,59 @@ private slots:
 
     void macFullscreenSpacesPairsMenuVisibilityHint()
     {
-        QString sessionCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/streaming/session.cpp")));
+        static constexpr const char* kHints[] = {
+            SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES,
+            SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY,
+        };
+
+        struct HintRestoreGuard
+        {
+            QByteArray prior[2];
+            bool hadPrior[2] = {};
+
+            HintRestoreGuard()
+            {
+                for (int i = 0; i < 2; ++i) {
+                    if (const char* p = SDL_GetHint(kHints[i])) {
+                        hadPrior[i] = true;
+                        prior[i] = QByteArray(p);
+                    }
+                }
+            }
+
+            ~HintRestoreGuard()
+            {
+                for (int i = 0; i < 2; ++i) {
+                    if (hadPrior[i]) {
+                        SDL_SetHint(kHints[i], prior[i].constData());
+                    }
+                    else {
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+                        SDL_ResetHint(kHints[i]);
+#else
+                        SDL_SetHint(kHints[i], "");
+#endif
+                    }
+                }
+            }
+        } restoreGuard;
+
+        MacFullscreenHints::apply(true);
+        for (const char* hint : kHints) {
+            QCOMPARE(qstrcmp(SDL_GetHint(hint), "1"), 0);
+        }
+
+        MacFullscreenHints::apply(false);
+        for (const char* hint : kHints) {
+            QCOMPARE(qstrcmp(SDL_GetHint(hint), "0"), 0);
+        }
+
+        const QString sessionCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/streaming/session.cpp")));
         QVERIFY(!sessionCpp.isEmpty());
-        QVERIFY(sessionCpp.contains(QStringLiteral("SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES")));
-        QVERIFY(sessionCpp.contains(QStringLiteral("\"SDL_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY\"")));
+        const qsizetype initStart = sessionCpp.indexOf(QStringLiteral("bool Session::initialize(QQuickWindow* qtWindow)"));
+        const qsizetype applyAt = sessionCpp.indexOf(QStringLiteral("MacFullscreenHints::apply(shouldUseFullScreenSpaces);"), initStart);
+        const qsizetype sdlInitAt = sessionCpp.indexOf(QStringLiteral("SDL_InitSubSystem(SDL_INIT_VIDEO)"), initStart);
+        QVERIFY(initStart >= 0 && applyAt > initStart && sdlInitAt > applyAt);
     }
 
     void receivedFileBytesAreWrittenOnEveryPlatform()
@@ -985,7 +1035,7 @@ private slots:
         const QString mainSrc = stripComments(readFile(sourceRoot() + QStringLiteral("/app/main.cpp")));
         QVERIFY(!mainSrc.isEmpty());
         QVERIFY(mainSrc.contains(QStringLiteral("static int qtArgc = 1;")));
-        QVERIFY(mainSrc.contains(QStringLiteral("static char* qtArgv[] = { argv[0], nullptr };")));
+        QVERIFY(mainSrc.contains(QStringLiteral("static char* qtArgv[] = { StartupHardening::safeQtArg0(argc, argv), nullptr };")));
         QCOMPARE(mainSrc.count(QRegularExpression(QStringLiteral("\\bQ(Gui|Core)?Application\\s+app\\s*\\("))), 1);
         QVERIFY(mainSrc.contains(QStringLiteral("QGuiApplication app(qtArgc, qtArgv);")));
         QVERIFY(mainSrc.contains(QStringLiteral(
@@ -1064,7 +1114,12 @@ private slots:
         QVERIFY(mkpathAt > 0 && systemAt > mkpathAt && macxBlock > systemAt);
         const QString plistGen = appPro.mid(mkpathAt, macxBlock - mkpathAt);
         QVERIFY(plistGen.contains(QStringLiteral("mv -f")));
+        QVERIFY(plistGen.contains(QStringLiteral("<string>VERSION</string>")));
         QVERIFY(!appPro.contains(QStringLiteral("QMAKE_POST_LINK")));
+
+        const QString infoPlist = readFile(sourceRoot() + QStringLiteral("/app/Info.plist"));
+        QVERIFY(!infoPlist.isEmpty());
+        QCOMPARE(infoPlist.count(QStringLiteral("<string>VERSION</string>")), 2);
 
         // Early Session::initialize() failure paths must clear any pending focus request
         const QString sessionCpp = stripComments(readFile(sourceRoot() + QStringLiteral("/app/streaming/session.cpp")));

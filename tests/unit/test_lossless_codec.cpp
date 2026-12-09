@@ -1099,6 +1099,128 @@ private slots:
         QVERIFY(gotRecovery);
     }
 
+    void boundedResizeTransitionDeltaAcksAndRecoversKeyframe()
+    {
+        const TestCert hostCert = TestCerts::makeSelfSigned("host-resize-ack");
+        const TestCert clientCert = TestCerts::makeSelfSigned("cli-resize-ack");
+
+        QSslConfiguration srvCfg = QSslConfiguration::defaultConfiguration();
+        srvCfg.setLocalCertificate(hostCert.cert());
+        srvCfg.setPrivateKey(hostCert.key());
+        srvCfg.setCaCertificates({clientCert.cert()});
+        srvCfg.setPeerVerifyMode(QSslSocket::VerifyPeer);
+
+        QSslServer server;
+        server.setSslConfiguration(srvCfg);
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+        const int w1 = 128, h1 = 96;
+        const int w2 = 161, h2 = 113; // odd bounded desktop dimensions
+        std::vector<uint8_t> f1 = makeSolidBgra(w1, h1, 10, 20, 30);
+        std::vector<uint8_t> f2Base = makeSolidBgra(w2, h2, 40, 50, 60);
+        std::vector<uint8_t> f2Delta = f2Base;
+        fillRectBgra(f2Delta, w2, 0, 0, 32, 32, 200, 100, 50);
+
+        sds::lossless::cpu_encoder_t enc1(1);
+        std::vector<uint8_t> pkt1;
+        QVERIFY(enc1.encode_frame(f1.data(), w1 * 4, w1, h1, 1, 1000,
+                                  sds::lossless::hash_algo_e::crc32c, true, pkt1));
+
+        sds::lossless::cpu_encoder_t enc2(1);
+        std::vector<uint8_t> pkt2Kf, pkt2Delta;
+        QVERIFY(enc2.encode_frame(f2Base.data(), w2 * 4, w2, h2, 2, 2000,
+                                  sds::lossless::hash_algo_e::crc32c, true, pkt2Kf));
+        QVERIFY(enc2.encode_frame(f2Delta.data(), w2 * 4, w2, h2, 3, 3000,
+                                  sds::lossless::hash_algo_e::crc32c, false, pkt2Delta));
+
+        bool sawUpgrade = false;
+        int keyframeRequests = 0;
+        std::vector<uint32_t> ackedIds;
+        QByteArray rxBuf;
+
+        QObject::connect(&server, &QSslServer::pendingConnectionAvailable, &server, [&]() {
+            while (QTcpSocket* sock = server.nextPendingConnection()) {
+                QObject::connect(sock, &QTcpSocket::readyRead, &server, [&, sock]() {
+                    rxBuf.append(sock->readAll());
+                    if (!sawUpgrade) {
+                        const int end = rxBuf.indexOf("\r\n\r\n");
+                        if (end >= 0) {
+                            rxBuf.remove(0, end + 4);
+                            sawUpgrade = true;
+                            sock->write("HTTP/1.1 101 Switching Protocols\r\n"
+                                        "Upgrade: sds-lossless-v1\r\n"
+                                        "Connection: Upgrade\r\n\r\n");
+                            sock->flush();
+                        }
+                    }
+                    while (sawUpgrade && rxBuf.size() >= static_cast<int>(sds::lossless::CONTROL_MSG_SIZE)) {
+                        sds::lossless::control_msg_t msg {};
+                        if (sds::lossless::parse_control_msg(
+                                reinterpret_cast<const uint8_t*>(rxBuf.constData()),
+                                sds::lossless::CONTROL_MSG_SIZE, msg)) {
+                            if (msg.type == sds::lossless::control_msg_e::ack_frame && msg.arg != 0) {
+                                ackedIds.push_back(msg.arg);
+                            } else if (msg.type == sds::lossless::control_msg_e::request_keyframe) {
+                                ++keyframeRequests;
+                                if (keyframeRequests == 1) {
+                                    // Initial keyframe at 128x96 followed by a mid-resize delta (frame_id=3) at 161x113
+                                    sock->write(reinterpret_cast<const char*>(pkt1.data()), static_cast<qint64>(pkt1.size()));
+                                    sock->write(reinterpret_cast<const char*>(pkt2Delta.data()), static_cast<qint64>(pkt2Delta.size()));
+                                    sock->flush();
+                                } else if (keyframeRequests == 2) {
+                                    // Host replies with clean keyframe at 161x113
+                                    sock->write(reinterpret_cast<const char*>(pkt2Kf.data()), static_cast<qint64>(pkt2Kf.size()));
+                                    sock->flush();
+                                }
+                            }
+                        }
+                        rxBuf.remove(0, static_cast<int>(sds::lossless::CONTROL_MSG_SIZE));
+                    }
+                });
+            }
+        });
+
+        SdsLosslessClient::Config cfg;
+        cfg.host = QStringLiteral("127.0.0.1");
+        cfg.httpsPort = server.serverPort();
+        cfg.serverCert = hostCert.cert();
+        cfg.clientCert = clientCert.cert();
+        cfg.clientKey = clientCert.key();
+        cfg.expectedWidth = w1;
+        cfg.expectedHeight = h1;
+        cfg.allowBoundedDesktopResize = true;
+
+        SdsLosslessClient client(cfg);
+        client.start();
+
+        bool gotInitial = false;
+        bool gotResizedKf = false;
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && !gotResizedKf) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            SdsLosslessClient::FramePacket out;
+            if (!client.popFrame(out, 10)) {
+                continue;
+            }
+            if (out.header.frame_id == 1) {
+                gotInitial = true;
+                QCOMPARE(static_cast<int>(out.header.width), w1);
+                QCOMPARE(static_cast<int>(out.header.height), h1);
+            } else if (out.header.frame_id == 2) {
+                gotResizedKf = true;
+                QCOMPARE(static_cast<int>(out.header.width), w2);
+                QCOMPARE(static_cast<int>(out.header.height), h2);
+            }
+        }
+        client.stop();
+
+        QVERIFY(gotInitial);
+        QVERIFY(gotResizedKf);
+        QCOMPARE(keyframeRequests, 2);
+        QVERIFY(std::find(ackedIds.begin(), ackedIds.end(), 3u) != ackedIds.end());
+    }
+
     void midStreamResolutionChangeIsRejected()
     {
         // Security review finding 2: frames must keep the negotiated stream size. A host that
