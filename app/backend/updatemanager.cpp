@@ -16,11 +16,13 @@
 #include <QMutexLocker>
 #include <QSet>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QTimer>
 
 #include <utility>
 #ifdef Q_OS_UNIX
 #include <cerrno>
+#include <fcntl.h>
 #include <pwd.h>
 #include <signal.h>
 #include <unistd.h>
@@ -288,6 +290,7 @@ UpdateManager::~UpdateManager()
     stopProcessSafely(m_StatusProcess, true);
     stopProcessSafely(m_UpdateProcess, true);
     stopProcessSafely(m_SaveHostProcess, true);
+    cleanupCancelControlDir();
 }
 
 void UpdateManager::configureProcessGroup(QProcess* proc)
@@ -1142,8 +1145,9 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
             }
         }
         const QString buildVer = snap.value(QStringLiteral("currentVersion")).toString().trimmed();
-        if (isSafeVersionToken(buildVer) && (!preserveAuthoritativeCommits ||
-                                             entry.value(QStringLiteral("currentVersion")).toString().isEmpty())) {
+        if (isSafeVersionToken(buildVer) &&
+            (!preserveAuthoritativeCommits || entry.value(QStringLiteral("currentVersion")).toString().isEmpty()) &&
+            !keepDeployed) {
             entry.insert(QStringLiteral("currentVersion"), buildVer);
         }
         if (!entry.contains(QStringLiteral("selected"))) {
@@ -1464,6 +1468,7 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
     const QString prevTargetSunshineSubject = m_TargetSunshineSubject;
     const QString prevTargetClient = m_TargetClientCommit;
     const QString prevTargetClientShort = m_TargetClientCommitShort;
+    const QString prevTargetClientVer = m_TargetClientVersion;
 
     const QJsonObject root = doc.object();
     const QString reportedRepo = readJsonString(root, "repo_root");
@@ -1487,13 +1492,16 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
     if (m_TargetSunshineCommitShort.isEmpty()) {
         m_TargetSunshineCommitShort = shortCommit(m_TargetSunshineCommit);
     }
-    m_TargetSunshineVersion = readJsonString(root, "target_sunshine_version");
+    const QString rawTargetSunshineVer = readJsonString(root, "target_sunshine_version");
+    m_TargetSunshineVersion = isSafeVersionToken(rawTargetSunshineVer) ? rawTargetSunshineVer.trimmed() : QString();
     m_TargetSunshineSubject = readJsonString(root, "target_sunshine_subject");
     m_TargetClientCommit = readJsonString(root, "target_client_commit");
     m_TargetClientCommitShort = readJsonString(root, "target_client_short");
     if (m_TargetClientCommitShort.isEmpty()) {
         m_TargetClientCommitShort = shortCommit(m_TargetClientCommit);
     }
+    const QString rawTargetClientVer = readJsonString(root, "target_client_version");
+    m_TargetClientVersion = isSafeVersionToken(rawTargetClientVer) ? rawTargetClientVer.trimmed() : QString();
 
     // Preserve previous selection & online/streaming metadata
     QVariantMap prevByKey;
@@ -1542,6 +1550,9 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
         const QString tgtCommit = isSafeCommitHex(rawTgtCommit) ? rawTgtCommit.trimmed().toLower() : QString();
         item.insert(QStringLiteral("targetCommit"), tgtCommit);
         item.insert(QStringLiteral("targetCommitShort"), shortCommit(tgtCommit));
+        const QString rawTgtVer = readJsonString(obj, "target_version");
+        item.insert(QStringLiteral("targetVersion"),
+                    isSafeVersionToken(rawTgtVer) ? rawTgtVer.trimmed() : m_TargetSunshineVersion);
         const QString hostError = readJsonString(obj, "error");
         item.insert(QStringLiteral("error"), hostError);
 
@@ -1568,16 +1579,34 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
 
     const QJsonObject clientObj = root.value(QStringLiteral("client")).toObject();
     QVariantMap clientMap;
-    clientMap.insert(QStringLiteral("installedPath"), readJsonString(clientObj, "installed_path"));
+    const QString installedPath = readJsonString(clientObj, "installed_path");
+    clientMap.insert(QStringLiteral("installedPath"), installedPath);
     const QString curClient = readJsonString(clientObj, "current_commit");
     clientMap.insert(QStringLiteral("currentCommit"), curClient);
     clientMap.insert(QStringLiteral("currentCommitShort"), shortCommit(curClient));
+    const QString rawCurClientVer = readJsonString(clientObj, "current_version");
+    QString curClientVer = isSafeVersionToken(rawCurClientVer) ? rawCurClientVer.trimmed() : QString();
+    if (curClientVer.isEmpty() && !installedPath.isEmpty()) {
+        const QString currentBundle = detectCurrentMacAppBundlePath();
+        const bool sameBundle = !currentBundle.isEmpty() &&
+                                QFileInfo(installedPath).canonicalFilePath() == QFileInfo(currentBundle).canonicalFilePath();
+        if (sameBundle) {
+            const QString appVer = QCoreApplication::applicationVersion().trimmed();
+            if (isSafeVersionToken(appVer)) {
+                curClientVer = appVer;
+            }
+        }
+    }
+    clientMap.insert(QStringLiteral("currentVersion"), curClientVer);
     clientMap.insert(QStringLiteral("currentProtocolCommit"), readJsonString(clientObj, "current_protocol_commit"));
     clientMap.insert(QStringLiteral("clientDirty"), clientObj.value(QStringLiteral("client_dirty")).toBool());
     const QString rawTgtClient = readJsonString(clientObj, "target_commit");
     const QString tgtClient = isSafeCommitHex(rawTgtClient) ? rawTgtClient.trimmed().toLower() : QString();
     clientMap.insert(QStringLiteral("targetCommit"), tgtClient);
     clientMap.insert(QStringLiteral("targetCommitShort"), shortCommit(tgtClient));
+    const QString rawTgtClientVer = readJsonString(clientObj, "target_version");
+    clientMap.insert(QStringLiteral("targetVersion"),
+                     isSafeVersionToken(rawTgtClientVer) ? rawTgtClientVer.trimmed() : m_TargetClientVersion);
     clientMap.insert(QStringLiteral("targetProtocolCommit"), readJsonString(clientObj, "target_protocol_commit"));
     const QString clientErr = readJsonString(clientObj, "error");
     clientMap.insert(QStringLiteral("error"), clientErr);
@@ -1615,7 +1644,8 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
                           (m_TargetSunshineVersion != prevTargetSunshineVer) ||
                           (m_TargetSunshineSubject != prevTargetSunshineSubject) ||
                           (m_TargetClientCommit != prevTargetClient) ||
-                          (m_TargetClientCommitShort != prevTargetClientShort);
+                          (m_TargetClientCommitShort != prevTargetClientShort) ||
+                          (m_TargetClientVersion != prevTargetClientVer);
 
     if (hostsDiff) {
         emit hostsChanged();
@@ -1724,6 +1754,17 @@ void UpdateManager::startUpdate(bool includeHosts,
     emit stateChanged();
 
     stopProcessSafely(m_UpdateProcess);
+    cleanupCancelControlDir();
+    m_CancelTempDir = std::make_unique<QTemporaryDir>();
+    if (m_CancelTempDir->isValid()) {
+        QFile::setPermissions(m_CancelTempDir->path(),
+                              QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        m_CancelFilePath = m_CancelTempDir->filePath(QStringLiteral("cancel.ndjson"));
+    } else {
+        m_CancelTempDir.reset();
+        m_CancelFilePath.clear();
+    }
+
     m_UpdateProcess = new QProcess(this);
     configureProcessGroup(m_UpdateProcess);
     m_UpdateProcess->setProcessEnvironment(buildCleanProcessEnvironment());
@@ -1738,6 +1779,9 @@ void UpdateManager::startUpdate(bool includeHosts,
         QStringLiteral("--moonlight-pid"),
         QString::number(QCoreApplication::applicationPid()),
     };
+    if (!m_CancelFilePath.isEmpty()) {
+        args << QStringLiteral("--cancel-file") << m_CancelFilePath;
+    }
     if (!m_RepoRoot.isEmpty() && m_PassRepoRoot) {
         args << QStringLiteral("--repo-root") << m_RepoRoot;
     }
@@ -1776,6 +1820,7 @@ void UpdateManager::startUpdate(bool includeHosts,
             m_Cancelling = false;
             m_CancelRequested = false;
             stopProcessSafely(m_UpdateProcess);
+            cleanupCancelControlDir();
             m_LastError = tr("Fleet update process error (%1)").arg(static_cast<int>(err));
             m_CurrentStage = tr("Update failed to start");
             m_OverallProgress = 0;
@@ -1886,16 +1931,22 @@ void UpdateManager::onUpdateReadyReadStderr()
 
 void UpdateManager::finalizeInProgressTargets(bool cancelled)
 {
-    const QString terminalStatus = cancelled ? QStringLiteral("cancelled") : QStringLiteral("failed");
     const QString fallbackFailMsg = !m_LastError.isEmpty() ? m_LastError : tr("Failed before starting.");
     const QString queuedText = tr("Queued...");
     bool hostsChangedFlag = false;
     for (int i = 0; i < m_Hosts.size(); ++i) {
         QVariantMap m = m_Hosts.at(i).toMap();
         const QString ds = m.value(QStringLiteral("deployStatus")).toString();
-        if (ds == QStringLiteral("pending") || ds == QStringLiteral("running") || ds == QStringLiteral("info")) {
-            m.insert(QStringLiteral("deployStatus"), terminalStatus);
-            if (cancelled) {
+        const bool wasCancelling = (ds == QStringLiteral("cancelling"));
+        if (ds == QStringLiteral("pending") ||
+            ds == QStringLiteral("running") ||
+            ds == QStringLiteral("info") ||
+            wasCancelling) {
+            const bool targetCancelled = cancelled || wasCancelling;
+            m.insert(QStringLiteral("deployStatus"),
+                     targetCancelled ? QStringLiteral("cancelled") : QStringLiteral("failed"));
+            if (targetCancelled) {
+                m.insert(QStringLiteral("deployProgress"), 100);
                 m.insert(QStringLiteral("deployMessage"), tr("Cancelled"));
             } else {
                 const QString msg = m.value(QStringLiteral("deployMessage")).toString();
@@ -1913,9 +1964,16 @@ void UpdateManager::finalizeInProgressTargets(bool cancelled)
     }
 
     const QString cds = m_ClientStatus.value(QStringLiteral("deployStatus")).toString();
-    if (cds == QStringLiteral("pending") || cds == QStringLiteral("running") || cds == QStringLiteral("info")) {
-        m_ClientStatus.insert(QStringLiteral("deployStatus"), terminalStatus);
-        if (cancelled) {
+    const bool clientWasCancelling = (cds == QStringLiteral("cancelling"));
+    if (cds == QStringLiteral("pending") ||
+        cds == QStringLiteral("running") ||
+        cds == QStringLiteral("info") ||
+        clientWasCancelling) {
+        const bool targetCancelled = cancelled || clientWasCancelling;
+        m_ClientStatus.insert(QStringLiteral("deployStatus"),
+                              targetCancelled ? QStringLiteral("cancelled") : QStringLiteral("failed"));
+        if (targetCancelled) {
+            m_ClientStatus.insert(QStringLiteral("deployProgress"), 100);
             m_ClientStatus.insert(QStringLiteral("deployMessage"), tr("Cancelled"));
         } else {
             const QString msg = m_ClientStatus.value(QStringLiteral("deployMessage")).toString();
@@ -1945,6 +2003,7 @@ void UpdateManager::onUpdateProcessFinished(int exitCode, QProcess::ExitStatus e
         appendLogLine(QStringLiteral("[stderr] ") + errTail);
     }
     stopProcessSafely(m_UpdateProcess);
+    cleanupCancelControlDir();
 
     if (!m_Updating) {
         return;
@@ -2034,12 +2093,23 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
                 item.insert(QStringLiteral("deployStatus"), status);
                 item.insert(QStringLiteral("deployProgress"), 100);
                 const QString newCommit = readJsonString(ho, "new_commit").trimmed().toLower();
-                if (isSafeCommitHex(newCommit) &&
-                    (status == QStringLiteral("updated") || status == QStringLiteral("up_to_date"))) {
-                    item.insert(QStringLiteral("currentCommit"), newCommit);
-                    item.insert(QStringLiteral("currentCommitShort"), shortCommit(newCommit));
-                    item.insert(QStringLiteral("deployedCommit"), newCommit);
-                    item.insert(QStringLiteral("updateAvailable"), false);
+                if (status == QStringLiteral("updated") || status == QStringLiteral("up_to_date")) {
+                    if (isSafeCommitHex(newCommit)) {
+                        item.insert(QStringLiteral("currentCommit"), newCommit);
+                        item.insert(QStringLiteral("currentCommitShort"), shortCommit(newCommit));
+                        item.insert(QStringLiteral("deployedCommit"), newCommit);
+                        item.insert(QStringLiteral("updateAvailable"), false);
+                    }
+                    const QString newVer = readJsonString(ho, "new_version").trimmed();
+                    if (isSafeVersionToken(newVer)) {
+                        item.insert(QStringLiteral("currentVersion"), newVer);
+                    } else if (!m_TargetSunshineVersion.isEmpty()) {
+                        item.insert(QStringLiteral("currentVersion"), m_TargetSunshineVersion);
+                    }
+                }
+                if (status == QStringLiteral("cancelled") &&
+                    item.value(QStringLiteral("deployMessage")).toString() == tr("Cancelling...")) {
+                    item.insert(QStringLiteral("deployMessage"), tr("Cancelled"));
                 }
                 const QString hostErr = readJsonString(ho, "error");
                 if (!hostErr.isEmpty()) {
@@ -2058,8 +2128,12 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
                 m_ClientStatus.insert(QStringLiteral("currentCommit"), m_TargetClientCommit);
                 m_ClientStatus.insert(QStringLiteral("currentCommitShort"), shortCommit(m_TargetClientCommit));
             }
+            if (!m_TargetClientVersion.isEmpty()) {
+                m_ClientStatus.insert(QStringLiteral("currentVersion"), m_TargetClientVersion);
+            }
             m_ClientStatus.insert(QStringLiteral("clientDirty"), false);
             m_ClientStatus.insert(QStringLiteral("updateAvailable"), false);
+            m_ClientStatus.insert(QStringLiteral("deployProgress"), 100);
             const QString clientStatusStr = m_ClientStatus.value(QStringLiteral("deployStatus")).toString();
             if (clientStatusStr == QStringLiteral("pending") || clientStatusStr == QStringLiteral("running")) {
                 m_ClientStatus.insert(QStringLiteral("deployStatus"), QStringLiteral("updated"));
@@ -2096,8 +2170,12 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
                                         clientDeployStatus == QStringLiteral("error");
             if (!clientErrorMentioned) {
                 for (const QString& e : std::as_const(errList)) {
-                    if (e.contains(QStringLiteral("client"), Qt::CaseInsensitive) ||
-                        e.contains(QStringLiteral("swap"), Qt::CaseInsensitive) ||
+                    if (e.contains(QStringLiteral("Mac client"), Qt::CaseInsensitive) ||
+                        e.contains(QStringLiteral("swap failed"), Qt::CaseInsensitive) ||
+                        e.contains(QStringLiteral("client swap"), Qt::CaseInsensitive) ||
+                        e.contains(QStringLiteral("client-swap"), Qt::CaseInsensitive) ||
+                        e.contains(QStringLiteral("apply-client-swap"), Qt::CaseInsensitive) ||
+                        e.contains(QStringLiteral("build-client"), Qt::CaseInsensitive) ||
                         e.contains(QStringLiteral("Moonlight"), Qt::CaseInsensitive)) {
                         clientErrorMentioned = true;
                         break;
@@ -2112,10 +2190,17 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
                 clientDeployStatus == QStringLiteral("ok") &&
                 !clientSwapSpawned &&
                 clientErrorMentioned;
+            const bool clientProtected =
+                clientDeployStatus == QStringLiteral("cancelled") ||
+                clientDeployStatus == QStringLiteral("cancelling") ||
+                clientDeployStatus == QStringLiteral("warn") ||
+                clientDeployStatus == QStringLiteral("updated") ||
+                clientDeployStatus == QStringLiteral("up_to_date");
             const bool clientHadActivity = m_UpdateRequestedClient ||
                                            !clientDeployStatus.isEmpty() ||
                                            !clientErr.isEmpty();
             if (clientHadActivity &&
+                !clientProtected &&
                 (clientInProgress || clientErrorMentioned || clientBuiltButFailed)) {
                 m_ClientStatus.insert(QStringLiteral("deployStatus"), QStringLiteral("failed"));
                 if (m_ClientStatus.value(QStringLiteral("deployMessage")).toString() == tr("Queued...")) {
@@ -2176,69 +2261,155 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
     bool emitRestart = false;
 
     const bool isInfoOnly = (status == QStringLiteral("info") && !obj.contains(QStringLiteral("host_result")));
-    if (!isInfoOnly) {
-        if (target == QStringLiteral("client")) {
-            QVariantMap updatedClient = m_ClientStatus;
-            if (!status.isEmpty() && status != QStringLiteral("info")) {
-                updatedClient.insert(QStringLiteral("deployStatus"), status);
+    auto isTerminalForCancelling = [](const QString& s, int p, bool isClient) {
+        if (s == QStringLiteral("cancelled") ||
+            s == QStringLiteral("updated") ||
+            s == QStringLiteral("up_to_date") ||
+            s == QStringLiteral("failed") ||
+            s == QStringLiteral("rolled_back") ||
+            s == QStringLiteral("error") ||
+            s == QStringLiteral("restarting_client")) {
+            return true;
+        }
+        if (s == QStringLiteral("ok")) {
+            return !isClient || p >= 100;
+        }
+        return false;
+    };
+    auto isAlreadyTerminalState = [](const QString& s, int curPct, bool isClient) {
+        if (s == QStringLiteral("cancelled") ||
+            s == QStringLiteral("updated") ||
+            s == QStringLiteral("up_to_date") ||
+            s == QStringLiteral("failed") ||
+            s == QStringLiteral("rolled_back") ||
+            s == QStringLiteral("error") ||
+            s == QStringLiteral("restarting_client")) {
+            return true;
+        }
+        if (s == QStringLiteral("ok")) {
+            return !isClient || curPct >= 100;
+        }
+        return false;
+    };
+
+    if (phase == QStringLiteral("build-host") || target == QStringLiteral("build-host")) {
+        for (int i = 0; i < m_Hosts.size(); ++i) {
+            const QVariantMap prevItem = m_Hosts.at(i).toMap();
+            const QString ds = prevItem.value(QStringLiteral("deployStatus")).toString();
+            if (ds != QStringLiteral("pending") && ds != QStringLiteral("running")) {
+                continue;
             }
-            updatedClient.insert(QStringLiteral("deployProgress"), pct);
-            if (!message.isEmpty()) {
-                updatedClient.insert(QStringLiteral("deployMessage"), message);
-            }
-            if (status == QStringLiteral("restarting_client")) {
-                if (!m_TargetClientCommit.isEmpty()) {
-                    updatedClient.insert(QStringLiteral("currentCommit"), m_TargetClientCommit);
-                    updatedClient.insert(QStringLiteral("currentCommitShort"), shortCommit(m_TargetClientCommit));
+            QVariantMap item = prevItem;
+            const int prevPct = item.value(QStringLiteral("deployProgress")).toInt(0);
+            item.insert(QStringLiteral("deployProgress"), qMax(prevPct, qMin(pct, 55)));
+            if (!isInfoOnly) {
+                if (status == QStringLiteral("running") || status == QStringLiteral("ok")) {
+                    item.insert(QStringLiteral("deployStatus"), QStringLiteral("running"));
+                } else if (status == QStringLiteral("cancelled")) {
+                    item.insert(QStringLiteral("deployStatus"), QStringLiteral("cancelled"));
+                    item.insert(QStringLiteral("deployProgress"), 100);
                 }
-                updatedClient.insert(QStringLiteral("updateAvailable"), false);
-                if (!m_RestartEmitted) {
-                    m_RestartEmitted = true;
-                    emitRestart = true;
-                }
-            }
-            if (updatedClient != m_ClientStatus) {
-                m_ClientStatus = updatedClient;
-                clientModified = true;
-            }
-        } else if (!target.isEmpty() &&
-                   target != QStringLiteral("fleet") &&
-                   phase != QStringLiteral("build-host")) {
-            const int idx = findHostIndexByKey(target);
-            if (idx >= 0) {
-                const QVariantMap prevItem = m_Hosts.at(idx).toMap();
-                QVariantMap item = prevItem;
-                if (!status.isEmpty() && status != QStringLiteral("info")) {
-                    item.insert(QStringLiteral("deployStatus"), status);
-                }
-                item.insert(QStringLiteral("deployProgress"), pct);
                 if (!message.isEmpty()) {
                     item.insert(QStringLiteral("deployMessage"), message);
                 }
-                if (obj.contains(QStringLiteral("host_result")) && obj.value(QStringLiteral("host_result")).isObject()) {
-                    const QJsonObject hr = obj.value(QStringLiteral("host_result")).toObject();
-                    const QString hrStatus = readJsonString(hr, "status");
-                    if (!hrStatus.isEmpty() && hrStatus != QStringLiteral("info")) {
-                        item.insert(QStringLiteral("deployStatus"), hrStatus);
-                    }
-                    const QString newCommit = readJsonString(hr, "new_commit").trimmed().toLower();
-                    if (isSafeCommitHex(newCommit) &&
-                        (hrStatus == QStringLiteral("updated") || hrStatus == QStringLiteral("up_to_date"))) {
-                        item.insert(QStringLiteral("currentCommit"), newCommit);
-                        item.insert(QStringLiteral("currentCommitShort"), shortCommit(newCommit));
-                        item.insert(QStringLiteral("deployedCommit"), newCommit);
-                        item.insert(QStringLiteral("updateAvailable"), false);
-                    }
-                    const QString hrErr = readJsonString(hr, "error");
-                    if (!hrErr.isEmpty()) {
-                        item.insert(QStringLiteral("error"), hrErr);
-                    }
-                    item.insert(QStringLiteral("pqTlsOk"), hr.value(QStringLiteral("pq_tls_verified")).toBool());
+            }
+            if (item != prevItem) {
+                m_Hosts[i] = item;
+                hostsModified = true;
+            }
+        }
+    } else if (target == QStringLiteral("client")) {
+        QVariantMap updatedClient = m_ClientStatus;
+        const QString prevDs = updatedClient.value(QStringLiteral("deployStatus")).toString();
+        const int prevPct = updatedClient.value(QStringLiteral("deployProgress")).toInt(0);
+        const bool alreadyTerminal = isAlreadyTerminalState(prevDs, prevPct, true);
+        if (!alreadyTerminal) {
+            if (!isInfoOnly || prevDs == QStringLiteral("pending") || prevDs == QStringLiteral("running")) {
+                updatedClient.insert(QStringLiteral("deployProgress"), qMax(prevPct, pct));
+            }
+            if (!isInfoOnly) {
+                const bool canUpdateFromCancelling =
+                    (prevDs != QStringLiteral("cancelling")) || isTerminalForCancelling(status, pct, true);
+                if (!status.isEmpty() && status != QStringLiteral("info") && canUpdateFromCancelling) {
+                    updatedClient.insert(QStringLiteral("deployStatus"), status);
                 }
-                if (item != prevItem) {
-                    m_Hosts[idx] = item;
-                    hostsModified = true;
+                if (!message.isEmpty() && canUpdateFromCancelling) {
+                    updatedClient.insert(QStringLiteral("deployMessage"), message);
                 }
+                if (status == QStringLiteral("restarting_client")) {
+                    if (!m_TargetClientCommit.isEmpty()) {
+                        updatedClient.insert(QStringLiteral("currentCommit"), m_TargetClientCommit);
+                        updatedClient.insert(QStringLiteral("currentCommitShort"), shortCommit(m_TargetClientCommit));
+                    }
+                    if (!m_TargetClientVersion.isEmpty()) {
+                        updatedClient.insert(QStringLiteral("currentVersion"), m_TargetClientVersion);
+                    }
+                    updatedClient.insert(QStringLiteral("updateAvailable"), false);
+                    if (!m_RestartEmitted) {
+                        m_RestartEmitted = true;
+                        emitRestart = true;
+                    }
+                }
+            }
+        }
+        if (updatedClient != m_ClientStatus) {
+            m_ClientStatus = updatedClient;
+            clientModified = true;
+        }
+    } else if (!target.isEmpty() && target != QStringLiteral("fleet")) {
+        const int idx = findHostIndexByKey(target);
+        if (idx >= 0) {
+            const QVariantMap prevItem = m_Hosts.at(idx).toMap();
+            QVariantMap item = prevItem;
+            const QString prevDs = prevItem.value(QStringLiteral("deployStatus")).toString();
+            const int prevPct = prevItem.value(QStringLiteral("deployProgress")).toInt(0);
+            const bool alreadyTerminal = isAlreadyTerminalState(prevDs, prevPct, false);
+            if (!alreadyTerminal) {
+                if (!isInfoOnly || prevDs == QStringLiteral("pending") || prevDs == QStringLiteral("running")) {
+                    item.insert(QStringLiteral("deployProgress"), qMax(prevPct, pct));
+                }
+                if (!isInfoOnly) {
+                    const bool canUpdateFromCancelling =
+                        (prevDs != QStringLiteral("cancelling")) || isTerminalForCancelling(status, pct, false);
+                    if (!status.isEmpty() && status != QStringLiteral("info") && canUpdateFromCancelling) {
+                        item.insert(QStringLiteral("deployStatus"), status);
+                    }
+                    if (!message.isEmpty() && canUpdateFromCancelling) {
+                        item.insert(QStringLiteral("deployMessage"), message);
+                    }
+                    if (obj.contains(QStringLiteral("host_result")) && obj.value(QStringLiteral("host_result")).isObject()) {
+                        const QJsonObject hr = obj.value(QStringLiteral("host_result")).toObject();
+                        const QString hrStatus = readJsonString(hr, "status");
+                        if (!hrStatus.isEmpty() && hrStatus != QStringLiteral("info") &&
+                            (prevDs != QStringLiteral("cancelling") || isTerminalForCancelling(hrStatus, pct, false))) {
+                            item.insert(QStringLiteral("deployStatus"), hrStatus);
+                        }
+                        const QString newCommit = readJsonString(hr, "new_commit").trimmed().toLower();
+                        if (hrStatus == QStringLiteral("updated") || hrStatus == QStringLiteral("up_to_date")) {
+                            if (isSafeCommitHex(newCommit)) {
+                                item.insert(QStringLiteral("currentCommit"), newCommit);
+                                item.insert(QStringLiteral("currentCommitShort"), shortCommit(newCommit));
+                                item.insert(QStringLiteral("deployedCommit"), newCommit);
+                                item.insert(QStringLiteral("updateAvailable"), false);
+                            }
+                            const QString newVer = readJsonString(hr, "new_version").trimmed();
+                            if (isSafeVersionToken(newVer)) {
+                                item.insert(QStringLiteral("currentVersion"), newVer);
+                            } else if (!m_TargetSunshineVersion.isEmpty()) {
+                                item.insert(QStringLiteral("currentVersion"), m_TargetSunshineVersion);
+                            }
+                        }
+                        const QString hrErr = readJsonString(hr, "error");
+                        if (!hrErr.isEmpty()) {
+                            item.insert(QStringLiteral("error"), hrErr);
+                        }
+                        item.insert(QStringLiteral("pqTlsOk"), hr.value(QStringLiteral("pq_tls_verified")).toBool());
+                    }
+                }
+            }
+            if (item != prevItem) {
+                m_Hosts[idx] = item;
+                hostsModified = true;
             }
         }
     }
@@ -2471,6 +2642,89 @@ void UpdateManager::onSaveHostFinished(int exitCode, QProcess::ExitStatus exitSt
     checkForUpdates();
 }
 
+void UpdateManager::cleanupCancelControlDir()
+{
+    m_CancelFilePath.clear();
+    m_CancelTempDir.reset();
+}
+
+bool UpdateManager::cancelTarget(const QString& targetKey)
+{
+    if (!m_Updating || m_Cancelling || m_CancelFilePath.isEmpty()) {
+        return false;
+    }
+    const QString key = targetKey.trimmed();
+    if (key.isEmpty() || key.size() > 128) {
+        return false;
+    }
+    for (const QChar ch : key) {
+        if (ch.unicode() < 0x20 || ch.unicode() == 0x7f) {
+            return false;
+        }
+    }
+
+    int hostIdx = -1;
+    const bool isClient = (key == QLatin1String("client"));
+    if (isClient) {
+        const QString ds = m_ClientStatus.value(QStringLiteral("deployStatus")).toString();
+        if (ds != QStringLiteral("pending") && ds != QStringLiteral("running")) {
+            return false;
+        }
+    } else {
+        hostIdx = findHostIndexByKey(key);
+        if (hostIdx < 0) {
+            return false;
+        }
+        const QString ds = m_Hosts.at(hostIdx).toMap().value(QStringLiteral("deployStatus")).toString();
+        if (ds != QStringLiteral("pending") && ds != QStringLiteral("running")) {
+            return false;
+        }
+    }
+
+    if (QFileInfo(m_CancelFilePath).isSymLink()) {
+        return false;
+    }
+    const QByteArray payload = QJsonDocument(QJsonObject{{QStringLiteral("target"), key}}).toJson(QJsonDocument::Compact) + '\n';
+#ifdef Q_OS_UNIX
+    const QByteArray nativePath = QFile::encodeName(m_CancelFilePath);
+    const int fd = ::open(nativePath.constData(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    QFile f;
+    if (!f.open(fd, QIODevice::WriteOnly | QIODevice::Append, QFileDevice::AutoCloseHandle)) {
+        ::close(fd);
+        return false;
+    }
+#else
+    QFile f(m_CancelFilePath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Append)) {
+        return false;
+    }
+    QFile::setPermissions(m_CancelFilePath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+#endif
+    if (f.write(payload) != payload.size() || !f.flush()) {
+        f.close();
+        return false;
+    }
+    f.close();
+
+    if (isClient) {
+        m_ClientStatus.insert(QStringLiteral("deployStatus"), QStringLiteral("cancelling"));
+        m_ClientStatus.insert(QStringLiteral("deployMessage"), tr("Cancelling..."));
+        emit clientStatusChanged();
+    } else {
+        QVariantMap item = m_Hosts.at(hostIdx).toMap();
+        item.insert(QStringLiteral("deployStatus"), QStringLiteral("cancelling"));
+        item.insert(QStringLiteral("deployMessage"), tr("Cancelling..."));
+        m_Hosts[hostIdx] = item;
+        emit hostsChanged();
+    }
+    appendLogLine(tr("Requested cancellation for %1").arg(key));
+    emit stateChanged();
+    return true;
+}
+
 void UpdateManager::cancelUpdate()
 {
     if (!m_Updating || m_Cancelling) {
@@ -2537,11 +2791,13 @@ void UpdateManager::cancelAndWaitForShutdown()
     }
     stopProcessSafely(m_StatusProcess);
     stopProcessSafely(m_SaveHostProcess);
+    cleanupCancelControlDir();
 }
 
 void UpdateManager::clearLogs()
 {
     m_LogLines.clear();
+    ++m_LogSequence;
     emit logLinesChanged();
 }
 
@@ -2552,5 +2808,6 @@ void UpdateManager::appendLogLine(const QString& line)
     while (m_LogLines.size() > kMaxLogLines) {
         m_LogLines.removeFirst();
     }
+    ++m_LogSequence;
     emit logLinesChanged();
 }

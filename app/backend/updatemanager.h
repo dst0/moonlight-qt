@@ -9,7 +9,10 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <memory>
+
 class ComputerManager;
+class QTemporaryDir;
 class QTimer;
 
 /**
@@ -35,11 +38,13 @@ class UpdateManager : public QObject
     Q_PROPERTY(QString targetSunshineSubject READ targetSunshineSubject NOTIFY stateChanged)
     Q_PROPERTY(QString targetClientCommit READ targetClientCommit NOTIFY stateChanged)
     Q_PROPERTY(QString targetClientCommitShort READ targetClientCommitShort NOTIFY stateChanged)
+    Q_PROPERTY(QString targetClientVersion READ targetClientVersion NOTIFY stateChanged)
     Q_PROPERTY(QVariantList hosts READ hosts NOTIFY hostsChanged)
     Q_PROPERTY(QVariantMap clientStatus READ clientStatus NOTIFY clientStatusChanged)
     Q_PROPERTY(int overallProgress READ overallProgress NOTIFY progressChanged)
     Q_PROPERTY(QString currentStage READ currentStage NOTIFY progressChanged)
     Q_PROPERTY(QStringList logLines READ logLines NOTIFY logLinesChanged)
+    Q_PROPERTY(int logSequence READ logSequence NOTIFY logLinesChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
     Q_PROPERTY(bool hasRunningStream READ hasRunningStream NOTIFY stateChanged)
     Q_PROPERTY(int outdatedHostCount READ outdatedHostCount NOTIFY stateChanged)
@@ -66,11 +71,13 @@ public:
     QString targetSunshineSubject() const { return m_TargetSunshineSubject; }
     QString targetClientCommit() const { return m_TargetClientCommit; }
     QString targetClientCommitShort() const { return m_TargetClientCommitShort; }
+    QString targetClientVersion() const { return m_TargetClientVersion; }
     QVariantList hosts() const { return m_Hosts; }
     QVariantMap clientStatus() const { return m_ClientStatus; }
     int overallProgress() const { return m_OverallProgress; }
     QString currentStage() const { return m_CurrentStage; }
     QStringList logLines() const { return m_LogLines; }
+    int logSequence() const { return m_LogSequence; }
     QString lastError() const { return m_LastError; }
     bool hasRunningStream() const;
     int outdatedHostCount() const;
@@ -86,6 +93,7 @@ public:
                                        const QString& hostIp,
                                        const QString& sshTarget);
     Q_INVOKABLE void cancelUpdate();
+    Q_INVOKABLE bool cancelTarget(const QString& targetKey);
     Q_INVOKABLE void cancelAndWaitForShutdown();
     Q_INVOKABLE void clearLogs();
 
@@ -151,6 +159,7 @@ private:
     void refreshKnownHostsFromComputerManager(bool preserveAuthoritativeCommits = false,
                                               bool emitSignals = true);
     void appendLogLine(const QString& line);
+    void cleanupCancelControlDir();
     int findHostIndexByKey(const QString& key) const;
     void finalizeInProgressTargets(bool cancelled);
     static QString hostPrimaryKey(const QVariantMap& host);
@@ -176,6 +185,9 @@ private:
     QString m_TargetSunshineSubject;
     QString m_TargetClientCommit;
     QString m_TargetClientCommitShort;
+    QString m_TargetClientVersion;
+    std::unique_ptr<QTemporaryDir> m_CancelTempDir;
+    QString m_CancelFilePath;
 
     QVariantList m_Hosts;
     QVariantMap m_ClientStatus;
@@ -194,6 +206,7 @@ private:
     QString m_PendingSaveSshTarget;
 
     int m_OverallProgress = 0;
+    int m_LogSequence = 0;
     int m_ActiveStreamOverride = -1;
     bool m_Checking = false;
     bool m_Updating = false;

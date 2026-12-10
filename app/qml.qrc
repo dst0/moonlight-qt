@@ -22,6 +22,7 @@
         <file>gui/InlineNoticeBanner.qml</file>
         <file>gui/CenteredGridView.qml</file>
         <file>gui/CliPair.qml</file>
+        <file>gui/CircularProgressRing.qml</file>
         <file>gui/FleetUpdateDialog.qml</file>
         <file>gui/ShortcutConflictsDialog.qml</file>
     </qresource>

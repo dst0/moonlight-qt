@@ -18,6 +18,7 @@ NavigableDialog {
     readonly property color accentColor: isDarkTheme ? "#58a6ff" : "#0969da"
     readonly property color dangerColor: isDarkTheme ? "#f85149" : "#cf222e"
     readonly property color warnColor: isDarkTheme ? "#d29922" : "#9a6700"
+    readonly property color progressTrackColor: isDarkTheme ? "#3b424d" : "#d0d7de"
 
     readonly property int overlayAvailW: (Overlay.overlay && Overlay.overlay.width > 0)
                                          ? Overlay.overlay.width
@@ -56,10 +57,15 @@ NavigableDialog {
     Component.onCompleted: {
         UpdateManager.updatingChanged.connect(dialog.handleUpdatingChanged)
         UpdateManager.saveHostCompleted.connect(dialog.handleSaveHostCompleted)
+        UpdateManager.logLinesChanged.connect(logContainer.syncLogText)
+        if (dialog.showLogs) {
+            logContainer.syncLogText()
+        }
     }
     Component.onDestruction: {
         UpdateManager.updatingChanged.disconnect(dialog.handleUpdatingChanged)
         UpdateManager.saveHostCompleted.disconnect(dialog.handleSaveHostCompleted)
+        UpdateManager.logLinesChanged.disconnect(logContainer.syncLogText)
     }
 
     function selectedHostKeysList() {
@@ -101,10 +107,25 @@ NavigableDialog {
         return hostObj.name || ""
     }
 
+    function formatVersionWithCommit(version, commitShort, fallbackText) {
+        var v = (version || "").trim()
+        var c = (commitShort || "").trim()
+        if (v.length > 0 && c.length > 0) return v + " (" + c + ")"
+        if (v.length > 0) return v
+        if (c.length > 0) return c
+        return fallbackText
+    }
+
+    function progressRingFillColor(status) {
+        if (status === "failed" || status === "rolled_back" || status === "error") return dialog.dangerColor
+        if (status === "cancelled" || status === "cancelling") return dialog.warnColor
+        return dialog.successColor
+    }
+
     function deployStatusColor(status) {
         if (status === "updated" || status === "up_to_date" || status === "ok") return dialog.successColor
         if (status === "failed" || status === "rolled_back" || status === "error") return dialog.dangerColor
-        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled") return dialog.warnColor
+        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled" || status === "cancelling") return dialog.warnColor
         return dialog.accentColor
     }
 
@@ -115,7 +136,7 @@ NavigableDialog {
         if (status === "failed" || status === "rolled_back" || status === "error") {
             return isDarkTheme ? "#351b1e" : "#ffebe9"
         }
-        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled") {
+        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled" || status === "cancelling") {
             return isDarkTheme ? "#2d2515" : "#fff8c5"
         }
         return isDarkTheme ? "#1b2c44" : "#ddf4ff"
@@ -128,7 +149,7 @@ NavigableDialog {
         if (status === "failed" || status === "rolled_back" || status === "error") {
             return isDarkTheme ? "#8e2d2d" : "#ff8182"
         }
-        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled") {
+        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled" || status === "cancelling") {
             return isDarkTheme ? "#6e5117" : "#d4a72c"
         }
         return isDarkTheme ? "#2f5785" : "#80ccff"
@@ -153,7 +174,7 @@ NavigableDialog {
             UpdateManager.checkForUpdates()
         }
         Qt.callLater(function() {
-            if (!dialog.opened) {
+            if (!dialog || !dialog.opened) {
                 return
             }
             if (updateAllBtn.enabled) {
@@ -172,7 +193,15 @@ NavigableDialog {
     onShowLogsChanged: {
         if (showLogs) {
             logContainer.autoScrollLogs = true
+            logContainer.syncLogText()
             Qt.callLater(logContainer.scrollLogsToBottom)
+        } else {
+            logContainer.programmaticScroll = true
+            logTextArea.text = ""
+            logContainer.renderedLogCount = 0
+            logContainer.renderedLogSeq = 0
+            logContainer.lastRenderedFirstLine = ""
+            logContainer.programmaticScroll = false
         }
     }
 
@@ -201,8 +230,12 @@ NavigableDialog {
                     Layout.fillWidth: true
                 }
                 Label {
-                    visible: UpdateManager.targetSunshineCommitShort.length > 0
-                    text: qsTr("Target origin/main: %1").arg(UpdateManager.targetSunshineCommitShort)
+                    objectName: "headerTargetLabel"
+                    visible: UpdateManager.targetSunshineVersion.length > 0 || UpdateManager.targetSunshineCommitShort.length > 0
+                    text: qsTr("Target origin/main: %1").arg(dialog.formatVersionWithCommit(
+                              UpdateManager.targetSunshineVersion,
+                              UpdateManager.targetSunshineCommitShort,
+                              ""))
                     textFormat: Text.PlainText
                     font.pixelSize: 12
                     font.family: dialog.monoFontFamily
@@ -392,6 +425,43 @@ NavigableDialog {
                                     Layout.fillWidth: true
                                 }
 
+                                ToolButton {
+                                    id: hostCancelBtn
+                                    objectName: "hostCancelBtn"
+                                    visible: UpdateManager.updating &&
+                                             (hostCard.hostDeployStatus === "pending" ||
+                                              hostCard.hostDeployStatus === "running" ||
+                                              hostCard.hostDeployStatus === "cancelling")
+                                    enabled: !UpdateManager.cancelling && hostCard.hostDeployStatus !== "cancelling"
+                                    text: hostCard.hostDeployStatus === "cancelling" ? qsTr("Cancelling...") : qsTr("Cancel")
+                                    font.pixelSize: 11
+                                    implicitHeight: 22
+                                    topPadding: 1
+                                    bottomPadding: 1
+                                    leftPadding: 6
+                                    rightPadding: 6
+                                    Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                                    contentItem: Label {
+                                        text: hostCancelBtn.text
+                                        textFormat: Text.PlainText
+                                        font: hostCancelBtn.font
+                                        color: hostCancelBtn.enabled ? dialog.dangerColor : dialog.textMuted
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    onClicked: UpdateManager.cancelTarget(hostCard.hostKey)
+                                }
+
+                                CircularProgressRing {
+                                    id: hostProgressRing
+                                    objectName: "hostProgressRing"
+                                    visible: hostCard.hostDeployStatus.length > 0 && hostCard.hostDeployStatus !== "info"
+                                    progress: modelData.deployProgress !== undefined ? modelData.deployProgress : 0
+                                    trackColor: dialog.progressTrackColor
+                                    fillColor: dialog.progressRingFillColor(hostCard.hostDeployStatus)
+                                    Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                                }
+
                                 Rectangle {
                                     visible: hostCard.hostDeployStatus.length > 0 && hostCard.hostDeployStatus !== "info"
                                     radius: 4
@@ -420,13 +490,16 @@ NavigableDialog {
                                 spacing: 8
 
                                 Label {
+                                    objectName: "hostVersionLabel"
                                     text: qsTr("Current: %1 -> Target: %2")
-                                          .arg((modelData.currentCommitShort && modelData.currentCommitShort.length > 0) ? modelData.currentCommitShort : qsTr("unknown"))
-                                          .arg((modelData.targetCommitShort && modelData.targetCommitShort.length > 0)
-                                               ? modelData.targetCommitShort
-                                               : (UpdateManager.targetSunshineCommitShort
-                                                  ? UpdateManager.targetSunshineCommitShort
-                                                  : (UpdateManager.checking ? qsTr("checking") : qsTr("unknown"))))
+                                          .arg(dialog.formatVersionWithCommit(
+                                                   modelData.currentVersion,
+                                                   modelData.currentCommitShort,
+                                                   qsTr("unknown")))
+                                          .arg(dialog.formatVersionWithCommit(
+                                                   modelData.targetVersion || UpdateManager.targetSunshineVersion,
+                                                   modelData.targetCommitShort || UpdateManager.targetSunshineCommitShort,
+                                                   UpdateManager.checking ? qsTr("checking") : qsTr("unknown")))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 12
                                     font.family: dialog.monoFontFamily
@@ -704,6 +777,43 @@ NavigableDialog {
                                 Layout.fillWidth: true
                             }
 
+                            ToolButton {
+                                id: clientCancelBtn
+                                objectName: "clientCancelBtn"
+                                visible: UpdateManager.updating &&
+                                         (clientCard.clientDeployStatus === "pending" ||
+                                          clientCard.clientDeployStatus === "running" ||
+                                          clientCard.clientDeployStatus === "cancelling")
+                                enabled: !UpdateManager.cancelling && clientCard.clientDeployStatus !== "cancelling"
+                                text: clientCard.clientDeployStatus === "cancelling" ? qsTr("Cancelling...") : qsTr("Cancel")
+                                font.pixelSize: 11
+                                implicitHeight: 22
+                                topPadding: 1
+                                bottomPadding: 1
+                                leftPadding: 6
+                                rightPadding: 6
+                                Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                                contentItem: Label {
+                                    text: clientCancelBtn.text
+                                    textFormat: Text.PlainText
+                                    font: clientCancelBtn.font
+                                    color: clientCancelBtn.enabled ? dialog.dangerColor : dialog.textMuted
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                                onClicked: UpdateManager.cancelTarget("client")
+                            }
+
+                            CircularProgressRing {
+                                id: clientProgressRing
+                                objectName: "clientProgressRing"
+                                visible: clientCard.clientDeployStatus.length > 0 && clientCard.clientDeployStatus !== "info"
+                                progress: UpdateManager.clientStatus.deployProgress !== undefined ? UpdateManager.clientStatus.deployProgress : 0
+                                trackColor: dialog.progressTrackColor
+                                fillColor: dialog.progressRingFillColor(clientCard.clientDeployStatus)
+                                Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
+                            }
+
                             Rectangle {
                                 visible: clientCard.clientDeployStatus.length > 0 && clientCard.clientDeployStatus !== "info"
                                 radius: 4
@@ -732,14 +842,16 @@ NavigableDialog {
                             spacing: 8
 
                             Label {
+                                objectName: "clientVersionLabel"
                                 text: qsTr("Current: %1 -> Target: %2")
-                                      .arg((UpdateManager.clientStatus.currentCommitShort && UpdateManager.clientStatus.currentCommitShort.length > 0)
-                                           ? UpdateManager.clientStatus.currentCommitShort : qsTr("unknown"))
-                                      .arg((UpdateManager.clientStatus.targetCommitShort && UpdateManager.clientStatus.targetCommitShort.length > 0)
-                                           ? UpdateManager.clientStatus.targetCommitShort
-                                           : (UpdateManager.targetClientCommitShort
-                                              ? UpdateManager.targetClientCommitShort
-                                              : (UpdateManager.checking ? qsTr("checking") : qsTr("unknown"))))
+                                      .arg(dialog.formatVersionWithCommit(
+                                               UpdateManager.clientStatus.currentVersion,
+                                               UpdateManager.clientStatus.currentCommitShort,
+                                               qsTr("unknown")))
+                                      .arg(dialog.formatVersionWithCommit(
+                                               UpdateManager.clientStatus.targetVersion || UpdateManager.targetClientVersion,
+                                               UpdateManager.clientStatus.targetCommitShort || UpdateManager.targetClientCommitShort,
+                                               UpdateManager.checking ? qsTr("checking") : qsTr("unknown")))
                                 textFormat: Text.PlainText
                                 font.pixelSize: 12
                                 font.family: dialog.monoFontFamily
@@ -895,6 +1007,7 @@ NavigableDialog {
 
             Rectangle {
                 id: logContainer
+                objectName: "fleetLogContainer"
                 Layout.fillWidth: true
                 Layout.topMargin: 4
                 Layout.preferredHeight: dialog.showLogs
@@ -911,6 +1024,9 @@ NavigableDialog {
                 property bool autoScrollLogs: true
                 property bool programmaticScroll: false
                 property real lastLogContentY: 0
+                property int renderedLogCount: 0
+                property int renderedLogSeq: 0
+                property string lastRenderedFirstLine: ""
 
                 readonly property var logFlickable: logScrollView.contentItem
                 readonly property real logContentY: (logFlickable && logFlickable.contentY !== undefined)
@@ -918,25 +1034,95 @@ NavigableDialog {
                 readonly property real logContentH: (logFlickable && logFlickable.contentHeight !== undefined)
                                                     ? logFlickable.contentHeight : 0
 
+                function maxLogY() {
+                    if (!logFlickable) {
+                        return 0
+                    }
+                    return Math.max(0, Math.max(logFlickable.contentHeight, logTextArea.implicitHeight) - logFlickable.height)
+                }
+
                 function scrollLogsToBottom() {
                     if (!dialog.showLogs || !logFlickable || logFlickable.contentHeight === undefined) {
                         return
                     }
-                    var maxY = Math.max(0, Math.max(logFlickable.contentHeight, logTextArea.implicitHeight) - logFlickable.height)
+                    var maxY = maxLogY()
                     programmaticScroll = true
-                    if (logTextArea.selectedText.length === 0) {
-                        logTextArea.cursorPosition = logTextArea.length
-                    }
                     logFlickable.contentY = maxY
                     lastLogContentY = maxY
                     programmaticScroll = false
                 }
 
-                onLogContentHChanged: {
+                function syncLogText() {
                     if (!dialog.showLogs) {
                         return
                     }
-                    if (logFlickable && logContentH <= logFlickable.height + 1) {
+                    var lines = UpdateManager.logLines || []
+                    var seq = UpdateManager.logSequence
+                    var keepBottom = autoScrollLogs
+                    var savedY = logFlickable ? logFlickable.contentY : 0
+                    programmaticScroll = true
+
+                    if (lines.length < 300 &&
+                            renderedLogCount > 0 &&
+                            lines.length > renderedLogCount &&
+                            (seq - renderedLogSeq) === (lines.length - renderedLogCount) &&
+                            lines[0] === lastRenderedFirstLine) {
+                        var delta = lines.slice(renderedLogCount).join("\n")
+                        if (logTextArea.text.length > 0 && delta.length > 0) {
+                            logTextArea.append(delta)
+                        } else if (delta.length > 0) {
+                            logTextArea.text = lines.join("\n")
+                        }
+                        renderedLogCount = lines.length
+                        renderedLogSeq = seq
+                    } else {
+                        var hadSelection = logTextArea.selectedText.length > 0
+                        var selStart = logTextArea.selectionStart
+                        var selEnd = logTextArea.selectionEnd
+                        var nextText = lines.join("\n")
+                        if (logTextArea.text !== nextText) {
+                            logTextArea.text = nextText
+                        }
+                        if (hadSelection) {
+                            var maxPos = logTextArea.length
+                            logTextArea.select(Math.min(selStart, maxPos), Math.min(selEnd, maxPos))
+                        }
+                        renderedLogCount = lines.length
+                        renderedLogSeq = seq
+                        lastRenderedFirstLine = lines.length > 0 ? lines[0] : ""
+                    }
+
+                    if (keepBottom) {
+                        var targetY = maxLogY()
+                        if (logFlickable) {
+                            logFlickable.contentY = targetY
+                            lastLogContentY = targetY
+                        }
+                        Qt.callLater(scrollLogsToBottom)
+                    } else {
+                        var clampedY = Math.min(savedY, maxLogY())
+                        if (logFlickable) {
+                            logFlickable.contentY = clampedY
+                            lastLogContentY = clampedY
+                        }
+                        Qt.callLater(function() {
+                            if (!logContainer.autoScrollLogs && logContainer.logFlickable && dialog.showLogs) {
+                                logContainer.programmaticScroll = true
+                                var restored = Math.min(savedY, logContainer.maxLogY())
+                                logContainer.logFlickable.contentY = restored
+                                logContainer.lastLogContentY = restored
+                                logContainer.programmaticScroll = false
+                            }
+                        })
+                    }
+                    programmaticScroll = false
+                }
+
+                onLogContentHChanged: {
+                    if (!dialog.showLogs || !logFlickable) {
+                        return
+                    }
+                    if (Math.max(logContentH, logTextArea.implicitHeight) <= logFlickable.height + 1) {
                         autoScrollLogs = true
                     }
                     if (autoScrollLogs) {
@@ -948,10 +1134,10 @@ NavigableDialog {
                     if (!dialog.showLogs || !logFlickable || programmaticScroll) {
                         return
                     }
-                    var maxY = Math.max(0, logContentH - logFlickable.height)
+                    var maxY = maxLogY()
                     if (maxY <= 1 || logContentY >= maxY - 12) {
                         autoScrollLogs = true
-                    } else if (logContentY < lastLogContentY - 1 || logFlickable.moving || logFlickable.dragging) {
+                    } else {
                         autoScrollLogs = false
                     }
                     lastLogContentY = logContentY
@@ -959,6 +1145,7 @@ NavigableDialog {
 
                 ScrollView {
                     id: logScrollView
+                    objectName: "fleetLogScrollView"
                     anchors.fill: parent
                     anchors.margins: 1
                     clip: true
@@ -968,6 +1155,7 @@ NavigableDialog {
 
                     TextArea {
                         id: logTextArea
+                        objectName: "fleetLogTextArea"
                         width: logScrollView.availableWidth
                         readOnly: true
                         selectByMouse: true
@@ -981,18 +1169,6 @@ NavigableDialog {
                         leftPadding: 10
                         rightPadding: 18
                         background: null
-                        text: dialog.showLogs ? UpdateManager.logLines.join("\n") : ""
-
-                        onTextChanged: {
-                            if (dialog.showLogs && logContainer.autoScrollLogs) {
-                                if (selectedText.length === 0) {
-                                    logContainer.programmaticScroll = true
-                                    cursorPosition = length
-                                    logContainer.programmaticScroll = false
-                                }
-                                Qt.callLater(logContainer.scrollLogsToBottom)
-                            }
-                        }
 
                         onImplicitHeightChanged: {
                             if (dialog.showLogs && logContainer.autoScrollLogs) {
@@ -1048,7 +1224,7 @@ NavigableDialog {
             id: cancelOrCloseBtn
             text: UpdateManager.cancelling
                   ? qsTr("Cancelling...")
-                  : (UpdateManager.updating ? qsTr("Cancel") : qsTr("Close"))
+                  : (UpdateManager.updating ? qsTr("Cancel All") : qsTr("Close"))
             enabled: !UpdateManager.cancelling
             flat: false
             implicitHeight: 34

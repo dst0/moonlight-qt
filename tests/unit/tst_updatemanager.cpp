@@ -8,8 +8,10 @@
 #include <QJsonObject>
 #include <QQmlComponent>
 #include <QQmlEngine>
+#include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSet>
 #include <QSGRendererInterface>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -66,6 +68,100 @@ public:
 signals:
     void computerStateChanged();
 };
+
+UpdateManager& sharedQmlUpdateManager()
+{
+    static UpdateManager s_Mgr;
+    static bool s_Registered = false;
+    if (!s_Registered) {
+        qmlRegisterSingletonInstance("UpdateManager", 1, 0, "UpdateManager", &s_Mgr);
+        s_Registered = true;
+    }
+    return s_Mgr;
+}
+
+std::unique_ptr<QObject> createFleetDialogWindow(QQmlEngine& engine, const QString& guiDir)
+{
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral(
+        "import QtQuick 2.9\n"
+        "import QtQuick.Window 2.2\n"
+        "Window {\n"
+        "    id: window\n"
+        "    width: 960; height: 800; visible: true\n"
+        "    property Item stackView: Item {}\n"
+        "    readonly property QtObject theme: QtObject {\n"
+        "        readonly property bool isDark: false\n"
+        "        readonly property color bgSurface: \"#ffffff\"\n"
+        "        readonly property color warningText: \"#9a6700\"\n"
+        "        readonly property color textSecondary: \"#59636e\"\n"
+        "        readonly property color infoText: \"#0550ae\"\n"
+        "    }\n"
+        "    property alias fleetDialog: dlg\n"
+        "    FleetUpdateDialog { id: dlg }\n"
+        "}\n"),
+        QUrl::fromLocalFile(guiDir + QStringLiteral("/SdsFleetUpdateDialogProbe.qml")));
+    if (component.isError()) {
+        qWarning() << "QML errors:" << component.errorString();
+        return nullptr;
+    }
+    return std::unique_ptr<QObject>(component.create());
+}
+
+QQmlEngine& sharedQmlEngine()
+{
+    static QQmlEngine s_Engine;
+    static bool s_Initialized = false;
+    if (!s_Initialized) {
+        if (QQuickStyle::name() != QLatin1String("Material")) {
+            QQuickStyle::setStyle(QStringLiteral("Material"));
+        }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Software &&
+            QQuickWindow::sceneGraphBackend() != QLatin1String("software")) {
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+        }
+#else
+        if (QQuickWindow::sceneGraphBackend() != QLatin1String("software")) {
+            QQuickWindow::setSceneGraphBackend(QSGRendererInterface::Software);
+        }
+#endif
+        QmlNetworkPolicy::install(s_Engine);
+        s_Initialized = true;
+    }
+    return s_Engine;
+}
+
+void collectNamedObjectsRecursive(QObject* root, const QString& objectName, QList<QObject*>& out, QSet<const QObject*>& seen)
+{
+    if (!root || seen.contains(root)) {
+        return;
+    }
+    seen.insert(root);
+    if (root->objectName() == objectName) {
+        out.append(root);
+    }
+    for (QObject* child : root->children()) {
+        collectNamedObjectsRecursive(child, objectName, out, seen);
+    }
+    if (auto* item = qobject_cast<QQuickItem*>(root)) {
+        const QList<QQuickItem*> visualChildren = item->childItems();
+        for (QQuickItem* childItem : visualChildren) {
+            collectNamedObjectsRecursive(childItem, objectName, out, seen);
+        }
+    }
+    if (QObject* contentObj = root->property("contentItem").value<QObject*>()) {
+        collectNamedObjectsRecursive(contentObj, objectName, out, seen);
+    }
+}
+
+QList<QObject*> findQmlObjects(QObject* root, const QString& objectName)
+{
+    QList<QObject*> out;
+    QSet<const QObject*> seen;
+    collectNamedObjectsRecursive(root, objectName, out, seen);
+    return out;
+}
 
 } // namespace
 
@@ -621,12 +717,16 @@ private slots:
         QCOMPARE(mgr.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("failed"));
         QCOMPARE(mgr.lastError(), QStringLiteral("build failed; swap failed"));
 
-        // restarting_client updates commit and clears updateAvailable
-        QSignalSpy restartSpy(&mgr, &UpdateManager::restartingForClientUpdate);
-        QVERIFY(mgr.processNdjsonLine(
+        // restarting_client updates commit and clears updateAvailable (fresh update run, not post-failed terminal state)
+        UpdateManager mgrRestart;
+        mgrRestart.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        mgrRestart.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(mgrRestart.parseStatusReportJson(statusJson));
+        QSignalSpy restartSpy(&mgrRestart, &UpdateManager::restartingForClientUpdate);
+        QVERIFY(mgrRestart.processNdjsonLine(
             R"({"timestamp_unix":2,"phase":"client-swap","target":"client","status":"restarting_client","progress_pct":98,"message":"Restarting client..."})"));
-        QCOMPARE(mgr.clientStatus().value(QStringLiteral("updateAvailable")).toBool(), false);
-        QCOMPARE(mgr.clientStatus().value(QStringLiteral("currentCommitShort")).toString(), QStringLiteral("cafe1234"));
+        QCOMPARE(mgrRestart.clientStatus().value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(mgrRestart.clientStatus().value(QStringLiteral("currentCommitShort")).toString(), QStringLiteral("cafe1234"));
         QTRY_COMPARE_WITH_TIMEOUT(restartSpy.count(), 1, 2000);
 
         // Already up-to-date client ("ok") must NOT flip to "failed" when only a host fails
@@ -1387,24 +1487,11 @@ private slots:
         const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
         QVERIFY2(QFile::exists(guiDir + QStringLiteral("/FleetUpdateDialog.qml")), qPrintable(guiDir));
 
-        if (QQuickStyle::name() != QLatin1String("Material")) {
-            QQuickStyle::setStyle(QStringLiteral("Material"));
-        }
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Software &&
-            QQuickWindow::sceneGraphBackend() != QLatin1String("software")) {
-            QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
-        }
-#else
-        if (QQuickWindow::sceneGraphBackend() != QLatin1String("software")) {
-            QQuickWindow::setSceneGraphBackend(QSGRendererInterface::Software);
-        }
-#endif
-
-        static UpdateManager s_QmlUpdateMgr;
-        s_QmlUpdateMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
-        s_QmlUpdateMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
-        QVERIFY(s_QmlUpdateMgr.parseStatusReportJson(R"({
+        UpdateManager& qmlMgr = sharedQmlUpdateManager();
+        qmlMgr.clearLogs();
+        qmlMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        qmlMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(qmlMgr.parseStatusReportJson(R"({
             "target_sunshine_commit": "abcdef1234567890abcdef1234567890abcdef12",
             "target_sunshine_short": "abcdef12",
             "hosts": [
@@ -1413,38 +1500,412 @@ private slots:
             ],
             "client": {"current_commit": "04c50f7b", "target_commit": null, "update_available": false}
         })"));
-        qmlRegisterSingletonInstance("UpdateManager", 1, 0, "UpdateManager", &s_QmlUpdateMgr);
 
-        QQmlEngine engine;
-        QmlNetworkPolicy::install(engine);
-        QQmlComponent component(&engine);
-        component.setData(QByteArrayLiteral(
-            "import QtQuick 2.9\n"
-            "import QtQuick.Window 2.2\n"
-            "Window {\n"
-            "    id: window\n"
-            "    width: 960; height: 800; visible: true\n"
-            "    property Item stackView: Item {}\n"
-            "    readonly property QtObject theme: QtObject {\n"
-            "        readonly property bool isDark: false\n"
-            "        readonly property color bgSurface: \"#ffffff\"\n"
-            "        readonly property color warningText: \"#9a6700\"\n"
-            "        readonly property color textSecondary: \"#59636e\"\n"
-            "        readonly property color infoText: \"#0550ae\"\n"
-            "    }\n"
-            "    property alias fleetDialog: dlg\n"
-            "    FleetUpdateDialog { id: dlg }\n"
-            "}\n"),
-            QUrl::fromLocalFile(guiDir + QStringLiteral("/SdsFleetUpdateDialogProbe.qml")));
-
-        std::unique_ptr<QObject> win(component.create());
-        QVERIFY2(win, qPrintable(component.errorString()));
+        std::unique_ptr<QObject> win = createFleetDialogWindow(sharedQmlEngine(), guiDir);
+        QVERIFY(win != nullptr);
         QObject* dlg = win->property("fleetDialog").value<QObject*>();
         QVERIFY(dlg);
         QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
         QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
         QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
         QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
+    }
+
+    void versionFirstFormattingAndUiLabels()
+    {
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
+        UpdateManager& qmlMgr = sharedQmlUpdateManager();
+        qmlMgr.clearLogs();
+        qmlMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        qmlMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(qmlMgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "e305de471234567890abcdef1234567890abcdef",
+            "target_sunshine_short": "e305de47",
+            "target_sunshine_version": "2026.1209.063122",
+            "target_client_commit": "cafe12341234567890abcdef1234567890abcdef",
+            "target_client_short": "cafe1234",
+            "target_client_version": "6.3.2",
+            "hosts": [
+                {
+                    "uuid": "u1",
+                    "name": "host-a",
+                    "host_ip": "192.168.10.10",
+                    "ssh_target": "host-a",
+                    "current_commit": "112233441234567890abcdef1234567890abcdef",
+                    "current_version": "2026.1208.191005",
+                    "target_commit": "e305de471234567890abcdef1234567890abcdef",
+                    "update_available": true
+                }
+            ],
+            "client": {
+                "installed_path": "/Applications/Moonlight Secure Desktop.app",
+                "current_commit": "04c50f7b1234567890abcdef1234567890abcdef",
+                "current_version": "6.3.1",
+                "target_commit": "cafe12341234567890abcdef1234567890abcdef",
+                "update_available": true
+            }
+        })"));
+        QCOMPARE(qmlMgr.targetClientVersion(), QStringLiteral("6.3.2"));
+        QCOMPARE(qmlMgr.hosts().at(0).toMap().value(QStringLiteral("targetVersion")).toString(),
+                 QStringLiteral("2026.1209.063122"));
+        QCOMPARE(qmlMgr.clientStatus().value(QStringLiteral("currentVersion")).toString(),
+                 QStringLiteral("6.3.1"));
+        QCOMPARE(qmlMgr.clientStatus().value(QStringLiteral("targetVersion")).toString(),
+                 QStringLiteral("6.3.2"));
+
+        std::unique_ptr<QObject> win = createFleetDialogWindow(sharedQmlEngine(), guiDir);
+        QVERIFY(win != nullptr);
+        QObject* dlg = win->property("fleetDialog").value<QObject*>();
+        QVERIFY(dlg);
+        QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+        QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
+
+        QObject* headerLabel = dlg->findChild<QObject*>(QStringLiteral("headerTargetLabel"));
+        QVERIFY(headerLabel != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            headerLabel->property("text").toString().contains(QStringLiteral("2026.1209.063122 (e305de47)")),
+            2000);
+
+        QTRY_COMPARE_WITH_TIMEOUT(findQmlObjects(dlg, QStringLiteral("hostVersionLabel")).size(), 1, 2000);
+        QObject* hostVerLabel = findQmlObjects(dlg, QStringLiteral("hostVersionLabel")).at(0);
+        const QString hostVerText = hostVerLabel->property("text").toString();
+        QVERIFY2(hostVerText.contains(QStringLiteral("2026.1208.191005 (11223344)")), qPrintable(hostVerText));
+        QVERIFY2(hostVerText.contains(QStringLiteral("2026.1209.063122 (e305de47)")), qPrintable(hostVerText));
+
+#ifdef Q_OS_DARWIN
+        QObject* clientVerLabel = dlg->findChild<QObject*>(QStringLiteral("clientVersionLabel"));
+        QVERIFY(clientVerLabel != nullptr);
+        const QString clientVerText = clientVerLabel->property("text").toString();
+        QVERIFY2(clientVerText.contains(QStringLiteral("6.3.1 (04c50f7b)")), qPrintable(clientVerText));
+        QVERIFY2(clientVerText.contains(QStringLiteral("6.3.2 (cafe1234)")), qPrintable(clientVerText));
+#endif
+        QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
+    }
+
+    void parallelPerTargetProgressAndCircularRings()
+    {
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
+        UpdateManager& qmlMgr = sharedQmlUpdateManager();
+        qmlMgr.clearLogs();
+        qmlMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        qmlMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(qmlMgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "e305de471234567890abcdef1234567890abcdef",
+            "target_sunshine_short": "e305de47",
+            "target_sunshine_version": "2026.1209.063122",
+            "target_client_commit": "cafe12341234567890abcdef1234567890abcdef",
+            "target_client_short": "cafe1234",
+            "target_client_version": "6.3.2",
+            "hosts": [
+                {"uuid": "u1", "name": "host-a", "host_ip": "192.168.10.10", "update_available": true},
+                {"uuid": "u2", "name": "host-b", "host_ip": "192.168.10.11", "update_available": false}
+            ],
+            "client": {"current_version": "6.3.1", "target_version": "6.3.2", "update_available": true}
+        })"));
+
+        // Put u1 & client into pending, u2 already up_to_date at 100
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"deploy-host","target":"u1","status":"pending","progress_pct":0,"message":"Queued..."})"));
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"deploy-host","target":"u2","status":"up_to_date","progress_pct":100,"message":"Already up to date"})"));
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"build-client","target":"client","status":"pending","progress_pct":0,"message":"Queued..."})"));
+
+        // Shared build-host advances u1 (25 -> 38 -> 55), never touches u2 (stays 100 / up_to_date)
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"build-host","target":"build-host","status":"running","progress_pct":25,"message":"Compiling Sunshine..."})"));
+        QCOMPARE(qmlMgr.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("running"));
+        QCOMPARE(qmlMgr.hosts().at(0).toMap().value(QStringLiteral("deployProgress")).toInt(), 25);
+        QCOMPARE(qmlMgr.hosts().at(1).toMap().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("up_to_date"));
+        QCOMPARE(qmlMgr.hosts().at(1).toMap().value(QStringLiteral("deployProgress")).toInt(), 100);
+
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"build-host","target":"build-host","status":"info","progress_pct":38,"message":"[50/100] Building..."})"));
+        QCOMPARE(qmlMgr.hosts().at(0).toMap().value(QStringLiteral("deployProgress")).toInt(), 38);
+
+        // Interleaved client info & running events advance client independently
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"build-client","target":"client","status":"info","progress_pct":30,"message":"clang++ compiling..."})"));
+        QCOMPARE(qmlMgr.clientStatus().value(QStringLiteral("deployProgress")).toInt(), 30);
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"build-client","target":"client","status":"running","progress_pct":55,"message":"Deploying Qt frameworks..."})"));
+        QCOMPARE(qmlMgr.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("running"));
+        QCOMPARE(qmlMgr.clientStatus().value(QStringLiteral("deployProgress")).toInt(), 55);
+
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"build-host","target":"build-host","status":"ok","progress_pct":55,"message":"Signed Sunshine"})"));
+        QCOMPARE(qmlMgr.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("running"));
+        QCOMPARE(qmlMgr.hosts().at(0).toMap().value(QStringLiteral("deployProgress")).toInt(), 55);
+
+        std::unique_ptr<QObject> win = createFleetDialogWindow(sharedQmlEngine(), guiDir);
+        QVERIFY(win != nullptr);
+        QObject* dlg = win->property("fleetDialog").value<QObject*>();
+        QVERIFY(dlg);
+        QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+        QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
+
+        QTRY_COMPARE_WITH_TIMEOUT(findQmlObjects(dlg, QStringLiteral("hostProgressRing")).size(), 2, 2000);
+        {
+            const QList<QObject*> hostRings = findQmlObjects(dlg, QStringLiteral("hostProgressRing"));
+            QCOMPARE(hostRings.size(), 2);
+            QTRY_VERIFY_WITH_TIMEOUT(hostRings.at(0)->property("visible").toBool(), 2000);
+            QCOMPARE(hostRings.at(0)->property("progress").toReal(), 55.0);
+            QCOMPARE(hostRings.at(1)->property("progress").toReal(), 100.0);
+        }
+
+#ifdef Q_OS_DARWIN
+        QObject* clientRing = dlg->findChild<QObject*>(QStringLiteral("clientProgressRing"));
+        QVERIFY(clientRing != nullptr);
+        QVERIFY(clientRing->property("visible").toBool());
+        QCOMPARE(clientRing->property("progress").toReal(), 55.0);
+#endif
+
+        // Host deploy completes to 100 (Repeater rebuilds host cards, so re-query rather than holding stale delegate pointers)
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"deploy-host","target":"u1","status":"ok","progress_pct":100,"message":"Updated","host_result":{"uuid":"u1","name":"host-a","host_ip":"192.168.10.10","ssh_target":"host-a","install_dir":"/opt/sds","service_name":"sds.service","status":"updated","new_commit":"e305de471234567890abcdef1234567890abcdef","new_version":"2026.1209.063122","pq_tls_verified":true,"rolled_back":false}})"));
+        QCOMPARE(qmlMgr.hosts().at(0).toMap().value(QStringLiteral("deployProgress")).toInt(), 100);
+        QCOMPARE(qmlMgr.hosts().at(0).toMap().value(QStringLiteral("currentVersion")).toString(), QStringLiteral("2026.1209.063122"));
+        QTRY_VERIFY_WITH_TIMEOUT([&]() {
+            const QList<QObject*> ringsNow = findQmlObjects(dlg, QStringLiteral("hostProgressRing"));
+            return ringsNow.size() == 2 && qFuzzyCompare(ringsNow.at(0)->property("progress").toReal(), 100.0);
+        }(), 2000);
+
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"build-client","target":"client","status":"ok","progress_pct":85,"message":"Built Moonlight.app"})"));
+        QCOMPARE(qmlMgr.clientStatus().value(QStringLiteral("deployProgress")).toInt(), 85);
+        QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
+    }
+
+#ifdef Q_OS_UNIX
+    void perTargetCancellationEndToEnd()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QDir dir(tmp.path());
+        QVERIFY(createSyntheticWorkspace(dir));
+
+        const QString seenCancel = dir.filePath(QStringLiteral("seen-cancel.ndjson"));
+        const QString scriptPath = dir.filePath(QStringLiteral("fake-per-target-cancel.sh"));
+        QFile script(scriptPath);
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        const QByteArray sh =
+            QByteArrayLiteral("#!/bin/sh\n"
+                              "CANCEL_FILE=\"\"\n"
+                              "shift\n"
+                              "while [ $# -gt 0 ]; do\n"
+                              "  if [ \"$1\" = \"--cancel-file\" ] && [ $# -ge 2 ]; then\n"
+                              "    CANCEL_FILE=\"$2\"; shift 2; continue\n"
+                              "  fi\n"
+                              "  shift\n"
+                              "done\n"
+                              "cat >/dev/null || true\n"
+                              "printf '%s\\n' '{\"timestamp_unix\":1,\"phase\":\"deploy-host\",\"target\":\"u1\",\"status\":\"running\",\"progress_pct\":60,\"message\":\"Deploying u1\"}'\n"
+                              "printf '%s\\n' '{\"timestamp_unix\":1,\"phase\":\"deploy-host\",\"target\":\"u2\",\"status\":\"running\",\"progress_pct\":60,\"message\":\"Deploying u2\"}'\n"
+                              "printf '%s\\n' '{\"timestamp_unix\":1,\"phase\":\"build-client\",\"target\":\"client\",\"status\":\"running\",\"progress_pct\":30,\"message\":\"Building client\"}'\n"
+                              "i=0\n"
+                              "while [ $i -lt 50 ]; do\n"
+                              "  if [ -n \"$CANCEL_FILE\" ] && grep -q '\"u2\"' \"$CANCEL_FILE\" 2>/dev/null; then\n"
+                              "    cp \"$CANCEL_FILE\" \"") + seenCancel.toUtf8() + QByteArrayLiteral("\"\n"
+                              "    break\n"
+                              "  fi\n"
+                              "  sleep 0.05\n"
+                              "  i=$((i+1))\n"
+                              "done\n"
+                              "printf '%s\\n' '{\"timestamp_unix\":2,\"phase\":\"deploy-host\",\"target\":\"u2\",\"status\":\"cancelled\",\"progress_pct\":100,\"message\":\"Cancelled u2\"}'\n"
+                              "printf '%s\\n' '{\"timestamp_unix\":2,\"phase\":\"deploy-host\",\"target\":\"u1\",\"status\":\"ok\",\"progress_pct\":100,\"message\":\"Updated u1\",\"host_result\":{\"uuid\":\"u1\",\"name\":\"host1\",\"host_ip\":\"192.168.10.10\",\"ssh_target\":\"host1\",\"install_dir\":\"/opt/sds\",\"service_name\":\"sds.service\",\"status\":\"updated\",\"new_commit\":\"e305de471234567890abcdef1234567890abcdef\",\"new_version\":\"2026.1209.063122\",\"pq_tls_verified\":true,\"rolled_back\":false}}'\n"
+                              "printf '%s\\n' '{\"timestamp_unix\":3,\"phase\":\"build-client\",\"target\":\"client\",\"status\":\"cancelled\",\"progress_pct\":100,\"message\":\"Cancelled client\"}'\n"
+                              "printf '%s\\n' '{\"type\":\"final_result\",\"result\":{\"ok\":true,\"dry_run\":false,\"summary\":\"Done\",\"host_results\":[{\"uuid\":\"u1\",\"name\":\"host1\",\"host_ip\":\"192.168.10.10\",\"ssh_target\":\"host1\",\"install_dir\":\"/opt/sds\",\"service_name\":\"sds.service\",\"status\":\"updated\",\"new_commit\":\"e305de471234567890abcdef1234567890abcdef\",\"new_version\":\"2026.1209.063122\",\"pq_tls_verified\":true,\"rolled_back\":false},{\"uuid\":\"u2\",\"name\":\"host2\",\"host_ip\":\"192.168.10.11\",\"ssh_target\":\"host2\",\"install_dir\":\"/opt/sds\",\"service_name\":\"sds.service\",\"status\":\"cancelled\",\"pq_tls_verified\":false,\"rolled_back\":false}],\"client_swap_spawned\":false,\"errors\":[]}}'\n"
+                              "exit 0\n");
+        script.write(sh);
+        script.close();
+        QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(tmp.path());
+        mgr.setInstallerPathOverride(scriptPath);
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_sunshine_version": "2026.1209.063122",
+            "hosts": [
+                {"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "update_available": true},
+                {"uuid": "u2", "name": "host2", "host_ip": "192.168.10.11", "update_available": true}
+            ],
+            "client": {"update_available": true}
+        })"));
+
+        // Invalid cancelTarget calls before updating fail cleanly
+        QVERIFY(!mgr.cancelTarget(QStringLiteral("u2")));
+
+        QSignalSpy doneSpy(&mgr, &UpdateManager::updateCompleted);
+        mgr.startUpdate(true, true, {QStringLiteral("u1"), QStringLiteral("u2")}, false);
+        QTRY_COMPARE_WITH_TIMEOUT(mgr.hosts().at(1).toMap().value(QStringLiteral("deployStatus")).toString(),
+                                  QStringLiteral("running"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(mgr.clientStatus().value(QStringLiteral("deployStatus")).toString(),
+                                  QStringLiteral("running"), 5000);
+
+        QVERIFY(!mgr.cancelTarget(QString()));
+        QVERIFY(!mgr.cancelTarget(QStringLiteral("bad\nkey")));
+        QVERIFY(!mgr.cancelTarget(QStringLiteral("unknown-target")));
+
+        QVERIFY(mgr.cancelTarget(QStringLiteral("u2")));
+        QCOMPARE(mgr.hosts().at(1).toMap().value(QStringLiteral("deployStatus")).toString(),
+                 QStringLiteral("cancelling"));
+        // Repeat cancel on same target while cancelling is rejected
+        QVERIFY(!mgr.cancelTarget(QStringLiteral("u2")));
+        QVERIFY(mgr.cancelTarget(QStringLiteral("client")));
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("deployStatus")).toString(),
+                 QStringLiteral("cancelling"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 6000);
+        QCOMPARE(doneSpy.at(0).at(0).toBool(), true);
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("updated"));
+        QCOMPARE(mgr.hosts().at(1).toMap().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("cancelled"));
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("cancelled"));
+        QVERIFY(QFile::exists(seenCancel));
+    }
+#endif // Q_OS_UNIX
+
+    void smartLogAutoScrollFollowsBottomPausesOnUserScrollAndResumes()
+    {
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
+        UpdateManager& qmlMgr = sharedQmlUpdateManager();
+        qmlMgr.clearLogs();
+        qmlMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        qmlMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(qmlMgr.parseStatusReportJson(R"({"hosts": [], "client": {}})"));
+
+        std::unique_ptr<QObject> win = createFleetDialogWindow(sharedQmlEngine(), guiDir);
+        QVERIFY(win != nullptr);
+        QObject* dlg = win->property("fleetDialog").value<QObject*>();
+        QVERIFY(dlg);
+        QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+        QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
+
+        dlg->setProperty("showLogs", true);
+        QObject* logContainer = dlg->findChild<QObject*>(QStringLiteral("fleetLogContainer"));
+        QVERIFY(logContainer != nullptr);
+        QObject* flickable = logContainer->property("logFlickable").value<QObject*>();
+        QVERIFY(flickable != nullptr);
+
+        for (int i = 1; i <= 45; ++i) {
+            const QByteArray ev = QStringLiteral("{\"timestamp_unix\":%1,\"phase\":\"build-host\",\"target\":\"build-host\",\"status\":\"info\",\"progress_pct\":30,\"message\":\"Line %1 build log output\"}")
+                                      .arg(i)
+                                      .toUtf8();
+            QVERIFY(qmlMgr.processNdjsonLine(ev));
+        }
+
+        auto currentMaxY = [&]() -> qreal {
+            QVariant ret;
+            QMetaObject::invokeMethod(logContainer, "maxLogY", Q_RETURN_ARG(QVariant, ret));
+            return ret.toReal();
+        };
+
+        QTRY_VERIFY_WITH_TIMEOUT(currentMaxY() > 20.0, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            logContainer->property("autoScrollLogs").toBool() &&
+            flickable->property("contentY").toReal() >= currentMaxY() - 12.0,
+            3000);
+
+        // User scrolls up to top -> autoScrollLogs pauses
+        flickable->setProperty("contentY", 0.0);
+        QTRY_VERIFY_WITH_TIMEOUT(!logContainer->property("autoScrollLogs").toBool(), 2000);
+
+        // New log lines arrive -> viewport stays at user's scroll position (does NOT jump to bottom)
+        for (int i = 46; i <= 55; ++i) {
+            const QByteArray ev = QStringLiteral("{\"timestamp_unix\":%1,\"phase\":\"build-host\",\"target\":\"build-host\",\"status\":\"info\",\"progress_pct\":35,\"message\":\"Line %1 build log output\"}")
+                                      .arg(i)
+                                      .toUtf8();
+            QVERIFY(qmlMgr.processNdjsonLine(ev));
+        }
+        QCoreApplication::processEvents();
+        QTest::qWait(50);
+        QVERIFY(!logContainer->property("autoScrollLogs").toBool());
+        QVERIFY2(flickable->property("contentY").toReal() <= 5.0,
+                 qPrintable(QString::number(flickable->property("contentY").toReal())));
+
+        // User scrolls back down to bottom -> autoScrollLogs resumes automatically
+        const qreal maxBefore = currentMaxY();
+        flickable->setProperty("contentY", maxBefore);
+        QTRY_VERIFY_WITH_TIMEOUT(logContainer->property("autoScrollLogs").toBool(), 2000);
+
+        for (int i = 56; i <= 60; ++i) {
+            const QByteArray ev = QStringLiteral("{\"timestamp_unix\":%1,\"phase\":\"build-host\",\"target\":\"build-host\",\"status\":\"info\",\"progress_pct\":40,\"message\":\"Line %1 build log output\"}")
+                                      .arg(i)
+                                      .toUtf8();
+            QVERIFY(qmlMgr.processNdjsonLine(ev));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(
+            logContainer->property("autoScrollLogs").toBool() &&
+            currentMaxY() > maxBefore &&
+            flickable->property("contentY").toReal() >= currentMaxY() - 12.0,
+            3000);
+
+        // Ring-buffer wrap (>300 identical-second lines) must stay consistent and clearLogs() resets cleanly
+        for (int i = 61; i <= 325; ++i) {
+            const QByteArray ev = QStringLiteral("{\"timestamp_unix\":%1,\"phase\":\"build-host\",\"target\":\"build-host\",\"status\":\"info\",\"progress_pct\":45,\"message\":\"Repeated burst line\"}")
+                                      .arg(i)
+                                      .toUtf8();
+            QVERIFY(qmlMgr.processNdjsonLine(ev));
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(qmlMgr.logLines().size(), 300, 3000);
+        QObject* logArea = dlg->findChild<QObject*>(QStringLiteral("fleetLogTextArea"));
+        QVERIFY(logArea != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            logArea->property("text").toString() == qmlMgr.logLines().join(QChar('\n')),
+            3000);
+
+        // Toggling showLogs off and on again preserves clean sync & bottom scroll
+        dlg->setProperty("showLogs", false);
+        QTRY_VERIFY_WITH_TIMEOUT(logArea->property("text").toString().isEmpty(), 2000);
+        dlg->setProperty("showLogs", true);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            logArea->property("text").toString() == qmlMgr.logLines().join(QChar('\n')) &&
+            flickable->property("contentY").toReal() >= currentMaxY() - 12.0,
+            3000);
+
+        qmlMgr.clearLogs();
+        QTRY_VERIFY_WITH_TIMEOUT(logArea->property("text").toString().isEmpty(), 2000);
+        QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
+    }
+
+    void criticRegressionGuardsTerminalCancellingAndHostSwapError()
+    {
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        mgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_sunshine_version": "2026.1209.063122",
+            "target_client_version": "6.3.2",
+            "hosts": [
+                {"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "update_available": true},
+                {"uuid": "u2", "name": "host2", "host_ip": "192.168.10.11", "update_available": false}
+            ],
+            "client": {"current_version": "6.3.1", "target_version": "6.3.2", "update_available": true}
+        })"));
+
+        // 1. Host "Swap/restart failed" in final_result must NOT flip client "warn" to "failed"
+        QVERIFY(mgr.processNdjsonLine(R"({"phase":"client-swap","target":"client","status":"warn","progress_pct":95,"message":"Skipping client self-swap because host failed"})"));
+        QVERIFY(mgr.processNdjsonLine(R"({"type":"final_result","result":{"ok":false,"dry_run":false,"summary":"Failed","host_results":[{"uuid":"u1","name":"host1","host_ip":"192.168.10.10","ssh_target":"host1","install_dir":"/opt/sds","service_name":"sds.service","status":"failed","error":"Swap/restart failed: exit 1","pq_tls_verified":false,"rolled_back":false}],"client_swap_spawned":false,"errors":["host1: Swap/restart failed: exit 1"]}})"));
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("warn"));
+
+        // 2. Late running/ok(85%) must NOT clobber terminal "cancelled" or "updated"
+        UpdateManager mgrLate;
+        mgrLate.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        mgrLate.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(mgrLate.parseStatusReportJson(R"({
+            "hosts": [{"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "update_available": true}],
+            "client": {"current_version": "6.3.1", "target_version": "6.3.2", "update_available": true}
+        })"));
+        QVERIFY(mgrLate.processNdjsonLine(R"({"phase":"deploy-host","target":"u1","status":"cancelled","progress_pct":100,"message":"Cancelled"})"));
+        QVERIFY(mgrLate.processNdjsonLine(R"({"phase":"deploy-host","target":"u1","status":"running","progress_pct":50,"message":"Late running"})"));
+        QCOMPARE(mgrLate.hosts().at(0).toMap().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("cancelled"));
+        QCOMPARE(mgrLate.hosts().at(0).toMap().value(QStringLiteral("deployProgress")).toInt(), 100);
+
+        QVERIFY(mgrLate.processNdjsonLine(R"({"phase":"build-client","target":"client","status":"cancelled","progress_pct":100,"message":"Cancelled"})"));
+        QVERIFY(mgrLate.processNdjsonLine(R"({"phase":"build-client","target":"client","status":"ok","progress_pct":85,"message":"Late 85%"})"));
+        QCOMPARE(mgrLate.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("cancelled"));
+        QCOMPARE(mgrLate.clientStatus().value(QStringLiteral("deployProgress")).toInt(), 100);
     }
 };
 
