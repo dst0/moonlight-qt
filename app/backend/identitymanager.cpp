@@ -43,14 +43,14 @@ void IdentityManager::createCredentials(QSettings& settings)
     THROW_BAD_ALLOC_IF_NULL(cert);
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
-    EVP_PKEY* pk = EVP_RSA_gen(2048);
+    EVP_PKEY* pk = EVP_EC_gen("P-384");
     THROW_BAD_ALLOC_IF_NULL(pk);
 #else
-    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
     THROW_BAD_ALLOC_IF_NULL(ctx);
 
     EVP_PKEY_keygen_init(ctx);
-    EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, 2048);
+    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, NID_secp384r1);
 
     // pk must be initialized on input
     EVP_PKEY* pk = NULL;
@@ -81,7 +81,7 @@ void IdentityManager::createCredentials(QSettings& settings)
     X509_set_issuer_name(cert, name);
     X509_NAME_free(name);
 
-    X509_sign(cert, pk, EVP_sha256());
+    X509_sign(cert, pk, EVP_sha384());
 
     BIO* biokey = BIO_new(BIO_s_mem());
     THROW_BAD_ALLOC_IF_NULL(biokey);

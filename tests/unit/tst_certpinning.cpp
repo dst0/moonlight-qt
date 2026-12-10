@@ -195,7 +195,8 @@ private slots:
         QCOMPARE(restricted.peerVerifyMode(), base.peerVerifyMode());
         QCOMPARE(restricted.protocol(), QSsl::TlsV1_3OrLater);
         QVERIFY(restricted.ellipticCurves().isEmpty());
-        QCOMPARE(restricted.backendConfiguration().value("Groups").toString(), QStringLiteral("X25519MLKEM768"));
+        QCOMPARE(restricted.backendConfiguration().value("Groups").toString(), QStringLiteral("MLKEM1024:X25519MLKEM768"));
+        QCOMPARE(restricted.backendConfiguration().value("Ciphersuites").toString(), QStringLiteral("TLS_AES_256_GCM_SHA384"));
 
         // The base configuration is not modified
         QVERIFY(base.caCertificates().contains(m_Ca.cert()));
@@ -316,12 +317,13 @@ private slots:
         const QSslConfiguration clientConfig =
                 CertPinning::restrictToPinned(QSslConfiguration::defaultConfiguration(), pin);
 
-        // Server offering TLS 1.3 + X25519MLKEM768 succeeds
+        // Server offering TLS 1.3 + MLKEM1024:X25519MLKEM768 + TLS_AES_256_GCM_SHA384 succeeds
         {
             TlsTestServer pqServer(m_Pinned, nullptr, [](QSslConfiguration& cfg) {
                 cfg.setProtocol(QSsl::TlsV1_3OrLater);
                 cfg.setEllipticCurves(QVector<QSslEllipticCurve>());
-                cfg.setBackendConfigurationOption("Groups", "X25519MLKEM768");
+                cfg.setBackendConfigurationOption("Groups", "MLKEM1024:X25519MLKEM768");
+                cfg.setBackendConfigurationOption("Ciphersuites", "TLS_AES_256_GCM_SHA384");
             });
             QVERIFY(pqServer.listening);
             FetchResult r = fetch(pqServer.port(), clientConfig, &pin, pin);
@@ -329,6 +331,39 @@ private slots:
             QCOMPARE(r.error, QNetworkReply::NoError);
             QCOMPARE(r.body, QByteArray("ok"));
             QCOMPARE(pqServer.requestCount, 1);
+        }
+
+        // Server offering pure CNSA 2.0 MLKEM1024 + TLS_AES_256_GCM_SHA384 succeeds
+        {
+            TlsTestServer mlkem1024Server(m_Pinned, nullptr, [](QSslConfiguration& cfg) {
+                cfg.setProtocol(QSsl::TlsV1_3OrLater);
+                cfg.setEllipticCurves(QVector<QSslEllipticCurve>());
+                cfg.setBackendConfigurationOption("Groups", "MLKEM1024");
+                cfg.setBackendConfigurationOption("Ciphersuites", "TLS_AES_256_GCM_SHA384");
+            });
+            QVERIFY(mlkem1024Server.listening);
+            FetchResult r = fetch(mlkem1024Server.port(), clientConfig, &pin, pin);
+            QVERIFY(r.finished);
+            QCOMPARE(r.error, QNetworkReply::NoError);
+            QCOMPARE(r.body, QByteArray("ok"));
+            QCOMPARE(mlkem1024Server.requestCount, 1);
+        }
+
+        // Server restricted to weak TLS 1.3 cipher suite (AES-128-GCM-SHA256) is rejected
+        {
+            TlsTestServer weakCipherServer(m_Pinned, nullptr, [](QSslConfiguration& cfg) {
+                cfg.setProtocol(QSsl::TlsV1_3OrLater);
+                cfg.setEllipticCurves(QVector<QSslEllipticCurve>());
+                cfg.setBackendConfigurationOption("Groups", "MLKEM1024:X25519MLKEM768");
+                cfg.setBackendConfigurationOption("Ciphersuites", "TLS_AES_128_GCM_SHA256");
+            });
+            QVERIFY(weakCipherServer.listening);
+            FetchResult r = fetch(weakCipherServer.port(), clientConfig, &pin, pin);
+            QVERIFY(r.finished);
+            QVERIFY(r.error != QNetworkReply::NoError);
+            QVERIFY(r.body.isEmpty());
+            QCOMPARE(weakCipherServer.requestCount, 0);
+            QCOMPARE(weakCipherServer.bytesReceived, 0);
         }
 
         // Server restricted to TLS 1.2 is rejected

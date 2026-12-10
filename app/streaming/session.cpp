@@ -741,6 +741,9 @@ Session::~Session()
 void Session::clearStreamSecrets()
 {
     OPENSSL_cleanse(m_StreamConfig.remoteInputAesKey, sizeof(m_StreamConfig.remoteInputAesKey));
+    OPENSSL_cleanse(m_StreamConfig.remoteInputAesKey256, sizeof(m_StreamConfig.remoteInputAesKey256));
+    m_StreamConfig.remoteInputAesKeyLength = 0;
+    m_StreamConfig.requireCnsa2 = false;
     OPENSSL_cleanse(m_StreamConfig.remoteInputAesIv, sizeof(m_StreamConfig.remoteInputAesIv));
 }
 
@@ -903,8 +906,11 @@ bool Session::initialize(QQuickWindow* qtWindow)
                 "Video bitrate: %d kbps",
                 m_StreamConfig.bitrate);
 
-    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesKey),
-               sizeof(m_StreamConfig.remoteInputAesKey));
+    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesKey256),
+               sizeof(m_StreamConfig.remoteInputAesKey256));
+    m_StreamConfig.remoteInputAesKeyLength = sizeof(m_StreamConfig.remoteInputAesKey256);
+    m_StreamConfig.requireCnsa2 = true;
+    memcpy(m_StreamConfig.remoteInputAesKey, m_StreamConfig.remoteInputAesKey256, sizeof(m_StreamConfig.remoteInputAesKey));
 
     // Only the first 4 bytes are populated in the RI key IV
     RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesIv), 4);

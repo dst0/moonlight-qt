@@ -2,6 +2,7 @@
 
 #include <QDebug>
 #include <QNetworkReply>
+#include <QSslCipher>
 #include <QSslEllipticCurve>
 #include <QVector>
 
@@ -40,7 +41,8 @@ QSslConfiguration CertPinning::restrictToPinned(const QSslConfiguration& base, c
     config.setCaCertificates(pinned.isNull() ? QList<QSslCertificate>() : QList<QSslCertificate>{pinned});
     config.setProtocol(QSsl::TlsV1_3OrLater);
     config.setEllipticCurves(QVector<QSslEllipticCurve>());
-    config.setBackendConfigurationOption("Groups", "X25519MLKEM768");
+    config.setBackendConfigurationOption("Groups", "MLKEM1024:X25519MLKEM768");
+    config.setBackendConfigurationOption("Ciphersuites", "TLS_AES_256_GCM_SHA384");
     return config;
 }
 
@@ -63,8 +65,19 @@ void CertPinning::enforce(QNetworkReply* reply, const QSslCertificate& pinned)
     });
 
     QObject::connect(reply, &QNetworkReply::encrypted, reply, [reply, pinned]() {
-        if (!matchesPinned(pinned, reply->sslConfiguration().peerCertificate())) {
+        const QSslConfiguration cfg = reply->sslConfiguration();
+        if (!matchesPinned(pinned, cfg.peerCertificate())) {
             qWarning() << "Host certificate does not match the pinned certificate; aborting request to"
+                       << reply->url().host();
+            reply->setProperty(REJECTED_PROPERTY, true);
+            reply->abort();
+            return;
+        }
+        const QSslCipher cipher = cfg.sessionCipher();
+        if (cfg.sessionProtocol() != QSsl::TlsV1_3 ||
+                cipher.isNull() || cipher.usedBits() < 256 ||
+                !cipher.name().contains(QLatin1String("AES_256_GCM"), Qt::CaseInsensitive)) {
+            qWarning() << "Rejecting TLS connection failing CNSA 2.0 protocol/cipher policy to"
                        << reply->url().host();
             reply->setProperty(REJECTED_PROPERTY, true);
             reply->abort();
