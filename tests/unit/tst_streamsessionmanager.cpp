@@ -68,7 +68,8 @@ public:
         }
         if (groupMode == PqGroup) {
             config.setEllipticCurves(QVector<QSslEllipticCurve>());
-            config.setBackendConfigurationOption("Groups", "X25519MLKEM768");
+            config.setBackendConfigurationOption("Groups", "MLKEM1024:X25519MLKEM768");
+            config.setBackendConfigurationOption("Ciphersuites", "TLS_AES_256_GCM_SHA384");
         } else if (groupMode == ClassicalOnlyGroup) {
             config.setEllipticCurves(QVector<QSslEllipticCurve>());
             config.setBackendConfigurationOption("Groups", "X25519:P-256");

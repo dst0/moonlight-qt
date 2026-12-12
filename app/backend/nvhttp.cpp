@@ -255,7 +255,9 @@ NvHTTP::startApp(QString verb,
                                    // on GFE 3.20.3. We don't need this hack for Sunshine.
                                    QString::number((streamConfig->fps > 60 && isGfe) ? 0 : streamConfig->fps)+
                                    "&additionalStates=1&sops="+QString::number(sops ? 1 : 0)+
-                                   "&rikey="+QByteArray(streamConfig->remoteInputAesKey, sizeof(streamConfig->remoteInputAesKey)).toHex()+
+                                   "&rikey="+(streamConfig->remoteInputAesKeyLength == 32
+                                       ? QByteArray(reinterpret_cast<const char*>(streamConfig->remoteInputAesKey256), 32).toHex()
+                                       : QByteArray(streamConfig->remoteInputAesKey, sizeof(streamConfig->remoteInputAesKey)).toHex())+
                                    "&rikeyid="+QString::number(riKeyId)+
                                    (sendHdrMode ?
                                        "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" :
