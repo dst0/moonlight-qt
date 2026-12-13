@@ -800,10 +800,15 @@ public:
     {
         connect(this, &PendingQuitTask::quitAppFailed,
                 computerManager, &ComputerManager::quitAppCompleted);
+        // Queued to the manager's thread like the failure path. Completion must not depend on
+        // polling: the CLI 'quit' stops polling as soon as it has found the host.
+        connect(this, &PendingQuitTask::quitAppSucceeded,
+                computerManager, [computerManager]() { emit computerManager->quitAppCompleted(QVariant()); });
     }
 
 signals:
     void quitAppFailed(QString error);
+    void quitAppSucceeded();
 
 private:
     void run()
@@ -812,8 +817,16 @@ private:
 
         try {
             if (m_Computer->currentGameId != 0) {
+                // Throws unless the host confirms that nothing is running any more
                 http.quitApp();
             }
+            {
+                QWriteLocker lock(&m_Computer->lock);
+                // Cleared here, so a later poll that sees no running app does not report it again
+                m_Computer->pendingQuit = false;
+                m_Computer->currentGameId = 0;
+            }
+            emit quitAppSucceeded();
         } catch (const GfeHttpResponseException& e) {
             {
                 QWriteLocker lock(&m_Computer->lock);

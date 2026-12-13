@@ -765,6 +765,54 @@ private slots:
         settings.sync();
     }
 
+    void quitCompletesWithoutPolling()
+    {
+        // The CLI 'quit' stops polling as soon as it has found the host. Quitting must still report
+        // completion: before the fix it waited for a poll that never came, and the process hung.
+        const TestCert pinned = TestCerts::makeSelfSigned("Quit Host");
+        {
+            QSettings settings;
+            settings.remove(QStringLiteral("hosts"));
+            settings.remove(QStringLiteral("hostsbackup"));
+            settings.beginWriteArray(QStringLiteral("hosts"));
+            settings.setArrayIndex(0);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("quit-host"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("33333333-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.98"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+            settings.setValue(QStringLiteral("srvcert"), pinned.cert().toPem());
+            settings.endArray();
+            settings.sync();
+        }
+
+        ComputerManager cm(nullptr);
+        NvComputer* pc = nullptr;
+        for (NvComputer* candidate : cm.getComputers()) {
+            if (candidate && candidate->uuid == QStringLiteral("33333333-2222-3333-4444-555555555555")) {
+                pc = candidate;
+            }
+        }
+        QVERIFY(pc != nullptr);
+        QCOMPARE(pc->currentGameId, 0);  // nothing running: no request goes to the host
+
+        QSignalSpy completedSpy(&cm, &ComputerManager::quitAppCompleted);
+        cm.quitRunningApp(pc);
+        QTRY_COMPARE_WITH_TIMEOUT(completedSpy.count(), 1, 5000);
+        QVERIFY(!completedSpy.at(0).at(0).isValid());  // no error
+        {
+            QReadLocker lock(&pc->lock);
+            QCOMPARE(pc->currentGameId, 0);
+        }
+        // A later state change must not report the same quit a second time.
+        QTest::qWait(200);
+        QCOMPARE(completedSpy.count(), 1);
+
+        QSettings settings;
+        settings.remove(QStringLiteral("hosts"));
+        settings.remove(QStringLiteral("hostsbackup"));
+        settings.sync();
+    }
+
     void parseSdsStreamResolutionAllowsOddOnlyForLossless()
     {
         const QString oddXml = QStringLiteral(
