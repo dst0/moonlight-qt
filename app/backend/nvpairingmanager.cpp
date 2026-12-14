@@ -6,15 +6,20 @@
 #include <QCryptographicHash>
 #include <QHostInfo>
 #include <QReadLocker>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 
 #include <openssl/bio.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
 #include <openssl/core_names.h>
+#include <openssl/kdf.h>
+#else
+#include <openssl/hmac.h>
+#endif
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
-#include <openssl/kdf.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -40,7 +45,11 @@ NvPairingManager::NvPairingManager(NvAddress address,
     }
 
     QByteArray pk = IdentityManager::get()->getPrivateKey();
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    bio = BIO_new_mem_buf(const_cast<char*>(pk.constData()), pk.size());
+#else
     bio = BIO_new_mem_buf(pk.constData(), pk.size());
+#endif
     if (bio == nullptr) {
         pk.fill('\0');
         throw std::bad_alloc();
@@ -328,6 +337,7 @@ QByteArray hkdfSha384(const QByteArray& ikm, const QByteArray& salt, const QByte
     if (outLen == 0) {
         return {};
     }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
     EVP_KDF* kdf = EVP_KDF_fetch(nullptr, "HKDF", nullptr);
     if (kdf == nullptr) {
         return {};
@@ -362,6 +372,60 @@ QByteArray hkdfSha384(const QByteArray& ikm, const QByteArray& salt, const QByte
         return {};
     }
     return out;
+#else
+    if (outLen > 255u * SHA384_DIGEST_LENGTH) {
+        return {};
+    }
+    const QByteArray effectiveSalt = salt.isEmpty() ? QByteArray(SHA384_DIGEST_LENGTH, 0) : salt;
+    unsigned char prk[SHA384_DIGEST_LENGTH];
+    unsigned int prkLen = 0;
+    if (HMAC(EVP_sha384(),
+             effectiveSalt.constData(),
+             effectiveSalt.size(),
+             reinterpret_cast<const unsigned char*>(ikm.constData()),
+             static_cast<size_t>(ikm.size()),
+             prk,
+             &prkLen) == nullptr ||
+            prkLen != SHA384_DIGEST_LENGTH) {
+        OPENSSL_cleanse(prk, sizeof(prk));
+        return {};
+    }
+
+    QByteArray okm;
+    okm.reserve(static_cast<int>(outLen));
+    QByteArray prevT;
+    unsigned char counter = 1;
+    while (static_cast<size_t>(okm.size()) < outLen) {
+        QByteArray msg = prevT + info + QByteArray(1, static_cast<char>(counter));
+        unsigned char t[SHA384_DIGEST_LENGTH];
+        unsigned int tLen = 0;
+        if (HMAC(EVP_sha384(),
+                 prk,
+                 static_cast<int>(sizeof(prk)),
+                 reinterpret_cast<const unsigned char*>(msg.constData()),
+                 static_cast<size_t>(msg.size()),
+                 t,
+                 &tLen) == nullptr ||
+                tLen != SHA384_DIGEST_LENGTH) {
+            OPENSSL_cleanse(prk, sizeof(prk));
+            OPENSSL_cleanse(t, sizeof(t));
+            if (!okm.isEmpty()) {
+                OPENSSL_cleanse(okm.data(), static_cast<size_t>(okm.size()));
+            }
+            return {};
+        }
+        prevT = QByteArray(reinterpret_cast<const char*>(t), SHA384_DIGEST_LENGTH);
+        const size_t need = outLen - static_cast<size_t>(okm.size());
+        okm.append(prevT.constData(), static_cast<int>(std::min<size_t>(need, SHA384_DIGEST_LENGTH)));
+        OPENSSL_cleanse(t, sizeof(t));
+        ++counter;
+    }
+    OPENSSL_cleanse(prk, sizeof(prk));
+    if (!prevT.isEmpty()) {
+        OPENSSL_cleanse(prevT.data(), static_cast<size_t>(prevT.size()));
+    }
+    return okm;
+#endif
 }
 
 QByteArray sealAes256Gcm(const QByteArray& key,
@@ -490,11 +554,16 @@ bool openAes256Gcm(const QByteArray& key,
 
 QByteArray signWithDigest(EVP_PKEY* key, const EVP_MD* md, const QByteArray& message)
 {
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    EVP_MD_CTX* ctx = EVP_MD_CTX_create();
+    auto cleanup = [&ctx]() { EVP_MD_CTX_destroy(ctx); };
+#else
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    auto cleanup = [&ctx]() { EVP_MD_CTX_free(ctx); };
+#endif
     if (ctx == nullptr) {
         return {};
     }
-    auto cleanup = [&ctx]() { EVP_MD_CTX_free(ctx); };
     if (EVP_DigestSignInit(ctx, nullptr, md, nullptr, key) != 1 ||
             EVP_DigestSignUpdate(ctx,
                                  reinterpret_cast<const unsigned char*>(message.constData()),
@@ -537,7 +606,11 @@ bool verifyWithDigestDerCert(const QByteArray& certDer,
     if (pub == nullptr) {
         return false;
     }
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    EVP_MD_CTX* ctx = EVP_MD_CTX_create();
+#else
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+#endif
     if (ctx == nullptr) {
         EVP_PKEY_free(pub);
         return false;
@@ -548,9 +621,13 @@ bool verifyWithDigestDerCert(const QByteArray& certDer,
                                reinterpret_cast<const unsigned char*>(message.constData()),
                                static_cast<size_t>(message.size())) == 1 &&
         EVP_DigestVerifyFinal(ctx,
-                              reinterpret_cast<const unsigned char*>(signature.constData()),
+                              reinterpret_cast<const unsigned char*>(const_cast<char*>(signature.constData())),
                               static_cast<size_t>(signature.size())) == 1;
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    EVP_MD_CTX_destroy(ctx);
+#else
     EVP_MD_CTX_free(ctx);
+#endif
     EVP_PKEY_free(pub);
     return ok;
 }
@@ -588,7 +665,15 @@ bool constantTimeEq(const QByteArray& a, const QByteArray& b)
     if (a.isEmpty()) {
         return true;
     }
+#if OPENSSL_VERSION_NUMBER >= 0x10002000L
     return CRYPTO_memcmp(a.constData(), b.constData(), static_cast<size_t>(a.size())) == 0;
+#else
+    volatile unsigned char diff = 0;
+    for (int i = 0; i < a.size(); ++i) {
+        diff = static_cast<unsigned char>(diff | (static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i])));
+    }
+    return diff == 0;
+#endif
 }
 
 }  // namespace

@@ -43,6 +43,7 @@ bool CertPinning::errorsConcernOnlyPinned(const QSslCertificate& pinned, const Q
 QString CertPinning::cnsa2TlsGroups()
 {
     static const QString cached = []() {
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
         const char* preferred = "SecP384r1MLKEM1024:MLKEM1024:X25519MLKEM768";
         SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
         if (ctx != nullptr) {
@@ -52,6 +53,7 @@ QString CertPinning::cnsa2TlsGroups()
                 return QString::fromLatin1(preferred);
             }
         }
+#endif
         return QStringLiteral("MLKEM1024:X25519MLKEM768");
     }();
     return cached;
@@ -95,15 +97,29 @@ bool CertPinning::isCnsa2CompliantCert(const QSslCertificate& cert)
         }
         return false;
     }
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
     EVP_PKEY* pk = X509_get0_pubkey(x509);
+#else
+    EVP_PKEY* pk = X509_get_pubkey(x509);
+#endif
     bool compliant = false;
     if (pk != nullptr) {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
         const bool isEc384Plus = (EVP_PKEY_is_a(pk, "EC") == 1) && (EVP_PKEY_get_bits(pk) >= 384);
         const bool isRsa3072Plus = (EVP_PKEY_is_a(pk, "RSA") == 1) && (EVP_PKEY_get_bits(pk) >= 3072);
         const bool isPqc = (EVP_PKEY_is_a(pk, "ML-DSA-65") == 1) ||
                            (EVP_PKEY_is_a(pk, "ML-DSA-87") == 1) ||
                            (EVP_PKEY_is_a(pk, "SLH-DSA-SHAKE-256f") == 1);
         compliant = isEc384Plus || isRsa3072Plus || isPqc;
+#else
+        const int keyId = EVP_PKEY_id(pk);
+        const int bits = EVP_PKEY_bits(pk);
+        compliant = (keyId == EVP_PKEY_EC && bits >= 384) ||
+                    (keyId == EVP_PKEY_RSA && bits >= 3072);
+#endif
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+        EVP_PKEY_free(pk);
+#endif
     }
     X509_free(x509);
     return compliant;
