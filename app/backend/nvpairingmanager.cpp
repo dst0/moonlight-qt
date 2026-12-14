@@ -1,6 +1,7 @@
 #include "nvpairingmanager.h"
 #include "utils.h"
 
+#include <limits>
 #include <stdexcept>
 
 #include <openssl/bio.h>
@@ -218,21 +219,37 @@ NvPairingManager::signMessage(const QByteArray& message)
 #endif
     THROW_BAD_ALLOC_IF_NULL(ctx);
 
-    EVP_DigestSignInit(ctx, NULL, EVP_sha256(), NULL, m_PrivateKey);
-    EVP_DigestSignUpdate(ctx, reinterpret_cast<unsigned char*>(const_cast<char*>(message.data())), message.length());
+    auto freeCtx = [&ctx]() {
+#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
+        EVP_MD_CTX_destroy(ctx);
+#else
+        EVP_MD_CTX_free(ctx);
+#endif
+    };
+
+    if (EVP_DigestSignInit(ctx, NULL, EVP_sha256(), NULL, m_PrivateKey) != 1 ||
+        EVP_DigestSignUpdate(ctx, reinterpret_cast<const unsigned char*>(message.constData()), static_cast<size_t>(message.length())) != 1) {
+        freeCtx();
+        return {};
+    }
 
     size_t signatureLength = 0;
-    EVP_DigestSignFinal(ctx, NULL, &signatureLength);
+    if (EVP_DigestSignFinal(ctx, NULL, &signatureLength) != 1 ||
+        signatureLength == 0 ||
+        signatureLength > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        freeCtx();
+        return {};
+    }
 
-    QByteArray signature((int)signatureLength, 0);
-    EVP_DigestSignFinal(ctx, reinterpret_cast<unsigned char*>(signature.data()), &signatureLength);
+    QByteArray signature(static_cast<int>(signatureLength), 0);
+    if (EVP_DigestSignFinal(ctx, reinterpret_cast<unsigned char*>(signature.data()), &signatureLength) != 1) {
+        freeCtx();
+        return {};
+    }
+    // ECDSA DER signatures can be shorter than the EVP upper-bound size returned above.
+    signature.resize(static_cast<int>(signatureLength));
 
-#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
-    EVP_MD_CTX_destroy(ctx);
-#else
-    EVP_MD_CTX_free(ctx);
-#endif
-
+    freeCtx();
     return signature;
 }
 
@@ -377,9 +394,17 @@ NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverC
         return PairState::PIN_WRONG;
     }
 
+    const QByteArray clientSignature = signMessage(clientSecretData);
+    if (clientSignature.isEmpty())
+    {
+        qCritical() << "Failed to sign pairing secret at stage #4";
+        m_Http.openConnectionToString(m_Http.m_BaseUrlHttp, "unpair", nullptr, REQUEST_TIMEOUT_MS);
+        return PairState::FAILED;
+    }
+
     QByteArray clientPairingSecret;
     clientPairingSecret.append(clientSecretData);
-    clientPairingSecret.append(signMessage(clientSecretData));
+    clientPairingSecret.append(clientSignature);
 
     QString secretRespXml = m_Http.openConnectionToString(m_Http.m_BaseUrlHttp,
                                                           "pair",
