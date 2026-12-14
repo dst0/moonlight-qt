@@ -163,6 +163,7 @@ public:
     bool isSupportedServerVersion;
     // secure-desktop-stream: <sdsVersion>/<sdsHostOs>/<sdsFeatures>/<sdsEncoders>/<sdsAdapters>/<sdsPacked444MaxSize> from serverinfo (DESIGN 3.1)
     int sdsVersion = 0;
+    int sdsPairingVersion = 0;
     QString sdsHostOs;
     QStringList sdsFeatures;
     QStringList sdsEncoders;

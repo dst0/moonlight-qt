@@ -195,7 +195,10 @@ private slots:
         QCOMPARE(restricted.peerVerifyMode(), base.peerVerifyMode());
         QCOMPARE(restricted.protocol(), QSsl::TlsV1_3OrLater);
         QVERIFY(restricted.ellipticCurves().isEmpty());
-        QCOMPARE(restricted.backendConfiguration().value("Groups").toString(), QStringLiteral("MLKEM1024:X25519MLKEM768"));
+        const QString groups = restricted.backendConfiguration().value("Groups").toString();
+        QCOMPARE(groups, CertPinning::cnsa2TlsGroups());
+        QVERIFY(groups.contains(QStringLiteral("MLKEM1024")));
+        QVERIFY(groups.contains(QStringLiteral("X25519MLKEM768")));
         QCOMPARE(restricted.backendConfiguration().value("Ciphersuites").toString(), QStringLiteral("TLS_AES_256_GCM_SHA384"));
 
         // The base configuration is not modified
@@ -395,6 +398,14 @@ private slots:
             QCOMPARE(classicalServer.requestCount, 0);
             QCOMPARE(classicalServer.bytesReceived, 0);
         }
+    }
+    void cnsa2CertComplianceCheck()
+    {
+        const TestCert rsa2048 = TestCerts::makeSelfSigned("RSA 2048 Host");
+        const TestCert p384 = TestCerts::makeSelfSignedP384("P-384 Host");
+        QVERIFY(!CertPinning::isCnsa2CompliantCert(QSslCertificate()));
+        QVERIFY(!CertPinning::isCnsa2CompliantCert(rsa2048.cert()));
+        QVERIFY(CertPinning::isCnsa2CompliantCert(p384.cert()));
     }
 };
 

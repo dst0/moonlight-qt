@@ -153,3 +153,16 @@ TestCert TestCerts::makeLocalhostServerCert(const TestCert& ca, const char* comm
     EVP_PKEY_free(caKey);
     return finish(cert, key);
 }
+
+
+TestCert TestCerts::makeSelfSignedP384(const char* commonName)
+{
+    EVP_PKEY* key = EVP_EC_gen("P-384");
+    check(key != nullptr, "EVP_EC_gen(P-384)");
+    X509* cert = makeCert(key, commonName, nullptr);
+    check(X509_sign(cert, key, EVP_sha384()) > 0, "X509_sign(sha384)");
+    TestCert out{toPem(cert), toPem(key), QSsl::Ec};
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    return out;
+}

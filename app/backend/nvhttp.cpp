@@ -35,7 +35,7 @@ QString sanitizeReplyErrorString(QString errorText, const QUrl& requestUrl, cons
     errorText.remove(kQueryRe);
 
     static const QRegularExpression kSecretParamRe(
-        QStringLiteral("(?:&|\\b)(?:rikey|uniqueid|uuid|clientchallenge|serverchallenge|challenge_response|serverchallengeresp|clientpairingsecret|salt|signature|clientcert)=[^\\s&]*"),
+        QStringLiteral("(?:&|\\b)(?:rikey|uniqueid|uuid|clientchallenge|serverchallenge|challenge_response|serverchallengeresp|clientpairingsecret|salt|signature|clientcert|clientnonce|clientfp|servernonce|serverfp|iv|proof|receipt|payload)=[^\\s&]*"),
         QRegularExpression::CaseInsensitiveOption);
     errorText.remove(kSecretParamRe);
 
@@ -274,12 +274,25 @@ NvHTTP::startApp(QString verb,
                                    "&remoteControllersBitmap="+QString::number(gamepadMask)+
                                    "&gcmap="+QString::number(gamepadMask)+
                                    "&gcpersist="+QString::number(persistGameControllersOnDisconnect ? 1 : 0)+
+                                   ((streamConfig->enableGcmAad || streamConfig->requireCnsa2)
+                                       ? QStringLiteral("&sdsGcmAad=1")
+                                       : QString())+
                                    LiGetLaunchUrlQueryParameters()+
                                    extraQueryParams,
                                    LAUNCH_TIMEOUT_MS);
 
     // Throws if the request failed
     verifyResponseStatus(response);
+
+    if (!isGfe) {
+        const bool hostNegotiatedAad = (getXmlString(response, QStringLiteral("sdsGcmAad")) == QStringLiteral("1"));
+        if (streamConfig->requireCnsa2 && !hostNegotiatedAad) {
+            throw GfeHttpResponseException(403, QStringLiteral("Host does not support mandatory CNSA 2.0 GCM AAD"));
+        }
+        if (!streamConfig->requireCnsa2 && streamConfig->enableGcmAad && !hostNegotiatedAad) {
+            streamConfig->enableGcmAad = false;
+        }
+    }
 
     rtspSessionUrl = getXmlString(response, "sessionUrl0");
 
@@ -506,6 +519,12 @@ NvHTTP::getXmlString(QString xml,
 }
 
 QString
+NvHTTP::effectiveUniqueId() const
+{
+    return m_UseTrueUid ? IdentityManager::get()->getUniqueId() : QStringLiteral("0123456789ABCDEF");
+}
+
+QString
 NvHTTP::openConnectionToString(QUrl baseUrl,
                                QString command,
                                QString arguments,
@@ -531,12 +550,58 @@ NvHTTP::openConnectionToString(QUrl baseUrl,
     return ret;
 }
 
+QString
+NvHTTP::openPairingV2ToString(QString arguments,
+                              int timeoutMs,
+                              bool requireCnsa2,
+                              QSslCertificate& outPeerCert,
+                              NvLogLevel logLevel)
+{
+    QUrl baseUrl = m_BaseUrlHttps;
+    if (baseUrl.port(0) == 0) {
+        baseUrl.setPort(DEFAULT_HTTPS_PORT);
+    }
+    QNetworkReply* reply = openConnectionInternal(baseUrl,
+                                                  QStringLiteral("pair-v2"),
+                                                  arguments,
+                                                  timeoutMs,
+                                                  logLevel,
+                                                  true,
+                                                  requireCnsa2,
+                                                  &outPeerCert);
+    QString ret;
+    if (reply->isOpen()) {
+        QTextStream stream(reply);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        stream.setEncoding(QStringConverter::Utf8);
+#else
+        stream.setCodec("UTF-8");
+#endif
+        ret = stream.readAll();
+    }
+    delete reply;
+    return ret;
+}
+
 QNetworkReply*
 NvHTTP::openConnection(QUrl baseUrl,
                        QString command,
                        QString arguments,
                        int timeoutMs,
                        NvLogLevel logLevel)
+{
+    return openConnectionInternal(baseUrl, command, arguments, timeoutMs, logLevel, false, true, nullptr);
+}
+
+QNetworkReply*
+NvHTTP::openConnectionInternal(QUrl baseUrl,
+                               QString command,
+                               QString arguments,
+                               int timeoutMs,
+                               NvLogLevel logLevel,
+                               bool allowUnpinnedPairing,
+                               bool requireCnsa2,
+                               QSslCertificate* outPeerCert)
 {
     // Port must be set
     Q_ASSERT(baseUrl.port(0) != 0);
@@ -550,7 +615,7 @@ NvHTTP::openConnection(QUrl baseUrl,
     url.setPath("/" + command);
 
     // Use a placeholder UID for GFE allow them to quit games for each other.
-    url.setQuery("uniqueid=" + (m_UseTrueUid ? IdentityManager::get()->getUniqueId() : "0123456789ABCDEF") +
+    url.setQuery("uniqueid=" + effectiveUniqueId() +
                  "&uuid=" + QUuid::createUuid().toRfc4122().toHex() +
                  ((arguments != nullptr) ? ("&" + arguments) : ""));
 
@@ -561,17 +626,21 @@ NvHTTP::openConnection(QUrl baseUrl,
     // Add our client certificate
     QSslConfiguration sslConfig = IdentityManager::get()->getSslConfig();
 
-    // Every HTTPS request strictly pins the host certificate learned during pairing
-    bool pinServerCert = url.scheme() == QStringLiteral("https");
-    if (pinServerCert) {
-        if (m_ServerCert.isNull()) {
-            // We should never make an HTTPS request without a pinned cert
-            if (logLevel >= NvLogLevel::NVLL_ERROR) {
-                qWarning() << "Refusing HTTPS request without a pinned server certificate:" << command;
+    const bool isHttps = url.scheme() == QStringLiteral("https");
+    const bool pinServerCert = isHttps && (!allowUnpinnedPairing || !m_ServerCert.isNull());
+    if (isHttps) {
+        if (pinServerCert) {
+            if (m_ServerCert.isNull()) {
+                // We should never make an HTTPS request without a pinned cert
+                if (logLevel >= NvLogLevel::NVLL_ERROR) {
+                    qWarning() << "Refusing HTTPS request without a pinned server certificate:" << command;
+                }
+                throw GfeHttpResponseException(401, "No pinned server certificate");
             }
-            throw GfeHttpResponseException(401, "No pinned server certificate");
+            sslConfig = CertPinning::restrictToPinned(sslConfig, m_ServerCert);
+        } else {
+            sslConfig = CertPinning::configureCnsa2Tls(sslConfig, false);
         }
-        sslConfig = CertPinning::restrictToPinned(sslConfig, m_ServerCert);
     }
     request.setSslConfiguration(sslConfig);
 
@@ -593,6 +662,8 @@ NvHTTP::openConnection(QUrl baseUrl,
     QNetworkReply* reply = m_Nam->get(request);
     if (pinServerCert) {
         CertPinning::enforce(reply, m_ServerCert);
+    } else if (isHttps && allowUnpinnedPairing) {
+        CertPinning::enforceUnpinnedPairingTls(reply, requireCnsa2);
     }
     QEventLoop loop;
 
@@ -650,7 +721,7 @@ NvHTTP::openConnection(QUrl baseUrl,
         }
 
         if (reply->error() == QNetworkReply::SslHandshakeFailedError ||
-                (pinServerCert && CertPinning::wasRejected(reply))) {
+                (isHttps && CertPinning::wasRejected(reply))) {
             GfeHttpResponseException exception(495, "Server certificate mismatch");
             delete reply;
             throw exception;
@@ -679,14 +750,27 @@ NvHTTP::openConnection(QUrl baseUrl,
         throw GfeHttpResponseException(status, "HTTP redirects are not permitted");
     }
 
-    // Defense in depth: never hand out data from an HTTPS peer that is not the pinned host
-    if (pinServerCert && !CertPinning::matchesPinned(m_ServerCert, reply->sslConfiguration().peerCertificate())) {
+    // Defense in depth: never hand out data from an HTTPS peer that fails TLS policy or pinning
+    const QSslCertificate peerCert = reply->sslConfiguration().peerCertificate();
+    if (pinServerCert && !CertPinning::matchesPinned(m_ServerCert, peerCert)) {
         if (logLevel >= NvLogLevel::NVLL_ERROR) {
             qWarning() << command << "response did not come from the pinned server certificate";
         }
         GfeHttpResponseException exception(495, "Server certificate mismatch");
         delete reply;
         throw exception;
+    }
+    QSslCertificate verifiedUnpinnedPeer;
+    if (isHttps && allowUnpinnedPairing && !pinServerCert) {
+        if (!CertPinning::takeVerifiedUnpinnedPairingPeer(reply, requireCnsa2, &verifiedUnpinnedPeer) ||
+                (!peerCert.isNull() && !CertPinning::matchesPinned(verifiedUnpinnedPeer, peerCert))) {
+            GfeHttpResponseException exception(495, "Server TLS credentials failed pairing security policy");
+            delete reply;
+            throw exception;
+        }
+    }
+    if (outPeerCert != nullptr) {
+        *outPeerCert = (isHttps && allowUnpinnedPairing && !pinServerCert) ? verifiedUnpinnedPeer : peerCert;
     }
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 3, 0)

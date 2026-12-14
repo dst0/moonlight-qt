@@ -834,6 +834,89 @@ private slots:
         QVERIFY(!NvHTTP::parseSdsStreamResolution(outOfBoundsXml, w, h, true));
     }
 
+    void sdsPairingVersionAndGcmAadNegotiation()
+    {
+        const TestCert p384 = TestCerts::makeSelfSignedP384("SdsHost");
+        const QString xmlV2 = QStringLiteral(
+            "<root status_code=\"200\">"
+            "<hostname>host</hostname>"
+            "<uniqueid>12345678-1234-1234-1234-1234567890ab</uniqueid>"
+            "<PairingVersion>2</PairingVersion>"
+            "<sdsVersion>1</sdsVersion>"
+            "<sdsPairingVersion>2</sdsPairingVersion>"
+            "<sdsGcmAad>1</sdsGcmAad>"
+            "</root>");
+        NvHTTP http(NvAddress("127.0.0.1", 47989), 47984, p384.cert(), true);
+        NvComputer comp(http, xmlV2);
+        QCOMPARE(comp.sdsPairingVersion, 2);
+
+        // Mixed-version host omitting sdsGcmAad rejects when requireCnsa2=true and disables AAD when requireCnsa2=false
+        QSslServer httpsSrv;
+        QSslConfiguration srvCfg = QSslConfiguration::defaultConfiguration();
+        srvCfg.setLocalCertificate(p384.cert());
+        srvCfg.setPrivateKey(p384.key());
+        srvCfg.setPeerVerifyMode(QSslSocket::VerifyNone);
+        srvCfg.setProtocol(QSsl::TlsV1_3OrLater);
+        httpsSrv.setSslConfiguration(srvCfg);
+        QVERIFY(httpsSrv.listen(QHostAddress::LocalHost, 0));
+
+        QString lastQuery;
+        QByteArray replyBody = "<root status_code=\"200\"><sessionUrl0>rtspenc://127.0.0.1:48010</sessionUrl0><gamesession>1</gamesession></root>";
+        connect(&httpsSrv, &QSslServer::pendingConnectionAvailable, &httpsSrv, [&]() {
+            while (QTcpSocket* sock = httpsSrv.nextPendingConnection()) {
+                auto* buf = new QByteArray();
+                connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &lastQuery, &replyBody]() {
+                    buf->append(sock->readAll());
+                    if (!buf->contains("\r\n\r\n")) {
+                        return;
+                    }
+                    const int lineEnd = buf->indexOf("\r\n");
+                    lastQuery = QString::fromUtf8(buf->left(lineEnd));
+                    const QByteArray wire =
+                        "HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(replyBody.size()) +
+                        "\r\nConnection: close\r\n\r\n" + replyBody;
+                    sock->write(wire);
+                    sock->disconnectFromHost();
+                    delete buf;
+                });
+                connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        NvHTTP tlsHttp(NvAddress("127.0.0.1", 47989), httpsSrv.serverPort(), p384.cert(), true);
+        STREAM_CONFIGURATION cfg{};
+        cfg.width = 1920;
+        cfg.height = 1080;
+        cfg.fps = 60;
+        cfg.remoteInputAesKeyLength = 32;
+        memset(cfg.remoteInputAesKey256, 0x33, sizeof(cfg.remoteInputAesKey256));
+        cfg.requireCnsa2 = true;
+        cfg.enableGcmAad = true;
+
+        QString rtspUrl;
+        bool rejectedMissingAad = false;
+        try {
+            tlsHttp.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false, rtspUrl);
+        } catch (const GfeHttpResponseException& e) {
+            rejectedMissingAad = (e.getStatusCode() == 403);
+        }
+        QVERIFY(rejectedMissingAad);
+        QVERIFY(lastQuery.contains(QStringLiteral("sdsGcmAad=1")));
+
+        // Mixed-version compatibility when requireCnsa2=false disables enableGcmAad gracefully
+        cfg.requireCnsa2 = false;
+        cfg.enableGcmAad = true;
+        tlsHttp.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false, rtspUrl);
+        QVERIFY(!cfg.enableGcmAad);
+
+        // When host returns <sdsGcmAad>1</sdsGcmAad>, requireCnsa2=true succeeds and keeps enableGcmAad=true
+        replyBody = "<root status_code=\"200\"><sessionUrl0>rtspenc://127.0.0.1:48010</sessionUrl0><gamesession>1</gamesession><sdsGcmAad>1</sdsGcmAad></root>";
+        cfg.requireCnsa2 = true;
+        cfg.enableGcmAad = true;
+        tlsHttp.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false, rtspUrl);
+        QVERIFY(cfg.enableGcmAad);
+    }
+
 private:
     void respond(QTcpServer& server, int& count, const QByteArray& response)
     {

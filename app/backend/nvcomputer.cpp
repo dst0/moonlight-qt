@@ -322,6 +322,9 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     // secure-desktop-stream feature discovery (DESIGN 3.1). The authoritative per-client
     // answer comes from /sds/v1/capabilities once a stream is up.
     this->sdsVersion = qMax(0, NvHTTP::getXmlString(serverInfo, "sdsVersion").toInt());
+    this->sdsPairingVersion = qMax(
+        qMax(0, NvHTTP::getXmlString(serverInfo, "sdsPairingVersion").toInt()),
+        qMax(0, NvHTTP::getXmlString(serverInfo, "PairingVersion").toInt()));
     this->sdsHostOs.clear();
     this->sdsFeatures.clear();
     this->sdsEncoders.clear();
@@ -883,6 +886,7 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(maxLumaPixelsHEVC);
     ASSIGN_IF_CHANGED(gpuModel);
     ASSIGN_IF_CHANGED(sdsVersion);
+    ASSIGN_IF_CHANGED(sdsPairingVersion);
     ASSIGN_IF_CHANGED(sdsHostOs);
     ASSIGN_IF_CHANGED(sdsFeatures);
     ASSIGN_IF_CHANGED(sdsEncoders);
