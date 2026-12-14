@@ -8,10 +8,11 @@
 struct TestCert
 {
     QByteArray certPem;
-    QByteArray keyPem;  // traditional ("BEGIN RSA PRIVATE KEY") PEM
+    QByteArray keyPem;
+    QSsl::KeyAlgorithm keyAlg = QSsl::Rsa;
 
     QSslCertificate cert() const { return QSslCertificate(certPem, QSsl::Pem); }
-    QSslKey key() const { return QSslKey(keyPem, QSsl::Rsa, QSsl::Pem); }
+    QSslKey key() const { return QSslKey(keyPem, keyAlg, QSsl::Pem); }
 };
 
 namespace TestCerts
@@ -19,6 +20,7 @@ namespace TestCerts
 
 // Self-signed certificate without subjectAltName, like a Sunshine/GFE host certificate
 TestCert makeSelfSigned(const char* commonName);
+TestCert makeSelfSignedP384(const char* commonName);
 
 // Certificate authority (basicConstraints CA:TRUE)
 TestCert makeCa(const char* commonName);

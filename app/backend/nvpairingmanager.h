@@ -19,12 +19,22 @@ public:
 
     explicit NvPairingManager(NvComputer* computer);
 
+    explicit NvPairingManager(NvAddress address,
+                              uint16_t httpsPort,
+                              bool useTrueUid = true,
+                              int serverPairingVersion = 2);
+
     ~NvPairingManager();
 
     PairState
-    pair(QString appVersion, QString pin, QSslCertificate& serverCert);
+    pair(QString appVersion, QString pin, QSslCertificate& serverCert, bool requireCnsa2 = true);
 
 private:
+    PairState
+    pairV2(QString pin, QSslCertificate& serverCert, bool requireCnsa2);
+
+    PairState
+    pairLegacy(QString appVersion, QString pin, QSslCertificate& serverCert);
     QByteArray
     generateRandomBytes(int length);
 
@@ -50,6 +60,7 @@ private:
     signMessage(const QByteArray& message);
 
     NvHTTP m_Http;
+    int m_ServerPairingVersion = 0;
     X509* m_Cert;
     EVP_PKEY* m_PrivateKey;
 };

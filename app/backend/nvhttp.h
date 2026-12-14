@@ -135,11 +135,21 @@ public:
                         QString tagName);
 
     QString
+    effectiveUniqueId() const;
+
+    QString
     openConnectionToString(QUrl baseUrl,
                            QString command,
                            QString arguments,
                            int timeoutMs,
                            NvLogLevel logLevel = NvLogLevel::NVLL_VERBOSE);
+
+    QString
+    openPairingV2ToString(QString arguments,
+                          int timeoutMs,
+                          bool requireCnsa2,
+                          QSslCertificate& outPeerCert,
+                          NvLogLevel logLevel = NvLogLevel::NVLL_VERBOSE);
 
     void setServerCert(QSslCertificate serverCert);
     void setAddress(NvAddress address);
@@ -210,6 +220,16 @@ private:
                    QString arguments,
                    int timeoutMs,
                    NvLogLevel logLevel);
+
+    QNetworkReply*
+    openConnectionInternal(QUrl baseUrl,
+                           QString command,
+                           QString arguments,
+                           int timeoutMs,
+                           NvLogLevel logLevel,
+                           bool allowUnpinnedPairing,
+                           bool requireCnsa2,
+                           QSslCertificate* outPeerCert);
 
     NvAddress m_Address;
     QNetworkAccessManager* m_Nam;

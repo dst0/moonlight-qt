@@ -744,6 +744,7 @@ void Session::clearStreamSecrets()
     OPENSSL_cleanse(m_StreamConfig.remoteInputAesKey256, sizeof(m_StreamConfig.remoteInputAesKey256));
     m_StreamConfig.remoteInputAesKeyLength = 0;
     m_StreamConfig.requireCnsa2 = false;
+    m_StreamConfig.enableGcmAad = false;
     OPENSSL_cleanse(m_StreamConfig.remoteInputAesIv, sizeof(m_StreamConfig.remoteInputAesIv));
 }
 
@@ -916,6 +917,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
     }
     m_StreamConfig.remoteInputAesKeyLength = sizeof(m_StreamConfig.remoteInputAesKey256);
     m_StreamConfig.requireCnsa2 = true;
+    m_StreamConfig.enableGcmAad = true;
     memcpy(m_StreamConfig.remoteInputAesKey, m_StreamConfig.remoteInputAesKey256, sizeof(m_StreamConfig.remoteInputAesKey));
 
     // secure-desktop-stream: request the microphone stream only when the user enabled it and

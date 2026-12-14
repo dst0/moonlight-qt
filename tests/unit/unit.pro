@@ -39,6 +39,7 @@ SOURCES += \
     tst_lanpolicy.cpp \
     tst_sourcepolicy.cpp \
     tst_nvhttp.cpp \
+    tst_pairing.cpp \
     tst_updatemanager.cpp \
     tst_preferences.cpp \
     tst_qmlsafety.cpp \
