@@ -221,8 +221,14 @@ private slots:
             if (!m_Socket || m_Stopped.load(std::memory_order_acquire)) {
                 return;
             }
-            if (!CertPinning::matchesPinned(m_Cfg.serverCert, m_Socket->peerCertificate())) {
+            const QSslConfiguration negotiatedCfg = m_Socket->sslConfiguration();
+            if (!CertPinning::matchesPinned(m_Cfg.serverCert, negotiatedCfg.peerCertificate())) {
                 m_Owner->setPinFailure(QStringLiteral("Peer certificate does not match pinned host certificate"));
+                m_Socket->abort();
+                return;
+            }
+            if (!CertPinning::meetsCnsa2TransportPolicy(negotiatedCfg)) {
+                m_Owner->setPinFailure(QStringLiteral("Lossless TLS session violates CNSA 2.0 protocol/cipher policy"));
                 m_Socket->abort();
                 return;
             }

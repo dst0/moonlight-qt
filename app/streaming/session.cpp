@@ -906,14 +906,17 @@ bool Session::initialize(QQuickWindow* qtWindow)
                 "Video bitrate: %d kbps",
                 m_StreamConfig.bitrate);
 
-    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesKey256),
-               sizeof(m_StreamConfig.remoteInputAesKey256));
+    if (RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesKey256),
+                   sizeof(m_StreamConfig.remoteInputAesKey256)) != 1 ||
+        RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesIv), 4) != 1) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Failed to generate CSPRNG stream session keys");
+        SDL_DestroyWindow(testWindow);
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return false;
+    }
     m_StreamConfig.remoteInputAesKeyLength = sizeof(m_StreamConfig.remoteInputAesKey256);
     m_StreamConfig.requireCnsa2 = true;
     memcpy(m_StreamConfig.remoteInputAesKey, m_StreamConfig.remoteInputAesKey256, sizeof(m_StreamConfig.remoteInputAesKey));
-
-    // Only the first 4 bytes are populated in the RI key IV
-    RAND_bytes(reinterpret_cast<unsigned char*>(m_StreamConfig.remoteInputAesIv), 4);
 
     // secure-desktop-stream: request the microphone stream only when the user enabled it and
     // macOS access is not denied. moonlight-common-c sets it up only if the host offers it.

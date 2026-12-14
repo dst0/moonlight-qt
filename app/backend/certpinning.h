@@ -36,6 +36,9 @@ QSslConfiguration restrictToPinned(const QSslConfiguration& base, const QSslCert
 //    peer certificate matchesPinned(). wasRejected() then returns true.
 void enforce(QNetworkReply* reply, const QSslCertificate& pinned);
 
+// Returns true if the negotiated TLS session uses TLS 1.3 and AES-256-GCM.
+bool meetsCnsa2TransportPolicy(const QSslConfiguration& config);
+
 // True if enforce() aborted the reply because the peer certificate did not match.
 bool wasRejected(const QNetworkReply* reply);
 

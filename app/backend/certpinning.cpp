@@ -46,6 +46,15 @@ QSslConfiguration CertPinning::restrictToPinned(const QSslConfiguration& base, c
     return config;
 }
 
+bool CertPinning::meetsCnsa2TransportPolicy(const QSslConfiguration& cfg)
+{
+    const QSslCipher cipher = cfg.sessionCipher();
+    return cfg.sessionProtocol() == QSsl::TlsV1_3 &&
+           !cipher.isNull() &&
+           cipher.usedBits() >= 256 &&
+           cipher.name().contains(QLatin1String("AES_256_GCM"), Qt::CaseInsensitive);
+}
+
 void CertPinning::enforce(QNetworkReply* reply, const QSslCertificate& pinned)
 {
     QObject::connect(reply, &QNetworkReply::sslErrors, reply,
@@ -73,10 +82,7 @@ void CertPinning::enforce(QNetworkReply* reply, const QSslCertificate& pinned)
             reply->abort();
             return;
         }
-        const QSslCipher cipher = cfg.sessionCipher();
-        if (cfg.sessionProtocol() != QSsl::TlsV1_3 ||
-                cipher.isNull() || cipher.usedBits() < 256 ||
-                !cipher.name().contains(QLatin1String("AES_256_GCM"), Qt::CaseInsensitive)) {
+        if (!meetsCnsa2TransportPolicy(cfg)) {
             qWarning() << "Rejecting TLS connection failing CNSA 2.0 protocol/cipher policy to"
                        << reply->url().host();
             reply->setProperty(REJECTED_PROPERTY, true);
