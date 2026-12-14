@@ -621,7 +621,7 @@ bool verifyWithDigestDerCert(const QByteArray& certDer,
                                reinterpret_cast<const unsigned char*>(message.constData()),
                                static_cast<size_t>(message.size())) == 1 &&
         EVP_DigestVerifyFinal(ctx,
-                              reinterpret_cast<const unsigned char*>(const_cast<char*>(signature.constData())),
+                              const_cast<unsigned char*>(reinterpret_cast<const unsigned char*>(signature.constData())),
                               static_cast<size_t>(signature.size())) == 1;
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
     EVP_MD_CTX_destroy(ctx);
