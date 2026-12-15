@@ -745,6 +745,7 @@ void Session::clearStreamSecrets()
     m_StreamConfig.remoteInputAesKeyLength = 0;
     m_StreamConfig.requireCnsa2 = false;
     m_StreamConfig.enableGcmAad = false;
+    m_StreamConfig.enableChannelKdf = false;
     OPENSSL_cleanse(m_StreamConfig.remoteInputAesIv, sizeof(m_StreamConfig.remoteInputAesIv));
 }
 

@@ -462,6 +462,11 @@ private slots:
             QVERIFY(!settings.contains(QStringLiteral("key_legacy_backup")));
 #else
             QCOMPARE(settings.value(QStringLiteral("key_legacy_backup")).toByteArray(), legacyRsa.keyPem);
+            QSettings diskReader(iniPath, QSettings::IniFormat);
+            QCOMPARE(diskReader.value(QStringLiteral("certificate")).toByteArray(), rotatedCertPem);
+            QCOMPARE(diskReader.value(QStringLiteral("key")).toByteArray(), im.getPrivateKey());
+            QCOMPARE(diskReader.value(QStringLiteral("certificate_legacy_backup")).toByteArray(), legacyRsa.certPem);
+            QCOMPARE(diskReader.value(QStringLiteral("key_legacy_backup")).toByteArray(), legacyRsa.keyPem);
 #endif
         }
 

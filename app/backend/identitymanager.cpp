@@ -118,17 +118,38 @@ void IdentityManager::createCredentials(QSettings& settings)
     }
 
 #ifdef Q_OS_DARWIN
-    // The private key is persisted only in the Keychain. Store it before the certificate:
-    // if we are interrupted in between, the old certificate no longer matches the new key
-    // and the next start either migrates the old plaintext key or regenerates.
+    // Preserve any prior Keychain key so a failed SER_CERT sync rolls back atomically.
+    QByteArray previousKeychainKey;
+    const Keychain::Status prevStatus = Keychain::read(m_KeychainService, Keychain::ClientKeyAccount, previousKeychainKey);
+    if (prevStatus == Keychain::Status::Error) {
+        previousKeychainKey.fill('\0');
+        previousKeychainKey.clear();
+    }
+
     storeKeychainPrivateKey(m_CachedPrivateKey);
     settings.setValue(SER_CERT, m_CachedPemCert);
+    settings.sync();
+    if (settings.status() != QSettings::NoError || settings.value(SER_CERT).toByteArray() != m_CachedPemCert) {
+        if (prevStatus == Keychain::Status::Ok && !previousKeychainKey.isEmpty()) {
+            QString rollbackError;
+            if (Keychain::write(m_KeychainService, Keychain::ClientKeyAccount, previousKeychainKey, &rollbackError) != Keychain::Status::Ok) {
+                qWarning() << "Failed to roll back macOS Keychain client private key:" << rollbackError;
+            }
+        }
+        previousKeychainKey.fill('\0');
+        qFatal("Unable to persist client certificate to settings (status %d)", (int)settings.status());
+    }
+    previousKeychainKey.fill('\0');
     removePlaintextKey(settings);
 
     qInfo() << "Wrote new identity credentials (private key in the macOS Keychain)";
 #else
     settings.setValue(SER_CERT, m_CachedPemCert);
     settings.setValue(SER_KEY, m_CachedPrivateKey);
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        qFatal("Unable to persist client identity credentials to settings (status %d)", (int)settings.status());
+    }
 
     qInfo() << "Wrote new identity credentials to settings";
 #endif
@@ -201,6 +222,21 @@ QByteArray IdentityManager::loadKeychainPrivateKey(QSettings& settings)
         removePlaintextKey(settings);
         keychainKey.fill('\0');
         return plaintextKey;
+    }
+
+    // Recover cleanly if a previous legacy->P-384 rotation crashed after updating ClientKeyAccount
+    // before SER_CERT was flushed, using the matching legacy backup pair.
+    const QByteArray backupCert = settings.value(SER_CERT_LEGACY_BACKUP).toByteArray();
+    if (!m_CachedPemCert.isEmpty() && m_CachedPemCert == backupCert) {
+        QByteArray backupKey;
+        if (Keychain::read(m_KeychainService, Keychain::ClientKeyLegacyBackupAccount, backupKey) == Keychain::Status::Ok &&
+                isMatchingKeyPair(m_CachedPemCert, backupKey)) {
+            qWarning() << "Recovering interrupted legacy identity rotation from Keychain backup";
+            keychainKey.fill('\0');
+            plaintextKey.fill('\0');
+            return backupKey;
+        }
+        backupKey.fill('\0');
     }
 
     if (status == Keychain::Status::Ok) {
@@ -297,7 +333,6 @@ IdentityManager::IdentityManager(QSettings& settings, const QString& keychainSer
     }
     else if (!CertPinning::isCnsa2CompliantCert(getSslCertificate())) {
         qWarning() << "Loaded non-CNSA-2.0 client identity certificate; backing up legacy credentials and regenerating ECDSA P-384 identity";
-        settings.setValue(SER_CERT_LEGACY_BACKUP, m_CachedPemCert);
 #ifdef Q_OS_DARWIN
         QString backupError;
         if (Keychain::write(m_KeychainService, Keychain::ClientKeyLegacyBackupAccount, m_CachedPrivateKey, &backupError) != Keychain::Status::Ok) {
@@ -306,6 +341,8 @@ IdentityManager::IdentityManager(QSettings& settings, const QString& keychainSer
 #else
         settings.setValue(SER_KEY_LEGACY_BACKUP, m_CachedPrivateKey);
 #endif
+        settings.setValue(SER_CERT_LEGACY_BACKUP, m_CachedPemCert);
+        settings.sync();
         m_CachedPrivateKey.fill('\0');
         m_CachedPrivateKey.clear();
         m_CachedPemCert.clear();

@@ -43,7 +43,7 @@ private:
             serverCert = m_Computer->serverCert;
             useTrueUid = !m_Computer->isNvidiaServerSoftware;
             if (!serverCert.isNull()) {
-                httpsPort = m_Computer->activeHttpsPort ? m_Computer->activeHttpsPort : DEFAULT_HTTPS_PORT;
+                httpsPort = m_Computer->activeHttpsPort ? m_Computer->activeHttpsPort : NvHTTP::inferHttpsPort(address.port(), 0);
             }
         }
         NvHTTP http(address, httpsPort, serverCert, useTrueUid, nam);
