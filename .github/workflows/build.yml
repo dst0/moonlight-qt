@@ -53,33 +53,30 @@ jobs:
           submodules: 'recursive'
           fetch-depth: 1
 
-      - name: Install build dependencies
+      - name: Run Unit and SDS Tests (Ubuntu 26.04 / OpenSSL 3.5+)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev libsdl2-dev libsdl2-ttf-dev libvulkan-dev \
-            libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev
-
-      - name: Install Qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          cache: true
-          set-env: true
-          add-tools-to-path: true
-          version: '6.11.2'
-          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
-
-      - name: Run Unit and SDS Tests
-        run: |
-          QMAKE_BIN=$(command -v qmake6 || command -v qmake)
-          mkdir -p build/tests-unit build/tests-sds
-          pushd build/tests-unit
-          "$QMAKE_BIN" ../../tests/unit/unit.pro CONFIG+=release
-          make -j"$(nproc)"
-          SDS_SOURCE_ROOT="$GITHUB_WORKSPACE" QT_QPA_PLATFORM=offscreen ./moonlight-unit-tests
-          popd
-          pushd build/tests-sds
-          "$QMAKE_BIN" ../../tests/sds/sds.pro CONFIG+=release
-          make -j"$(nproc)"
-          QT_QPA_PLATFORM=offscreen ./sds_tests
-          popd
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e SDS_SOURCE_ROOT=/src \
+            -e QT_QPA_PLATFORM=offscreen \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            ubuntu:26.04 bash -lc '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential pkg-config qt6-base-dev qt6-declarative-dev \
+                qt6-svg-dev qml6-module-qtquick qml6-module-qtquick-controls \
+                qml6-module-qtquick-templates qml6-module-qtquick-layouts \
+                qml6-module-qtquick-window qml6-module-qtquick-dialogs \
+                libssl-dev libsdl2-dev libvulkan-dev libgl1-mesa-dev \
+                libegl1-mesa-dev libxkbcommon-dev
+              mkdir -p /tmp/build/tests-unit /tmp/build/tests-sds
+              cd /tmp/build/tests-unit
+              qmake6 /src/tests/unit/unit.pro CONFIG+=release
+              make -j"$(nproc)"
+              ./moonlight-unit-tests
+              cd /tmp/build/tests-sds
+              qmake6 /src/tests/sds/sds.pro CONFIG+=release
+              make -j"$(nproc)"
+              ./sds_tests
+            '

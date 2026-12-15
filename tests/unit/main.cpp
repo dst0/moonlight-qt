@@ -1,7 +1,10 @@
+#include <QAtomicInt>
 #include <QGuiApplication>
 #include <QtGlobal>
 
 #include "tests.h"
+
+QAtomicInt g_AsyncLoggingEnabled;
 
 int main(int argc, char** argv)
 {
