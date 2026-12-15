@@ -43,3 +43,43 @@ jobs:
     uses: ./.github/workflows/build-win-mac.yml
     with:
       ci_version: ${{ needs.setup.outputs.ci_version }}
+
+  unit-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libsdl2-dev libsdl2-ttf-dev libvulkan-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          cache: true
+          set-env: true
+          add-tools-to-path: true
+          version: '6.11.2'
+          aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
+
+      - name: Run Unit and SDS Tests
+        run: |
+          QMAKE_BIN=$(command -v qmake6 || command -v qmake)
+          mkdir -p build/tests-unit build/tests-sds
+          pushd build/tests-unit
+          "$QMAKE_BIN" ../../tests/unit/unit.pro CONFIG+=release
+          make -j"$(nproc)"
+          SDS_SOURCE_ROOT="$GITHUB_WORKSPACE" QT_QPA_PLATFORM=offscreen ./moonlight-unit-tests
+          popd
+          pushd build/tests-sds
+          "$QMAKE_BIN" ../../tests/sds/sds.pro CONFIG+=release
+          make -j"$(nproc)"
+          QT_QPA_PLATFORM=offscreen ./sds_tests
+          popd

@@ -32,7 +32,7 @@ jobs:
             qml6-module-qtqml-workerscript qml6-module-qtquick-window qml6-module-qtquick qml6-module-qtquick-dialogs python3-pip nasm libgbm-dev libdrm-dev libfreetype-dev libasound2-dev \
             libdbus-1-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libglu1-mesa-dev libibus-1.0-dev libpulse-dev libudev-dev libx11-dev libxcursor-dev \
             libxext-dev libxi-dev libxinerama-dev libxkbcommon-dev libxrandr-dev libxss-dev libxt-dev libxv-dev libxxf86vm-dev libxcb-dri3-dev libx11-xcb-dev \
-            libxfixes-dev libxtst-dev wayland-protocols libopus-dev libvdpau-dev libgl-dev libpipewire-0.3-dev liburing-dev libssl-dev vulkan-sdk cmake
+            libxfixes-dev libxtst-dev wayland-protocols libopus-dev libvdpau-dev libgl-dev libpipewire-0.3-dev liburing-dev vulkan-sdk cmake
           sudo pip3 install meson
           mkdir -p dep_root/{bin,include,lib}
           echo "DEP_ROOT=$PWD/dep_root" >> "${GITHUB_ENV}"
@@ -150,22 +150,6 @@ jobs:
           wget https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
           wget https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
           chmod +x linuxdeploy*.AppImage
-
-      - name: Run Unit Tests
-        run: |
-          sudo ldconfig
-          mkdir -p build/tests-unit build/tests-sds
-          pushd build/tests-unit
-          qmake6 ../../tests/unit/unit.pro
-          make -j$(nproc)
-          SDS_SOURCE_ROOT="$GITHUB_WORKSPACE" QT_QPA_PLATFORM=offscreen ./moonlight-unit-tests
-          popd
-          pushd build/tests-sds
-          qmake6 ../../tests/sds/sds.pro
-          make -j$(nproc)
-          QT_QPA_PLATFORM=offscreen ./sds_tests
-          popd
-          rm -rf build/tests-unit build/tests-sds
 
       - name: Build Binaries
         run: |
