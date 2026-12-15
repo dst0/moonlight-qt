@@ -32,7 +32,9 @@ int runUpdateManagerTests(int argc, char** argv);
 int runKeychainTests(int argc, char** argv);
 int runMetalYCoCgRTests(int argc, char** argv);
 int runMetalRefinementTests(int argc, char** argv);
+#ifdef SDS_HAVE_SUNSHINE_METAL_SHADER
 int runMetalLosslessTests(int argc, char** argv);
+#endif
 #endif
 #ifdef Q_OS_LINUX
 int runVulkanLosslessTests(int argc, char** argv);

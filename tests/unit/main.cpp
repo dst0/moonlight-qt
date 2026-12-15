@@ -1,7 +1,11 @@
+#include <QAtomicInt>
 #include <QGuiApplication>
+#include <QSslSocket>
 #include <QtGlobal>
 
 #include "tests.h"
+
+QAtomicInt g_AsyncLoggingEnabled;
 
 int main(int argc, char** argv)
 {
@@ -24,6 +28,11 @@ int main(int argc, char** argv)
         qputenv("QT_QPA_PLATFORM", "offscreen");
     }
     QGuiApplication app(argc, argv);
+#if defined(Q_OS_DARWIN) && QT_VERSION >= QT_VERSION_CHECK(6, 1, 0)
+    if (QSslSocket::availableBackends().contains(QStringLiteral("openssl"))) {
+        QSslSocket::setActiveBackend(QStringLiteral("openssl"));
+    }
+#endif
 
     int failures = 0;
     failures += runLanPolicyTests(argc, argv) != 0;
@@ -36,7 +45,9 @@ int main(int argc, char** argv)
     failures += runKeychainTests(argc, argv) != 0;
     failures += runMetalYCoCgRTests(argc, argv) != 0;
     failures += runMetalRefinementTests(argc, argv) != 0;
+#ifdef SDS_HAVE_SUNSHINE_METAL_SHADER
     failures += runMetalLosslessTests(argc, argv) != 0;
+#endif
 #endif
 #ifdef Q_OS_LINUX
     failures += runVulkanLosslessTests(argc, argv) != 0;

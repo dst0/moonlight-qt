@@ -325,6 +325,8 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
     this->sdsPairingVersion = qMax(
         qMax(0, NvHTTP::getXmlString(serverInfo, "sdsPairingVersion").toInt()),
         qMax(0, NvHTTP::getXmlString(serverInfo, "PairingVersion").toInt()));
+    this->sdsChannelKdf = (NvHTTP::getXmlString(serverInfo, "sdsChannelKdf") == QLatin1String("1"));
+    this->sdsCnsa2Required = (NvHTTP::getXmlString(serverInfo, "sdsCnsa2Required") == QLatin1String("1"));
     this->sdsHostOs.clear();
     this->sdsFeatures.clear();
     this->sdsEncoders.clear();
@@ -887,6 +889,8 @@ bool NvComputer::update(const NvComputer& that)
     ASSIGN_IF_CHANGED(gpuModel);
     ASSIGN_IF_CHANGED(sdsVersion);
     ASSIGN_IF_CHANGED(sdsPairingVersion);
+    ASSIGN_IF_CHANGED(sdsChannelKdf);
+    ASSIGN_IF_CHANGED(sdsCnsa2Required);
     ASSIGN_IF_CHANGED(sdsHostOs);
     ASSIGN_IF_CHANGED(sdsFeatures);
     ASSIGN_IF_CHANGED(sdsEncoders);

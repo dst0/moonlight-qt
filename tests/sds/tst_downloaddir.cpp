@@ -15,10 +15,10 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 #ifdef Q_OS_DARWIN
 #include <pwd.h>
-#include <sys/time.h>
 #endif
 #endif
 

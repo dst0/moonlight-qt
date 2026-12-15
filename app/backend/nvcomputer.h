@@ -164,6 +164,8 @@ public:
     // secure-desktop-stream: <sdsVersion>/<sdsHostOs>/<sdsFeatures>/<sdsEncoders>/<sdsAdapters>/<sdsPacked444MaxSize> from serverinfo (DESIGN 3.1)
     int sdsVersion = 0;
     int sdsPairingVersion = 0;
+    bool sdsChannelKdf = false;
+    bool sdsCnsa2Required = false;
     QString sdsHostOs;
     QStringList sdsFeatures;
     QStringList sdsEncoders;

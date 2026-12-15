@@ -6,9 +6,6 @@
 #include "streaming/video/lossless_render_slots.h"
 #include "test_metal_lossless.h"
 
-#include <QAtomicInt>
-QAtomicInt g_AsyncLoggingEnabled;
-
 #define SDS_LOSSLESS_NO_BOOST_LOG 1
 #include "../../../sunshine/src/sds/lossless_gpu_metal.mm"
 

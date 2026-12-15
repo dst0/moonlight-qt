@@ -236,12 +236,20 @@ private slots:
             f.write("openssl_conf = openssl_init\n[openssl_init]\nalg_section = evp_properties\n"
                     "[evp_properties]\ndefault_properties = \"fips=yes\"\n");
         }
-        // A second libcrypto (the bundle carries libcrypto.3 for FFmpeg next to libcrypto.4)
+        // A second libcrypto (e.g. FFmpeg's libcrypto.3 alongside openssl@4's libcrypto.4)
         QString extra;
+        QString linkedLibcrypto;
+#ifdef Q_OS_UNIX
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<const void*>(&OPENSSL_init_crypto), &info) != 0 && info.dli_fname != nullptr) {
+            linkedLibcrypto = QFileInfo(QString::fromUtf8(info.dli_fname)).canonicalFilePath();
+        }
+#endif
         for (const char* candidate : { "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
                                        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib" }) {
-            if (QFile::exists(QString::fromLatin1(candidate))) {
-                extra = QString::fromLatin1(candidate);
+            const QString cand = QFileInfo(QString::fromLatin1(candidate)).canonicalFilePath();
+            if (!cand.isEmpty() && QFile::exists(cand) && cand != linkedLibcrypto) {
+                extra = cand;
                 break;
             }
         }
@@ -398,6 +406,11 @@ int runOpenSslProbe(const char* cnf, bool policy, const char* extraLib)
     char arg0[] = "sds-openssl-probe";
     char* argv[] = { arg0, nullptr };
     QCoreApplication app(argc, argv);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 1, 0)
+    if (QSslSocket::availableBackends().contains(QStringLiteral("openssl"))) {
+        QSslSocket::setActiveBackend(QStringLiteral("openssl"));
+    }
+#endif
     const bool qtTls = QSslSocket::supportsSsl(); // Qt's OpenSSL backend initializes OpenSSL
     OPENSSL_init_ssl(0, nullptr);
     OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CONFIG, nullptr);

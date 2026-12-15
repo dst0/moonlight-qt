@@ -151,7 +151,6 @@ HEADERS += \
 macx {
     PKGCONFIG += SDL2_ttf
     HEADERS += \
-        test_metal_lossless.h \
         test_metal_refinement.h \
         test_metal_ycocgr.h \
         $$APP_DIR/streaming/streamutils.h \
@@ -162,7 +161,6 @@ macx {
         $$APP_DIR/streaming/video/overlaymanager.h
     SOURCES += \
         tst_keychain.cpp \
-        test_metal_lossless.mm \
         test_metal_refinement.mm \
         test_metal_ycocgr.mm \
         $$APP_DIR/backend/keychain_mac.cpp \
@@ -171,6 +169,11 @@ macx {
         $$APP_DIR/streaming/video/clientgpumetrics.cpp \
         $$APP_DIR/streaming/video/lossless_metal.mm \
         $$APP_DIR/streaming/video/overlaymanager.cpp
+    exists($$PWD/../../../sunshine/src/sds/lossless_gpu_metal.mm) {
+        DEFINES += SDS_HAVE_SUNSHINE_METAL_SHADER
+        HEADERS += test_metal_lossless.h
+        SOURCES += test_metal_lossless.mm
+    }
     LIBS += -framework Security -framework CoreFoundation -framework Metal -framework Foundation -framework Cocoa -framework QuartzCore -framework CoreGraphics
 } else {
     SOURCES += $$APP_DIR/backend/windowactivation.cpp

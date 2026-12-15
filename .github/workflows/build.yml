@@ -43,3 +43,40 @@ jobs:
     uses: ./.github/workflows/build-win-mac.yml
     with:
       ci_version: ${{ needs.setup.outputs.ci_version }}
+
+  unit-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+          fetch-depth: 1
+
+      - name: Run Unit and SDS Tests (Ubuntu 26.04 / OpenSSL 3.5+)
+        run: |
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e SDS_SOURCE_ROOT=/src \
+            -e QT_QPA_PLATFORM=offscreen \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            ubuntu:26.04 bash -lc '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential pkg-config qt6-base-dev qt6-declarative-dev \
+                qt6-svg-dev qml6-module-qtquick qml6-module-qtquick-controls \
+                qml6-module-qtquick-templates qml6-module-qtquick-layouts \
+                qml6-module-qtquick-window qml6-module-qtquick-dialogs \
+                libssl-dev libsdl2-dev libvulkan-dev libgl1-mesa-dev \
+                libegl1-mesa-dev libxkbcommon-dev
+              mkdir -p /tmp/build/tests-unit /tmp/build/tests-sds
+              cd /tmp/build/tests-unit
+              qmake6 /src/tests/unit/unit.pro CONFIG+=release
+              make -j"$(nproc)"
+              ./moonlight-unit-tests
+              cd /tmp/build/tests-sds
+              qmake6 /src/tests/sds/sds.pro CONFIG+=release
+              make -j"$(nproc)"
+              ./sds_tests
+            '
