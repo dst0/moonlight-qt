@@ -113,7 +113,10 @@ jobs:
       - name: Run Unit Tests (macOS)
         if: runner.os == 'macOS'
         run: |
-          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          export PKG_CONFIG_PATH="${OPENSSL_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export DYLD_LIBRARY_PATH="${OPENSSL_PREFIX}/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          echo "Qt TLS plugins: $(ls -1 "${QT_PLUGIN_PATH:-}/tls" 2>/dev/null || echo none)"
           mkdir -p build/tests-unit build/tests-sds
           pushd build/tests-unit
           qmake ../../tests/unit/unit.pro CONFIG+=release

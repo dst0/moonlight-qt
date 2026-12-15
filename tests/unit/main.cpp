@@ -1,5 +1,6 @@
 #include <QAtomicInt>
 #include <QGuiApplication>
+#include <QSslSocket>
 #include <QtGlobal>
 
 #include "tests.h"
@@ -27,6 +28,11 @@ int main(int argc, char** argv)
         qputenv("QT_QPA_PLATFORM", "offscreen");
     }
     QGuiApplication app(argc, argv);
+#if defined(Q_OS_DARWIN) && QT_VERSION >= QT_VERSION_CHECK(6, 1, 0)
+    if (QSslSocket::availableBackends().contains(QStringLiteral("openssl"))) {
+        QSslSocket::setActiveBackend(QStringLiteral("openssl"));
+    }
+#endif
 
     int failures = 0;
     failures += runLanPolicyTests(argc, argv) != 0;

@@ -14,6 +14,7 @@
 #include <QMutex>
 #include <QtDebug>
 #include <QNetworkProxyFactory>
+#include <QSslSocket>
 #include <QPalette>
 #include <QFont>
 #include <QCursor>
@@ -975,6 +976,12 @@ int main(int argc, char *argv[])
     StartupHardening::restrictLibraryPaths();
 
 #ifdef Q_OS_DARWIN
+#if QT_VERSION >= QT_VERSION_CHECK(6, 1, 0)
+    // Prefer OpenSSL over Apple SecureTransport (which lacks TLS 1.3 and ML-KEM)
+    if (QSslSocket::availableBackends().contains(QStringLiteral("openssl"))) {
+        QSslSocket::setActiveBackend(QStringLiteral("openssl"));
+    }
+#endif
     // macOS defaults "Keyboard navigation" to text fields and lists only, which
     // prevents Tab (and the gamepad navigation that synthesizes it) from moving
     // focus between non-text controls on the settings page. Force Tab to reach

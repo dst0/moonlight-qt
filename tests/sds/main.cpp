@@ -1,6 +1,7 @@
 // secure-desktop-stream client tests. Set SDS_TEST_ONLY to a suite name to run one suite.
 
 #include <QByteArray>
+#include <QSslSocket>
 #include <QtGlobal>
 #if defined(Q_OS_DARWIN)
 #include <QCoreApplication>
@@ -23,6 +24,11 @@ int main(int argc, char** argv)
 #else
     qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
     QGuiApplication app(argc, argv);
+#endif
+#if defined(Q_OS_DARWIN) && QT_VERSION >= QT_VERSION_CHECK(6, 1, 0)
+    if (QSslSocket::availableBackends().contains(QStringLiteral("openssl"))) {
+        QSslSocket::setActiveBackend(QStringLiteral("openssl"));
+    }
 #endif
 
     const QByteArray only = qgetenv("SDS_TEST_ONLY");
