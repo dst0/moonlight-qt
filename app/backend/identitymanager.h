@@ -31,6 +31,10 @@ public:
     IdentityManager(QSettings& settings, const QString& keychainService);
     ~IdentityManager();
 
+    // True if this instance rotated a legacy non-CNSA-2.0 client identity to ECDSA P-384
+    bool
+    rotatedLegacyIdentity() const;
+
     // True if keyPem is a PEM private key that belongs to the PEM certificate certPem
     static
     bool
@@ -68,6 +72,7 @@ private:
     // Initialized in constructor
     QByteArray m_CachedPrivateKey;
     QByteArray m_CachedPemCert;
+    bool m_RotatedLegacyIdentity = false;
 
     // Lazy initialized
     QString m_CachedUniqueId;

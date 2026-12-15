@@ -18,6 +18,7 @@ enum class Status
 // Service and account of the generic password item holding the client private key (PEM)
 extern const char* const IdentityService;   // private fork namespace; never shared with upstream
 extern const char* const ClientKeyAccount;  // "client-key"
+extern const char* const ClientKeyLegacyBackupAccount;  // "client-key-legacy-backup"
 
 // Bind a Keychain identity to one settings profile, including isolated portable profiles.
 QString identityServiceForProfile(const QString& settingsPath);

@@ -1,4 +1,5 @@
 #include "identitymanager.h"
+#include "certpinning.h"
 #include "utils.h"
 
 #ifdef Q_OS_DARWIN
@@ -17,6 +18,8 @@
 #define SER_UNIQUEID "uniqueid"
 #define SER_CERT "certificate"
 #define SER_KEY "key"
+#define SER_CERT_LEGACY_BACKUP "certificate_legacy_backup"
+#define SER_KEY_LEGACY_BACKUP "key_legacy_backup"
 
 IdentityManager* IdentityManager::s_Im = nullptr;
 
@@ -292,6 +295,25 @@ IdentityManager::IdentityManager(QSettings& settings, const QString& keychainSer
         qWarning() << "Private key is unreadable";
         createCredentials(settings);
     }
+    else if (!CertPinning::isCnsa2CompliantCert(getSslCertificate())) {
+        qWarning() << "Loaded non-CNSA-2.0 client identity certificate; backing up legacy credentials and regenerating ECDSA P-384 identity";
+        settings.setValue(SER_CERT_LEGACY_BACKUP, m_CachedPemCert);
+#ifdef Q_OS_DARWIN
+        QString backupError;
+        if (Keychain::write(m_KeychainService, Keychain::ClientKeyLegacyBackupAccount, m_CachedPrivateKey, &backupError) != Keychain::Status::Ok) {
+            qWarning() << "Unable to back up legacy client private key to macOS Keychain:" << backupError;
+        }
+#else
+        settings.setValue(SER_KEY_LEGACY_BACKUP, m_CachedPrivateKey);
+#endif
+        m_CachedPrivateKey.fill('\0');
+        m_CachedPrivateKey.clear();
+        m_CachedPemCert.clear();
+        m_CachedSslCert = QSslCertificate();
+        m_CachedSslKey = QSslKey();
+        createCredentials(settings);
+        m_RotatedLegacyIdentity = true;
+    }
 
     // We should have valid credentials now. If not, we're screwed
     if (getSslCertificate().isNull()) {
@@ -316,6 +338,11 @@ IdentityManager::IdentityManager(QSettings& settings, const QString& keychainSer
 
         settings.setValue(SER_UNIQUEID, m_CachedUniqueId);
     }
+}
+
+bool IdentityManager::rotatedLegacyIdentity() const
+{
+    return m_RotatedLegacyIdentity;
 }
 
 IdentityManager::~IdentityManager()

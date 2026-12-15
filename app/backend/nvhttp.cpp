@@ -124,6 +124,17 @@ uint16_t NvHTTP::httpsPort()
     return m_BaseUrlHttps.port();
 }
 
+uint16_t NvHTTP::inferHttpsPort(uint16_t httpPort, uint16_t httpsPort)
+{
+    if (httpsPort != 0) {
+        return httpsPort;
+    }
+    if (httpPort != 0 && httpPort != DEFAULT_HTTP_PORT && httpPort > 5) {
+        return static_cast<uint16_t>(httpPort - 5);
+    }
+    return DEFAULT_HTTPS_PORT;
+}
+
 QVector<int>
 NvHTTP::parseQuad(QString quad)
 {
@@ -183,20 +194,71 @@ NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail)
     }
     else
     {
-        // Only use HTTP prior to pairing (no pinned cert yet)
-        serverInfo = openConnectionToString(m_BaseUrlHttp,
-                                            "serverinfo",
-                                            nullptr,
-                                            fastFail ? FAST_FAIL_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
-                                            logLevel);
-        verifyResponseStatus(serverInfo);
+        const int timeoutMs = fastFail ? FAST_FAIL_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
+        const uint16_t candidateHttpsPort = inferHttpsPort(httpPort(), httpsPort());
+        QUrl httpsUrl(m_BaseUrlHttps);
+        httpsUrl.setPort(candidateHttpsPort);
 
-        // Populate the HTTPS port
-        uint16_t port = getXmlString(serverInfo, "HttpsPort").toUShort();
-        if (port == 0) {
-            port = DEFAULT_HTTPS_PORT;
+        bool fetchedOverHttps = false;
+        try {
+            QSslCertificate peerCert;
+            QNetworkReply* reply = openConnectionInternal(httpsUrl,
+                                                          QStringLiteral("serverinfo"),
+                                                          nullptr,
+                                                          timeoutMs,
+                                                          NvLogLevel::NVLL_NONE,
+                                                          true,
+                                                          true,
+                                                          &peerCert);
+            if (reply->isOpen()) {
+                QTextStream stream(reply);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+                stream.setEncoding(QStringConverter::Utf8);
+#else
+                stream.setCodec("UTF-8");
+#endif
+                serverInfo = stream.readAll();
+            }
+            delete reply;
+
+            verifyResponseStatus(serverInfo);
+            fetchedOverHttps = true;
+
+            uint16_t port = getXmlString(serverInfo, "HttpsPort").toUShort();
+            if (port == 0) {
+                port = candidateHttpsPort;
+            }
+            setHttpsPort(port);
+        } catch (const GfeHttpResponseException&) {
+            // Host responded over HTTPS (e.g. 401/403/495) or failed TLS CNSA 2.0 policy:
+            // never downgrade to plaintext HTTP.
+            throw;
+        } catch (const QtNetworkReplyException& e) {
+            if (e.getError() == QNetworkReply::ContentAccessDenied) {
+                throw GfeHttpResponseException(403, e.toQString());
+            }
+            if (e.getError() == QNetworkReply::AuthenticationRequiredError) {
+                throw GfeHttpResponseException(401, e.toQString());
+            }
+            // Unpaired TLS 1.3 discovery endpoint was unreachable on transport (e.g. legacy host):
+            // fall back to plaintext HTTP only prior to pairing.
         }
-        setHttpsPort(port);
+
+        if (!fetchedOverHttps) {
+            serverInfo = openConnectionToString(m_BaseUrlHttp,
+                                                "serverinfo",
+                                                nullptr,
+                                                timeoutMs,
+                                                logLevel);
+            verifyResponseStatus(serverInfo);
+
+            // Populate the HTTPS port
+            uint16_t port = getXmlString(serverInfo, "HttpsPort").toUShort();
+            if (port == 0) {
+                port = DEFAULT_HTTPS_PORT;
+            }
+            setHttpsPort(port);
+        }
     }
 
     return serverInfo;
@@ -277,6 +339,9 @@ NvHTTP::startApp(QString verb,
                                    ((streamConfig->enableGcmAad || streamConfig->requireCnsa2)
                                        ? QStringLiteral("&sdsGcmAad=1")
                                        : QString())+
+                                   (streamConfig->enableChannelKdf
+                                       ? QStringLiteral("&sdsChannelKdf=1")
+                                       : QString())+
                                    LiGetLaunchUrlQueryParameters()+
                                    extraQueryParams,
                                    LAUNCH_TIMEOUT_MS);
@@ -291,6 +356,13 @@ NvHTTP::startApp(QString verb,
         }
         if (!streamConfig->requireCnsa2 && streamConfig->enableGcmAad && !hostNegotiatedAad) {
             streamConfig->enableGcmAad = false;
+        }
+        const bool hostNegotiatedChannelKdf = (getXmlString(response, QStringLiteral("sdsChannelKdf")) == QStringLiteral("1"));
+        if (streamConfig->enableChannelKdf && !hostNegotiatedChannelKdf) {
+            if (streamConfig->requireCnsa2) {
+                throw GfeHttpResponseException(403, QStringLiteral("Host does not support CNSA 2.0 channel KDF"));
+            }
+            streamConfig->enableChannelKdf = false;
         }
     }
 

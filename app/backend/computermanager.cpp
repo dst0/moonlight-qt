@@ -1,5 +1,7 @@
 #include "computermanager.h"
 #include "boxartmanager.h"
+#include "certpinning.h"
+#include "identitymanager.h"
 #include "lanpolicy.h"
 #include "nvhttp.h"
 #include "nvpairingmanager.h"
@@ -49,6 +51,31 @@ private:
         QString serverInfo;
         try {
             serverInfo = http.getServerInfo(NvHTTP::NvLogLevel::NVLL_NONE, true);
+        } catch (const GfeHttpResponseException& e) {
+            // If our pinned cert is non-CNSA-2.0 (legacy RSA-2048) and TLS verification rejected it,
+            // probe unpinned TLS 1.3 /serverinfo and clear the stale pin only if the matching host
+            // explicitly reports PairStatus=0 (forcing user PIN re-pair instead of trusting unverified certs).
+            if (e.getStatusCode() == 495 && !serverCert.isNull() && !CertPinning::isCnsa2CompliantCert(serverCert)) {
+                NvHTTP probeHttp(address, httpsPort, QSslCertificate(), useTrueUid, nam);
+                try {
+                    const QString probeInfo = probeHttp.getServerInfo(NvHTTP::NvLogLevel::NVLL_NONE, true);
+                    NvComputer probeState(probeHttp, probeInfo);
+                    if (NvComputer::isValidUuid(probeState.uuid) &&
+                            probeState.uuid == m_Computer->uuid &&
+                            probeState.pairState == NvComputer::PS_NOT_PAIRED) {
+                        {
+                            QWriteLocker writeLock(&m_Computer->lock);
+                            m_Computer->serverCert = QSslCertificate();
+                            m_Computer->pairState = NvComputer::PS_NOT_PAIRED;
+                        }
+                        m_Computer->update(probeState);
+                        changed = true;
+                        return true;
+                    }
+                } catch (...) {
+                }
+            }
+            return false;
         } catch (...) {
             return false;
         }
@@ -189,6 +216,9 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
         hosts = settings.beginReadArray(SER_HOSTS);
     }
 
+    const bool rotatedIdentity = IdentityManager::get()->rotatedLegacyIdentity();
+    bool clearedAnyLegacyPins = false;
+
     // Inflate our hosts from QSettings
     for (int i = 0; i < hosts; i++) {
         settings.setArrayIndex(i);
@@ -200,12 +230,22 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
         }
         m_KnownHosts[computer->uuid] = computer;
         m_LastSerializedHosts[computer->uuid] = *computer;
+        if (rotatedIdentity && !computer->serverCert.isNull()) {
+            qInfo() << "Clearing pinned server certificate for" << computer->name
+                    << "after client identity rotation to CNSA 2.0";
+            computer->serverCert = QSslCertificate();
+            computer->pairState = NvComputer::PS_NOT_PAIRED;
+            clearedAnyLegacyPins = true;
+        }
     }
     settings.endArray();
 
     // Start the delayed flush thread to handle saveHosts() calls
     m_DelayedFlushThread = new DelayedFlushThread(this);
     m_DelayedFlushThread->start();
+    if (clearedAnyLegacyPins) {
+        saveHosts();
+    }
 
     // To quit in a timely manner, we must block additional requests
     // after we receive the aboutToQuit() signal. This is necessary
@@ -1043,7 +1083,16 @@ private:
             }
         }
 
-        // Fetch serverinfo again over HTTPS with the pinned cert
+        // Fetch serverinfo again over HTTPS with the pinned cert (unless the existing cert is a
+        // legacy non-CNSA-2.0 pin and the matching host already reports PairStatus=0 over TLS 1.3).
+        if (existingComputer != nullptr && !existingCert.isNull() &&
+                !CertPinning::isCnsa2CompliantCert(existingCert) &&
+                newComputer->pairState == NvComputer::PS_NOT_PAIRED) {
+            QWriteLocker lock(&existingComputer->lock);
+            existingComputer->serverCert = QSslCertificate();
+            existingComputer->pairState = NvComputer::PS_NOT_PAIRED;
+            existingCert = QSslCertificate();
+        }
         if (existingComputer != nullptr && !existingCert.isNull()) {
             http.setServerCert(existingCert);
             http.setHttpsPort(existingHttpsPort);

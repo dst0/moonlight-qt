@@ -972,6 +972,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
         int swServerCodecModeSupport = 0;
         int maxLumaPixelsHEVC = 0;
         int sdsVersion = 0;
+        bool sdsChannelKdf = false;
         QStringList sdsFeatures;
         QStringList sdsEncoders;
         int maxPackedWidth = 0;
@@ -989,6 +990,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
             swServerCodecModeSupport = m_Computer->sdsSoftwareCodecModeSupport;
             maxLumaPixelsHEVC = m_Computer->maxLumaPixelsHEVC;
             sdsVersion = m_Computer->sdsVersion;
+            sdsChannelKdf = m_Computer->sdsChannelKdf;
             sdsFeatures = m_Computer->sdsFeatures;
             sdsEncoders = m_Computer->sdsEncoders;
             maxPackedWidth = m_Computer->maxPackedWidth;
@@ -999,6 +1001,8 @@ bool Session::initialize(QQuickWindow* qtWindow)
             initHttpsPort = m_Computer->activeHttpsPort;
             initServerCert = m_Computer->serverCert;
         }
+
+        m_StreamConfig.enableChannelKdf = sdsChannelKdf;
 
         m_VideoDecoderSelection = !certFingerprint.isEmpty()
                 ? m_Preferences->videoDecoderForHost(certFingerprint)

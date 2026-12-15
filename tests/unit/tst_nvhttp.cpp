@@ -1,6 +1,7 @@
 #include "backend/computermanager.h"
 #include "backend/nvcomputer.h"
 #include "backend/nvhttp.h"
+#include "backend/certpinning.h"
 #include "backend/sdslaunchparams.h"
 #ifdef Q_OS_DARWIN
 #include "backend/keychain_mac.h"
@@ -915,6 +916,121 @@ private slots:
         cfg.enableGcmAad = true;
         tlsHttp.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false, rtspUrl);
         QVERIFY(cfg.enableGcmAad);
+
+        // When enableChannelKdf=true, startApp sends &sdsChannelKdf=1 and requires <sdsChannelKdf>1</sdsChannelKdf> under requireCnsa2
+        cfg.enableChannelKdf = true;
+        bool rejectedMissingKdf = false;
+        try {
+            tlsHttp.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false, rtspUrl);
+        } catch (const GfeHttpResponseException& e) {
+            rejectedMissingKdf = (e.getStatusCode() == 403);
+        }
+        QVERIFY(rejectedMissingKdf);
+        QVERIFY(lastQuery.contains(QStringLiteral("sdsChannelKdf=1")));
+
+        replyBody = "<root status_code=\"200\"><sessionUrl0>rtspenc://127.0.0.1:48010</sessionUrl0><gamesession>1</gamesession><sdsGcmAad>1</sdsGcmAad><sdsChannelKdf>1</sdsChannelKdf></root>";
+        tlsHttp.startApp(QStringLiteral("launch"), false, 1, &cfg, false, false, 0, false, rtspUrl);
+        QVERIFY(cfg.enableChannelKdf);
+    }
+
+    void unpinnedGetServerInfoPrefersCnsa2Tls13AndRejectsDowngrade()
+    {
+        const TestCert p384 = TestCerts::makeSelfSignedP384("TlsDiscoveryHost");
+        QTcpServer httpServer;
+        QVERIFY(httpServer.listen(QHostAddress::LocalHost));
+        int httpRequests = 0;
+        respond(httpServer, httpRequests, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                "<root status_code=\"200\"><HttpsPort>47984</HttpsPort></root>");
+
+        QSslServer httpsServer;
+        QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();
+        sslCfg.setLocalCertificate(p384.cert());
+        sslCfg.setPrivateKey(p384.key());
+        sslCfg.setPeerVerifyMode(QSslSocket::VerifyNone);
+        sslCfg.setProtocol(QSsl::TlsV1_3OrLater);
+        sslCfg.setBackendConfigurationOption("Groups", CertPinning::cnsa2TlsGroups().toUtf8());
+        httpsServer.setSslConfiguration(sslCfg);
+        QVERIFY(httpsServer.listen(QHostAddress::LocalHost, 0));
+
+        int httpsRequests = 0;
+        QByteArray httpsReply =
+            "<root status_code=\"200\">"
+            "<hostname>DiscoveryHost</hostname>"
+            "<uniqueid>abcdef01-2345-6789-abcd-ef0123456789</uniqueid>"
+            "<PairStatus>0</PairStatus>"
+            "<sdsPairingVersion>2</sdsPairingVersion>"
+            "<sdsCnsa2Required>1</sdsCnsa2Required>"
+            "<sdsChannelKdf>1</sdsChannelKdf>"
+            "</root>";
+        QByteArray httpsStatus = "200 OK";
+        connect(&httpsServer, &QSslServer::pendingConnectionAvailable, &httpsServer, [&]() {
+            while (QTcpSocket* sock = httpsServer.nextPendingConnection()) {
+                auto* buf = new QByteArray();
+                connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &httpsRequests, &httpsReply, &httpsStatus]() {
+                    buf->append(sock->readAll());
+                    if (!buf->contains("\r\n\r\n")) {
+                        return;
+                    }
+                    ++httpsRequests;
+                    const QByteArray wire =
+                        "HTTP/1.1 " + httpsStatus + "\r\nContent-Length: " +
+                        QByteArray::number(httpsReply.size()) + "\r\nConnection: close\r\n\r\n" + httpsReply;
+                    sock->write(wire);
+                    sock->disconnectFromHost();
+                    delete buf;
+                });
+                connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+
+        NvHTTP http(NvAddress("127.0.0.1", httpServer.serverPort()), httpsServer.serverPort(), QSslCertificate(), true);
+        const QString info = http.getServerInfo(NvHTTP::NVLL_ERROR);
+        QCOMPARE(httpsRequests, 1);
+        QCOMPARE(httpRequests, 0);
+        QVERIFY(http.serverCert().isNull());  // Unpinned /serverinfo must NOT auto-pin without /pair-v2!
+        NvComputer parsed(http, info);
+        QCOMPARE(parsed.sdsPairingVersion, 2);
+        QVERIFY(parsed.sdsCnsa2Required);
+        QVERIFY(parsed.sdsChannelKdf);
+
+        // HTTPS 403 refusal must NOT silently fall back to plain HTTP
+        httpsReply = "<root status_code=\"403\" status_message=\"Client not compliant\"/>";
+        httpsStatus = "403 Forbidden";
+        int errCode = 0;
+        try {
+            http.getServerInfo(NvHTTP::NVLL_ERROR);
+        } catch (const GfeHttpResponseException& e) {
+            errCode = e.getStatusCode();
+        }
+        QCOMPARE(errCode, 403);
+        QCOMPARE(httpRequests, 0);
+
+        // Non-CNSA-2.0 RSA-2048 HTTPS server (fails TLS policy with 495) must NOT fall back to plain HTTP
+        const TestCert rsa2048 = TestCerts::makeSelfSigned("WeakRsaDiscoveryHost");
+        QSslServer rsaServer;
+        QSslConfiguration rsaCfg = QSslConfiguration::defaultConfiguration();
+        rsaCfg.setLocalCertificate(rsa2048.cert());
+        rsaCfg.setPrivateKey(rsa2048.key());
+        rsaCfg.setPeerVerifyMode(QSslSocket::VerifyNone);
+        rsaCfg.setProtocol(QSsl::TlsV1_3OrLater);
+        rsaServer.setSslConfiguration(rsaCfg);
+        QVERIFY(rsaServer.listen(QHostAddress::LocalHost, 0));
+        connect(&rsaServer, &QSslServer::pendingConnectionAvailable, &rsaServer, [&]() {
+            while (QTcpSocket* sock = rsaServer.nextPendingConnection()) {
+                sock->disconnectFromHost();
+                connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("Rejecting unpinned pairing TLS error:")));
+        NvHTTP rsaHttp(NvAddress("127.0.0.1", httpServer.serverPort()), rsaServer.serverPort(), QSslCertificate(), true);
+        int rsaErr = 0;
+        try {
+            rsaHttp.getServerInfo(NvHTTP::NVLL_ERROR);
+        } catch (const GfeHttpResponseException& e) {
+            rsaErr = e.getStatusCode();
+        }
+        QCOMPARE(rsaErr, 495);
+        QCOMPARE(httpRequests, 0);
     }
 
 private:

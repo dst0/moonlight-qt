@@ -692,6 +692,11 @@ NvPairingManager::pairV2(QString pin, QSslCertificate& serverCert, bool requireC
 {
     qInfo() << "Pairing via TLS 1.3 /pair-v2 (CNSA 2.0 HKDF-SHA384 + AES-256-GCM)";
 
+    // Clear any stale/incompatible host pin before Stage 1 unpinned TLS 1.3 pairing;
+    // pairV2 cryptographically verifies the server certificate via transcript proof + PIN.
+    m_Http.setServerCert(QSslCertificate());
+    m_Http.setHttpsPort(NvHTTP::inferHttpsPort(m_Http.httpPort(), m_Http.httpsPort()));
+
     const QByteArray clientPem = IdentityManager::get()->getCertificate();
     const QSslCertificate clientSslCert(clientPem, QSsl::Pem);
     if (clientSslCert.isNull()) {

@@ -9,6 +9,7 @@
 
 const char* const Keychain::IdentityService = "local.secure-desktop-stream.Moonlight.identity";
 const char* const Keychain::ClientKeyAccount = "client-key";
+const char* const Keychain::ClientKeyLegacyBackupAccount = "client-key-legacy-backup";
 
 QString Keychain::identityServiceForProfile(const QString& settingsPath)
 {

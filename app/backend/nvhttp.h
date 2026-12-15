@@ -165,6 +165,10 @@ public:
     uint16_t httpsPort();
 
     static
+    uint16_t
+    inferHttpsPort(uint16_t httpPort, uint16_t httpsPort);
+
+    static
     QVector<int>
     parseQuad(QString quad);
 

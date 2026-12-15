@@ -27,6 +27,10 @@
 #endif
 #include "backend/certpinning.h"
 #include "backend/identitymanager.h"
+#include "backend/nvcomputer.h"
+#ifdef Q_OS_DARWIN
+#include "backend/keychain_mac.h"
+#endif
 #include "backend/nvpairingmanager.h"
 #include "testcerts.h"
 #include "tests.h"
@@ -413,6 +417,87 @@ private slots:
         QVERIFY(learnedCert.isNull());
         QCOMPARE(plainHits, 0);
         QCOMPARE(rsaServer.initRequests, 0);
+    }
+
+    void legacyRsaClientIdentityAutoRotatesToCnsa2WithBackup()
+    {
+        QTemporaryDir profileDir;
+        QVERIFY(profileDir.isValid());
+        const QString iniPath = profileDir.filePath(QStringLiteral("legacy.ini"));
+#ifdef Q_OS_DARWIN
+        const QString svc = Keychain::identityServiceForProfile(iniPath);
+        QString kcErr;
+        Keychain::remove(svc, Keychain::ClientKeyAccount, &kcErr);
+        Keychain::remove(svc, Keychain::ClientKeyLegacyBackupAccount, &kcErr);
+#else
+        const QString svc;
+#endif
+
+        const TestCert legacyRsa = TestCerts::makeSelfSigned("Legacy RSA-2048 Client");
+        QVERIFY(!CertPinning::isCnsa2CompliantCert(legacyRsa.cert()));
+        {
+            QSettings settings(iniPath, QSettings::IniFormat);
+            settings.setValue(QStringLiteral("certificate"), legacyRsa.certPem);
+            settings.setValue(QStringLiteral("key"), legacyRsa.keyPem);
+            settings.setValue(QStringLiteral("uniqueid"), QStringLiteral("deadbeef12345678"));
+            settings.sync();
+        }
+
+        QByteArray rotatedCertPem;
+        {
+            QSettings settings(iniPath, QSettings::IniFormat);
+            IdentityManager im(settings, svc);
+            QVERIFY(im.rotatedLegacyIdentity());
+            QVERIFY(CertPinning::isCnsa2CompliantCert(im.getSslConfig().localCertificate()));
+            QVERIFY(im.getCertificate() != legacyRsa.certPem);
+            QVERIFY(IdentityManager::isMatchingKeyPair(im.getCertificate(), im.getPrivateKey()));
+            QCOMPARE(im.getUniqueId(), QStringLiteral("deadbeef12345678"));
+            rotatedCertPem = im.getCertificate();
+            QCOMPARE(settings.value(QStringLiteral("certificate_legacy_backup")).toByteArray(), legacyRsa.certPem);
+#ifdef Q_OS_DARWIN
+            QByteArray backedUpKey;
+            QCOMPARE(Keychain::read(svc, Keychain::ClientKeyLegacyBackupAccount, backedUpKey, &kcErr), Keychain::Status::Ok);
+            QCOMPARE(backedUpKey, legacyRsa.keyPem);
+            QVERIFY(!settings.contains(QStringLiteral("key")));
+            QVERIFY(!settings.contains(QStringLiteral("key_legacy_backup")));
+#else
+            QCOMPARE(settings.value(QStringLiteral("key_legacy_backup")).toByteArray(), legacyRsa.keyPem);
+#endif
+        }
+
+        // Subsequent startup with the rotated P-384 identity preserves it without re-rotating
+        {
+            QSettings settings(iniPath, QSettings::IniFormat);
+            IdentityManager im2(settings, svc);
+            QVERIFY(!im2.rotatedLegacyIdentity());
+            QCOMPARE(im2.getCertificate(), rotatedCertPem);
+        }
+
+#ifdef Q_OS_DARWIN
+        Keychain::remove(svc, Keychain::ClientKeyAccount, &kcErr);
+        Keychain::remove(svc, Keychain::ClientKeyLegacyBackupAccount, &kcErr);
+#endif
+    }
+
+    void pairV2RecoversDespiteStalePinnedServerCertOnHost()
+    {
+        const TestCert oldRsaSrv = TestCerts::makeSelfSigned("StaleRSAHost");
+        const TestCert newP384Srv = TestCerts::makeSelfSignedP384("RotatedP384Host");
+        MockPairV2Server server(newP384Srv, QStringLiteral("4829"));
+        QVERIFY(server.listening);
+
+        NvComputer comp;
+        comp.activeAddress = NvAddress("127.0.0.1", 47989);
+        comp.activeHttpsPort = server.port();
+        comp.serverCert = oldRsaSrv.cert();
+        comp.isNvidiaServerSoftware = false;
+        comp.sdsPairingVersion = 2;
+
+        QSslCertificate learnedCert;
+        NvPairingManager mgr(&comp);
+        const auto res = mgr.pair(QStringLiteral("7.1.431.-1"), QStringLiteral("4829"), learnedCert, true);
+        QCOMPARE(res, NvPairingManager::PairState::PAIRED);
+        QCOMPARE(learnedCert, newP384Srv.cert());
     }
 
 private:
