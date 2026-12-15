@@ -36,7 +36,9 @@ int main(int argc, char** argv)
     failures += runKeychainTests(argc, argv) != 0;
     failures += runMetalYCoCgRTests(argc, argv) != 0;
     failures += runMetalRefinementTests(argc, argv) != 0;
+#ifdef SDS_HAVE_SUNSHINE_METAL_SHADER
     failures += runMetalLosslessTests(argc, argv) != 0;
+#endif
 #endif
 #ifdef Q_OS_LINUX
     failures += runVulkanLosslessTests(argc, argv) != 0;
