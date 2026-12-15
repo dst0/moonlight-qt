@@ -172,7 +172,10 @@ bool MockHost::start(const Identity& server, const Identity& trustedClient, QStr
     }
 
     m_Proc.setProcessChannelMode(QProcess::SeparateChannels);
-    m_Proc.setProcessEnvironment(QProcessEnvironment::systemEnvironment());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.remove(QStringLiteral("DYLD_LIBRARY_PATH"));
+    env.remove(QStringLiteral("DYLD_FALLBACK_LIBRARY_PATH"));
+    m_Proc.setProcessEnvironment(env);
     m_Proc.start(python, { QStringLiteral("-I"), script,
                            QStringLiteral("--cert"), server.certPath,
                            QStringLiteral("--key"), server.keyPath,
