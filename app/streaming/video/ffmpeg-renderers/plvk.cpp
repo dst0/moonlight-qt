@@ -1170,15 +1170,14 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
         }
 
         float lumaUnormScale = 65535.0f;
-        if (mappedFrame.repr.bits.bit_shift == 6) {
+        const int sampleDepth = mappedFrame.repr.bits.sample_depth;
+        const int bitShift = mappedFrame.repr.bits.bit_shift;
+        if (bitShift == 6) {
             lumaUnormScale = 65535.0f / 64.0f;
         }
-        else if (mappedFrame.repr.bits.bit_shift == 0 && mappedFrame.repr.bits.color_depth == 10) {
-            lumaUnormScale = 65535.0f;
-        }
-        else if (mappedFrame.repr.bits.bit_shift > 0 && mappedFrame.repr.bits.sample_depth > 0) {
-            lumaUnormScale = static_cast<float>((1u << mappedFrame.repr.bits.sample_depth) - 1u) /
-                             static_cast<float>(1u << mappedFrame.repr.bits.bit_shift);
+        else if (sampleDepth > 0 && sampleDepth < 32 && bitShift >= 0 && bitShift < 32) {
+            lumaUnormScale = static_cast<float>((1u << sampleDepth) - 1u) /
+                             static_cast<float>(1u << bitShift);
         }
 
         bool acquired = true;

@@ -1084,6 +1084,11 @@ IFFmpegRenderer* FFmpegVideoDecoder::createHwAccelRenderer(const AVCodecHWConfig
         // DXVA2 appears in the hwaccel list before D3D11VA, so we only check for D3D11VA
         // on the first pass to ensure we prefer D3D11VA over DXVA2.
         case AV_HWDEVICE_TYPE_D3D11VA:
+            if (params->packedYCoCgRMode != 0 &&
+                params->renderer != StreamingPreferences::RS_AUTO &&
+                params->renderer != StreamingPreferences::RS_PROBE_ONLY) {
+                return nullptr;
+            }
             return new D3D11VARenderer(pass);
 #endif
 #ifdef Q_OS_DARWIN
@@ -1190,6 +1195,11 @@ IFFmpegRenderer* FFmpegVideoDecoder::createHwAccelRenderer(const AVCodecHWConfig
             }
             return new DXVA2Renderer(pass);
         case AV_HWDEVICE_TYPE_D3D11VA:
+            if (params->packedYCoCgRMode != 0 &&
+                params->renderer != StreamingPreferences::RS_AUTO &&
+                params->renderer != StreamingPreferences::RS_PROBE_ONLY) {
+                return nullptr;
+            }
             return new D3D11VARenderer(pass);
 #endif
 #ifdef Q_OS_DARWIN

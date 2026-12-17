@@ -2373,9 +2373,14 @@ bool Session::startConnectionAsync()
                                                           m_StreamConfig.height,
                                                           maxPackedWidth,
                                                           maxPackedHeight)) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "Disabling Packed YCoCg-R 4:4:4 after host reported %dx%d exceeding packed bounds",
-                        m_StreamConfig.width, m_StreamConfig.height);
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "Host reported %dx%d exceeding Packed YCoCg-R 4:4:4 decoder bounds after launch",
+                         m_StreamConfig.width, m_StreamConfig.height);
+            clearStreamSecrets();
+            emit displayLaunchError(tr("Host stream resolution %1x%2 exceeds Packed YCoCg-R 4:4:4 decoder limits.")
+                                        .arg(m_StreamConfig.width)
+                                        .arg(m_StreamConfig.height));
+            return false;
         }
     }
 
