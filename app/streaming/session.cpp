@@ -1945,8 +1945,8 @@ void Session::getWindowDimensions(int& x, int& y,
     // Use the usable display bounds if they are valid
     if (usableBounds.w != 0 &&
             WMUtils::hasDisplayUsableBounds() &&
-            streamConfigW <= usableBounds.w &&
-            streamConfigH <= usableBounds.h) {
+            streamConfigW <= ((int)(usableBounds.w * 0.95f)) &&
+            streamConfigH <= ((int)(usableBounds.h * 0.95f))) {
         // We fit pixel-perfect in the usable area, so don't scale at all
         width = streamConfigW;
         height = streamConfigH;
