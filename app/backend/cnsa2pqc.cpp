@@ -85,6 +85,19 @@ bool splitAndDecodePair(const QString& combined,
            decodeStrictHex(combined.mid(sep + 1), secondExpectedBytes, secondOut);
 }
 
+bool constantTimeEqual(const char* a, const char* b, std::size_t len)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    return CRYPTO_memcmp(a, b, len) == 0;
+#else
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < len; ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+#endif
+}
+
 #if OPENSSL_VERSION_NUMBER >= 0x30500000L && defined(OSSL_SIGNATURE_PARAM_CONTEXT_STRING)
 
 constexpr char kHybridSigDomain[] = "sds-cnsa2-hybrid-sig-v2";
@@ -435,7 +448,7 @@ ManifestParseStatus parseAndVerifyManifest(const QString& serverInfoXml,
     }
     const QByteArray expectedSha384 = QCryptographicHash::hash(der, QCryptographicHash::Sha384);
     if (expectedSha384.size() != static_cast<int>(kSha384Len) ||
-        CRYPTO_memcmp(candidate.certSha384.constData(), expectedSha384.constData(), kSha384Len) != 0) {
+        !constantTimeEqual(candidate.certSha384.constData(), expectedSha384.constData(), kSha384Len)) {
         return fail(QStringLiteral("PQC manifest certificate SHA-384 mismatch"));
     }
 

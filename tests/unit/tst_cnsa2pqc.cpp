@@ -1,13 +1,17 @@
 #include <QtTest>
 #include <QCryptographicHash>
 #include <QHostAddress>
+#include <QSettings>
 #include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QSslServer>
 #include <QSslSocket>
+#include <QTemporaryDir>
+#include <QUuid>
 #include <QUrl>
 #include <QUrlQuery>
 
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -20,6 +24,9 @@
 
 #include "backend/certpinning.h"
 #include "backend/cnsa2pqc.h"
+#ifdef Q_OS_DARWIN
+#include "backend/keychain_mac.h"
+#endif
 #include "backend/nvhttp.h"
 #include "testcerts.h"
 #include "tests.h"
@@ -101,7 +108,7 @@ QByteArray signRaw(EVP_PKEY* sk, const QByteArray& msg, const char* context = nu
         params[0] = OSSL_PARAM_construct_octet_string(
             OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
             const_cast<char*>(context),
-            strlen(context));
+            std::strlen(context));
         params[1] = OSSL_PARAM_construct_end();
         paramPtr = params;
     }
@@ -298,6 +305,27 @@ class TestCnsa2Pqc : public QObject
     Q_OBJECT
 
 private slots:
+    void initTestCase()
+    {
+        QVERIFY(m_Profile.isValid());
+        QCoreApplication::setOrganizationName("SecureDesktopStreamTests");
+        QCoreApplication::setApplicationName(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_Profile.path());
+#ifdef Q_OS_DARWIN
+        QSettings settings;
+        m_Service = Keychain::identityServiceForProfile(settings.fileName());
+#endif
+    }
+
+    void cleanupTestCase()
+    {
+#ifdef Q_OS_DARWIN
+        QString error;
+        QVERIFY(Keychain::remove(m_Service, Keychain::ClientKeyAccount, &error) != Keychain::Status::Error);
+#endif
+    }
+
     void runtimeSupportMatchesOpenSsl()
     {
         QCOMPARE(Cnsa2Pqc::isRuntimeSupported(), opensslSupportsPqc());
@@ -582,7 +610,7 @@ private slots:
         cfg.requireCnsa2 = true;
         cfg.enableGcmAad = true;
         cfg.enableChannelKdf = true;
-        memset(cfg.remoteInputAesKey256, 0x5B, sizeof(cfg.remoteInputAesKey256));
+        std::memset(cfg.remoteInputAesKey256, 0x5B, sizeof(cfg.remoteInputAesKey256));
         cfg.remoteInputAesIv[3] = 0x2A;
 
         const QByteArray rawRikey(reinterpret_cast<const char*>(cfg.remoteInputAesKey256), 32);
@@ -612,6 +640,12 @@ private slots:
         QCOMPARE(clientCombined, serverCombined);
 #endif
     }
+
+private:
+    QTemporaryDir m_Profile;
+#ifdef Q_OS_DARWIN
+    QString m_Service;
+#endif
 };
 
 int runCnsa2PqcTests(int argc, char** argv)
