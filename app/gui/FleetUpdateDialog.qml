@@ -68,12 +68,17 @@ NavigableDialog {
         UpdateManager.logLinesChanged.disconnect(logContainer.syncLogText)
     }
 
+    function isNonLinuxHost(hostObj) {
+        var os = (hostObj && hostObj.hostOs ? hostObj.hostOs : "").toLowerCase()
+        return os === "windows" || os === "macos"
+    }
+
     function selectedHostKeysList() {
         var keys = []
         var list = UpdateManager.hosts
         for (var i = 0; i < list.length; ++i) {
             var h = list[i]
-            if (h.selected !== false) {
+            if (!dialog.isNonLinuxHost(h) && h.selected !== false) {
                 if (h.uuid && h.uuid.length > 0) {
                     keys.push(h.uuid)
                 } else if (h.hostIp && h.hostIp.length > 0) {
@@ -90,7 +95,7 @@ NavigableDialog {
         var list = UpdateManager.hosts
         for (var i = 0; i < list.length; ++i) {
             var h = list[i]
-            if (h.selected !== false && h.updateAvailable === true) {
+            if (!dialog.isNonLinuxHost(h) && h.selected !== false && h.updateAvailable === true) {
                 return true
             }
         }
@@ -109,7 +114,8 @@ NavigableDialog {
 
     function formatVersionWithCommit(version, commitShort, fallbackText) {
         var v = (version || "").trim()
-        var c = (commitShort || "").trim()
+        var c = (commitShort || "").trim().toLowerCase()
+        if (c.length > 8) c = c.slice(0, 8)
         if (v.length > 0 && c.length > 0) return v + " (" + c + ")"
         if (v.length > 0) return v
         if (c.length > 0) return c
@@ -329,7 +335,12 @@ NavigableDialog {
                     delegate: Rectangle {
                         id: hostCard
                         readonly property string hostKey: dialog.primaryKeyForHost(modelData)
-                        readonly property bool editingSsh: dialog.editingHostKey.length > 0 && dialog.editingHostKey === hostKey
+                        readonly property string hostOs: (modelData.hostOs || "").toLowerCase()
+                        readonly property bool isWindowsHost: hostOs === "windows"
+                        readonly property bool isMacHost: hostOs === "macos"
+                        readonly property bool isNonLinuxHost: isWindowsHost || isMacHost
+                        readonly property string hostOsLabel: isWindowsHost ? qsTr("Windows") : (isMacHost ? qsTr("macOS") : "")
+                        readonly property bool editingSsh: !isNonLinuxHost && dialog.editingHostKey.length > 0 && dialog.editingHostKey === hostKey
                         readonly property string hostDeployStatus: modelData.deployStatus || ""
 
                         Layout.fillWidth: true
@@ -357,8 +368,9 @@ NavigableDialog {
 
                                 CheckBox {
                                     id: hostCheckBox
-                                    checked: modelData.selected !== false
-                                    enabled: !UpdateManager.updating
+                                    objectName: "hostCheckBox"
+                                    checked: !hostCard.isNonLinuxHost && modelData.selected !== false
+                                    enabled: !hostCard.isNonLinuxHost && !UpdateManager.updating
                                     padding: 0
                                     topPadding: 0
                                     bottomPadding: 0
@@ -392,12 +404,35 @@ NavigableDialog {
                                     Layout.alignment: Qt.AlignVCenter
                                 }
 
+                                Rectangle {
+                                    objectName: "hostOsBadge"
+                                    visible: hostCard.isNonLinuxHost
+                                    radius: 4
+                                    color: dialog.isDarkTheme ? "#21262d" : "#eaeef2"
+                                    border.width: 1
+                                    border.color: dialog.borderColor
+                                    implicitWidth: hostOsBadgeLabel.implicitWidth + 10
+                                    implicitHeight: hostOsBadgeLabel.implicitHeight + 4
+                                    Layout.alignment: Qt.AlignVCenter
+
+                                    Label {
+                                        id: hostOsBadgeLabel
+                                        objectName: "hostOsBadgeLabel"
+                                        anchors.centerIn: parent
+                                        text: hostCard.hostOsLabel
+                                        textFormat: Text.PlainText
+                                        font.pixelSize: 10
+                                        font.bold: true
+                                        color: dialog.textMuted
+                                    }
+                                }
+
                                 Label {
-                                    text: modelData.online ? qsTr("Online") : (modelData.reachable ? qsTr("SSH Ready") : qsTr("Offline"))
+                                    text: modelData.online ? qsTr("Online") : (!hostCard.isNonLinuxHost && modelData.reachable ? qsTr("SSH Ready") : qsTr("Offline"))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 11
                                     font.bold: true
-                                    color: modelData.online ? dialog.successColor : (modelData.reachable ? dialog.warnColor : dialog.dangerColor)
+                                    color: modelData.online ? dialog.successColor : (!hostCard.isNonLinuxHost && modelData.reachable ? dialog.warnColor : dialog.dangerColor)
                                     Layout.alignment: Qt.AlignVCenter
                                 }
 
@@ -511,32 +546,38 @@ NavigableDialog {
                                 }
 
                                 Label {
-                                    readonly property bool hasTargetAndCurrent: !!(modelData.targetCommit && modelData.targetCommit.length > 0 &&
+                                    objectName: "hostStatusLabel"
+                                    readonly property string effectiveTargetCommit: modelData.targetCommit || UpdateManager.targetSunshineCommit || ""
+                                    readonly property bool hasTargetAndCurrent: !!(effectiveTargetCommit.length > 0 &&
                                                                                    modelData.currentCommit && modelData.currentCommit.length > 0)
                                     readonly property bool hasHostError: !!(modelData.error && modelData.error.length > 0)
                                     readonly property bool isUpToDate: modelData.updateAvailable === false && hasTargetAndCurrent && !hasHostError
                                     readonly property bool isOffline: !modelData.online && !modelData.reachable
-                                    text: modelData.updateAvailable === true
-                                          ? qsTr("Update available")
-                                          : (isUpToDate
-                                             ? qsTr("Up to date")
-                                             : (UpdateManager.checking
-                                                ? qsTr("Checking...")
-                                                : (hasHostError
-                                                   ? qsTr("Error")
+                                    text: hasHostError
+                                          ? qsTr("Error")
+                                          : (modelData.updateAvailable === true
+                                             ? qsTr("Update available")
+                                             : (isUpToDate
+                                                ? qsTr("Up to date")
+                                                : (UpdateManager.checking
+                                                   ? qsTr("Checking...")
                                                    : (isOffline ? qsTr("Offline") : qsTr("Unknown")))))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 11
                                     font.bold: true
-                                    color: isUpToDate
-                                           ? dialog.successColor
-                                           : (modelData.updateAvailable === true ? dialog.accentColor : dialog.textMuted)
+                                    color: hasHostError
+                                           ? dialog.dangerColor
+                                           : (isUpToDate
+                                              ? dialog.successColor
+                                              : (modelData.updateAvailable === true ? dialog.accentColor : dialog.textMuted))
                                     horizontalAlignment: Text.AlignRight
                                     Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
                                 }
                             }
 
                             RowLayout {
+                                objectName: "hostSshRow"
+                                visible: !hostCard.isNonLinuxHost
                                 Layout.fillWidth: true
                                 Layout.leftMargin: hostInner.contentInset
                                 spacing: 8
@@ -863,23 +904,29 @@ NavigableDialog {
                             }
 
                             Label {
-                                readonly property bool hasTargetAndCurrent: !!(UpdateManager.clientStatus.targetCommit && UpdateManager.clientStatus.targetCommit.length > 0 &&
+                                objectName: "clientStatusLabel"
+                                readonly property string effectiveTargetCommit: UpdateManager.clientStatus.targetCommit || UpdateManager.targetClientCommit || ""
+                                readonly property bool hasTargetAndCurrent: !!(effectiveTargetCommit.length > 0 &&
                                                                                UpdateManager.clientStatus.currentCommit && UpdateManager.clientStatus.currentCommit.length > 0)
                                 readonly property bool hasClientError: !!(UpdateManager.clientStatus.error && UpdateManager.clientStatus.error.length > 0)
                                 readonly property bool isUpToDate: UpdateManager.clientStatus.updateAvailable === false && hasTargetAndCurrent && !hasClientError
-                                text: UpdateManager.clientStatus.updateAvailable === true
-                                      ? qsTr("Update available")
-                                      : (isUpToDate
-                                         ? qsTr("Up to date")
-                                         : (UpdateManager.checking
-                                            ? qsTr("Checking...")
-                                            : (hasClientError ? qsTr("Error") : qsTr("Unknown"))))
+                                text: hasClientError
+                                      ? qsTr("Error")
+                                      : (UpdateManager.clientStatus.updateAvailable === true
+                                         ? qsTr("Update available")
+                                         : (isUpToDate
+                                            ? qsTr("Up to date")
+                                            : (UpdateManager.checking
+                                               ? qsTr("Checking...")
+                                               : qsTr("Unknown"))))
                                 textFormat: Text.PlainText
                                 font.pixelSize: 11
                                 font.bold: true
-                                color: isUpToDate
-                                       ? dialog.successColor
-                                       : (UpdateManager.clientStatus.updateAvailable === true ? dialog.accentColor : dialog.textMuted)
+                                color: hasClientError
+                                       ? dialog.dangerColor
+                                       : (isUpToDate
+                                          ? dialog.successColor
+                                          : (UpdateManager.clientStatus.updateAvailable === true ? dialog.accentColor : dialog.textMuted))
                                 horizontalAlignment: Text.AlignRight
                                 Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
                             }

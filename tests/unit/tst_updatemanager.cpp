@@ -210,6 +210,10 @@ private slots:
         QVERIFY(UpdateManager::isSafeCommitHex(QStringLiteral("04c50f7b93c1a7e51b7ff0d6ee1a1919721444b2")));
         QVERIFY(UpdateManager::commitsMatch(QStringLiteral("49339115"), QStringLiteral("49339115ABCDEF01")));
         QVERIFY(!UpdateManager::commitsMatch(QStringLiteral("49339115"), QStringLiteral("deadbeef0000")));
+        QVERIFY(UpdateManager::versionsMatch(QStringLiteral("2026.1209.063122"), QStringLiteral(" 2026.1209.063122 ")));
+        QVERIFY(!UpdateManager::versionsMatch(QStringLiteral("2026.1208.191005"), QStringLiteral("2026.1209.063122")));
+        QVERIFY(!UpdateManager::versionsMatch(QString(), QStringLiteral("2026.1209.063122")));
+        QVERIFY(!UpdateManager::versionsMatch(QStringLiteral("-1.0"), QStringLiteral("-1.0")));
         QVERIFY(!UpdateManager::isSafeCommitHex(QStringLiteral("abc")));
         QVERIFY(!UpdateManager::isSafeCommitHex(QStringLiteral("4933911z")));
 
@@ -1328,7 +1332,7 @@ private slots:
         QVERIFY(!mgr.clientStatus().contains(QStringLiteral("updateAvailable")));
         QVERIFY(!mgr.updateAvailable());
 
-        // Host with matching commit but update_available: true + !pq_tls_ok must NOT be overwritten to false on CM poll
+        // Host with matching commit + health issue (`error` / !pq_tls_ok) must NOT force updateAvailable=true
         QVERIFY(mgr.parseStatusReportJson(R"({
             "target_sunshine_commit": "abcdef1234567890abcdef1234567890abcdef12",
             "hosts": [{
@@ -1345,10 +1349,14 @@ private slots:
             }],
             "client": {}
         })"));
-        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), true);
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("error")).toString(),
+                 QStringLiteral("PQ TLS check failed"));
         emit cm.computerStateChanged();
         QCoreApplication::processEvents();
-        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), true);
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("error")).toString(),
+                 QStringLiteral("PQ TLS check failed"));
 
         // Unchanged parseStatusReportJson must not emit duplicate hostsChanged / stateChanged
         QSignalSpy hostsSpy(&mgr, &UpdateManager::hostsChanged);
@@ -1906,6 +1914,331 @@ private slots:
         QVERIFY(mgrLate.processNdjsonLine(R"({"phase":"build-client","target":"client","status":"ok","progress_pct":85,"message":"Late 85%"})"));
         QCOMPARE(mgrLate.clientStatus().value(QStringLiteral("deployStatus")).toString(), QStringLiteral("cancelled"));
         QCOMPARE(mgrLate.clientStatus().value(QStringLiteral("deployProgress")).toInt(), 100);
+    }
+
+    void versionAndCommitMatchingAndHealthErrorSeparation()
+    {
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        mgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+
+        MockComputerManager cm;
+        QVariantMap pc;
+        pc.insert(QStringLiteral("uuid"), QStringLiteral("11111111-2222-3333-4444-555555555555"));
+        pc.insert(QStringLiteral("name"), QStringLiteral("host-a"));
+        pc.insert(QStringLiteral("hostIp"), QStringLiteral("192.168.10.16"));
+        pc.insert(QStringLiteral("online"), true);
+        pc.insert(QStringLiteral("paired"), true);
+        pc.insert(QStringLiteral("hostOs"), QStringLiteral("linux"));
+        pc.insert(QStringLiteral("currentCommit"), QStringLiteral("abcdef1234567890abcdef1234567890abcdef12"));
+        pc.insert(QStringLiteral("currentVersion"), QStringLiteral("2026.1208.191005"));
+        cm.hosts.append(pc);
+        mgr.setComputerManager(&cm);
+
+        // Same commit + different version in parseStatusReportJson -> updateAvailable must be true even if JSON said false
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "target_sunshine_version": "2026.1209.063122",
+            "target_client_commit": "cafe12341234567890abcdef1234567890abcdef",
+            "target_client_version": "6.3.2",
+            "hosts": [{
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "name": "host-a",
+                "host_ip": "192.168.10.16",
+                "host_os": "linux",
+                "reachable": true,
+                "service_active": true,
+                "pq_tls_ok": true,
+                "current_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "current_version": "2026.1208.191005",
+                "target_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "target_version": "2026.1209.063122",
+                "update_available": false
+            }],
+            "client": {
+                "installed_path": "/Applications/Moonlight Secure Desktop.app",
+                "current_commit": "cafe12341234567890abcdef1234567890abcdef",
+                "current_version": "6.3.1",
+                "target_commit": "cafe12341234567890abcdef1234567890abcdef",
+                "target_version": "6.3.2",
+                "update_available": false
+            }
+        })"));
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), true);
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("updateAvailable")).toBool(), true);
+
+        // CM poll with matching commit but different version stays updateAvailable=true
+        emit cm.computerStateChanged();
+        QCoreApplication::processEvents();
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), true);
+
+        // CM poll with matching commit AND matching version flips updateAvailable=false
+        cm.hosts[0] = [&]() {
+            QVariantMap m = cm.hosts.at(0).toMap();
+            m.insert(QStringLiteral("currentVersion"), QStringLiteral("2026.1209.063122"));
+            return m;
+        }();
+        emit cm.computerStateChanged();
+        QCoreApplication::processEvents();
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), false);
+
+        // Matching version + commit with health error keeps updateAvailable=false and preserves error
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "abcdef1234567890abcdef1234567890abcdef12",
+            "target_sunshine_version": "2026.1209.063122",
+            "target_client_commit": "cafe12341234567890abcdef1234567890abcdef",
+            "target_client_version": "6.3.2",
+            "hosts": [{
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "name": "host-a",
+                "host_ip": "192.168.10.16",
+                "host_os": "linux",
+                "reachable": false,
+                "service_active": false,
+                "pq_tls_ok": false,
+                "current_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "current_version": "2026.1209.063122",
+                "target_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "target_version": "2026.1209.063122",
+                "update_available": true,
+                "error": "SSH timeout"
+            }],
+            "client": {
+                "installed_path": "/Applications/Moonlight Secure Desktop.app",
+                "current_commit": "cafe12341234567890abcdef1234567890abcdef",
+                "current_version": "6.3.2",
+                "target_commit": "cafe12341234567890abcdef1234567890abcdef",
+                "target_version": "6.3.2",
+                "update_available": false
+            }
+        })"));
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("error")).toString(), QStringLiteral("SSH timeout"));
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("updateAvailable")).toBool(), false);
+
+        emit cm.computerStateChanged();
+        QCoreApplication::processEvents();
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("error")).toString(), QStringLiteral("SSH timeout"));
+
+        // QML status badge must show "Error" when error is present (even if updateAvailable were true)
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) != nullptr) {
+            const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
+            UpdateManager& qmlMgr = sharedQmlUpdateManager();
+            qmlMgr.clearLogs();
+            qmlMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+            qmlMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+            QVERIFY(qmlMgr.parseStatusReportJson(R"({
+                "target_sunshine_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                "target_sunshine_version": "2026.1209.063122",
+                "hosts": [{
+                    "uuid": "u-err",
+                    "name": "host-err",
+                    "host_ip": "192.168.10.30",
+                    "host_os": "linux",
+                    "current_commit": "1122334455667788",
+                    "current_version": "2026.1208.191005",
+                    "target_commit": "abcdef1234567890abcdef1234567890abcdef12",
+                    "update_available": true,
+                    "error": "PQ TLS check failed"
+                }],
+                "client": {}
+            })"));
+            std::unique_ptr<QObject> win = createFleetDialogWindow(sharedQmlEngine(), guiDir);
+            QVERIFY(win != nullptr);
+            QObject* dlg = win->property("fleetDialog").value<QObject*>();
+            QVERIFY(dlg);
+            QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+            QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
+            QTRY_COMPARE_WITH_TIMEOUT(findQmlObjects(dlg, QStringLiteral("hostStatusLabel")).size(), 1, 2000);
+            QObject* statusLbl = findQmlObjects(dlg, QStringLiteral("hostStatusLabel")).at(0);
+            QCOMPARE(statusLbl->property("text").toString(), QStringLiteral("Error"));
+            QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+            QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
+        }
+    }
+
+    void windowsHostOsPropagationUnselectedAndExcludedFromUpdate()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QDir dir(tmp.path());
+        QVERIFY(createSyntheticWorkspace(dir));
+
+        const QString stdinLog = dir.filePath(QStringLiteral("stdin.log"));
+        const QString argsLog = dir.filePath(QStringLiteral("args.log"));
+        const QString scriptPath = dir.filePath(QStringLiteral("fake-win-os.sh"));
+        QFile script(scriptPath);
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        const QByteArray sh = QByteArrayLiteral("#!/bin/sh\nset -e\necho \"$@\" >> \"") +
+                              argsLog.toUtf8() +
+                              QByteArrayLiteral("\"\ncat > \"") + stdinLog.toUtf8() +
+                              QByteArrayLiteral("\"\nif [ \"$1\" = \"fleet-update\" ]; then\n"
+                                                "  printf '%s\\n' '{\"type\":\"final_result\",\"result\":{\"ok\":true,\"dry_run\":false,\"summary\":\"Done\",\"host_results\":[],\"client_swap_spawned\":false,\"errors\":[]}}'\n"
+                                                "fi\n"
+                                                "exit 0\n");
+        script.write(sh);
+        script.close();
+        QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(tmp.path());
+        mgr.setInstallerPathOverride(scriptPath);
+
+        MockComputerManager cm;
+        QVariantMap winPc;
+        winPc.insert(QStringLiteral("uuid"), QStringLiteral("win-1111"));
+        winPc.insert(QStringLiteral("name"), QStringLiteral("win-desktop"));
+        winPc.insert(QStringLiteral("hostIp"), QStringLiteral("192.168.10.50"));
+        winPc.insert(QStringLiteral("online"), true);
+        winPc.insert(QStringLiteral("paired"), true);
+        winPc.insert(QStringLiteral("hostOs"), QStringLiteral("windows"));
+        winPc.insert(QStringLiteral("currentCommit"), QStringLiteral("11223344556677889900aabbccddeeff00112233"));
+        winPc.insert(QStringLiteral("currentVersion"), QStringLiteral("2026.1208.191005"));
+        cm.hosts.append(winPc);
+
+        QVariantMap linuxPc;
+        linuxPc.insert(QStringLiteral("uuid"), QStringLiteral("lin-2222"));
+        linuxPc.insert(QStringLiteral("name"), QStringLiteral("linux-box"));
+        linuxPc.insert(QStringLiteral("hostIp"), QStringLiteral("192.168.10.51"));
+        linuxPc.insert(QStringLiteral("online"), true);
+        linuxPc.insert(QStringLiteral("paired"), true);
+        linuxPc.insert(QStringLiteral("hostOs"), QStringLiteral("linux"));
+        linuxPc.insert(QStringLiteral("currentCommit"), QStringLiteral("11223344556677889900aabbccddeeff00112233"));
+        linuxPc.insert(QStringLiteral("currentVersion"), QStringLiteral("2026.1208.191005"));
+        cm.hosts.append(linuxPc);
+
+        mgr.setComputerManager(&cm);
+        QCOMPARE(mgr.hosts().size(), 2);
+
+        auto findHost = [&mgr](const QString& uuid) -> QVariantMap {
+            for (const QVariant& v : mgr.hosts()) {
+                const QVariantMap m = v.toMap();
+                if (m.value(QStringLiteral("uuid")).toString() == uuid) {
+                    return m;
+                }
+            }
+            return {};
+        };
+
+        // Windows host defaults to selected=false and cannot be selected; Linux defaults to selected=true
+        QCOMPARE(findHost(QStringLiteral("win-1111")).value(QStringLiteral("hostOs")).toString(), QStringLiteral("windows"));
+        QCOMPARE(findHost(QStringLiteral("win-1111")).value(QStringLiteral("selected")).toBool(), false);
+        QCOMPARE(findHost(QStringLiteral("lin-2222")).value(QStringLiteral("selected")).toBool(), true);
+        mgr.setHostSelected(QStringLiteral("win-1111"), true);
+        QCOMPARE(findHost(QStringLiteral("win-1111")).value(QStringLiteral("selected")).toBool(), false);
+
+        // buildHostSpecsJson propagates host_os
+        const QJsonArray allSpecs = QJsonDocument::fromJson(mgr.buildHostSpecsJson()).array();
+        QCOMPARE(allSpecs.size(), 2);
+        bool sawWinSpec = false;
+        for (const QJsonValue& v : allSpecs) {
+            const QJsonObject o = v.toObject();
+            if (o.value(QStringLiteral("uuid")).toString() == QStringLiteral("win-1111")) {
+                QCOMPARE(o.value(QStringLiteral("host_os")).toString(), QStringLiteral("windows"));
+                sawWinSpec = true;
+            }
+        }
+        QVERIFY(sawWinSpec);
+
+        // Explicit startUpdate targeting only Windows host must reject without launching installer
+        mgr.startUpdate(true, false, {QStringLiteral("win-1111")}, false);
+        QVERIFY(!mgr.updating());
+        QVERIFY(!mgr.lastError().isEmpty());
+        QVERIFY(!QFile::exists(argsLog));
+
+        // startUpdate(true, false) only deploys to Linux host, never Windows host
+        QSignalSpy doneSpy(&mgr, &UpdateManager::updateCompleted);
+        mgr.startUpdate(true, false);
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 5000);
+        QFile stdinFile(stdinLog);
+        QVERIFY(stdinFile.open(QIODevice::ReadOnly));
+        const QJsonArray sentArr = QJsonDocument::fromJson(stdinFile.readAll()).array();
+        QCOMPARE(sentArr.size(), 1);
+        QCOMPARE(sentArr.at(0).toObject().value(QStringLiteral("uuid")).toString(), QStringLiteral("lin-2222"));
+
+        // parseStatusReportJson reads host_os="windows" and preserves selected=false + computes version+commit
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "e305de471234567890abcdef1234567890abcdef",
+            "target_sunshine_short": "e305de47",
+            "target_sunshine_version": "2026.1209.063122",
+            "hosts": [
+                {
+                    "uuid": "win-1111",
+                    "name": "win-desktop",
+                    "host_ip": "192.168.10.50",
+                    "host_os": "windows",
+                    "reachable": false,
+                    "service_active": false,
+                    "pq_tls_ok": false,
+                    "current_commit": "e305de471234567890abcdef1234567890abcdef",
+                    "current_version": "2026.1209.063122",
+                    "target_commit": "e305de471234567890abcdef1234567890abcdef",
+                    "update_available": true
+                }
+            ],
+            "client": {}
+        })"));
+        QCOMPARE(findHost(QStringLiteral("win-1111")).value(QStringLiteral("hostOs")).toString(), QStringLiteral("windows"));
+        QCOMPARE(findHost(QStringLiteral("win-1111")).value(QStringLiteral("selected")).toBool(), false);
+        QCOMPARE(findHost(QStringLiteral("win-1111")).value(QStringLiteral("updateAvailable")).toBool(), false);
+
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) != nullptr) {
+            const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
+            UpdateManager& qmlMgr = sharedQmlUpdateManager();
+            qmlMgr.clearLogs();
+            qmlMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+            qmlMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+            QVERIFY(qmlMgr.parseStatusReportJson(R"({
+                "target_sunshine_commit": "e305de471234567890abcdef1234567890abcdef",
+                "target_sunshine_short": "e305de47",
+                "target_sunshine_version": "2026.1209.063122",
+                "hosts": [
+                    {
+                        "uuid": "win-1",
+                        "name": "win-pc",
+                        "host_ip": "192.168.10.50",
+                        "host_os": "windows",
+                        "current_commit": "112233441234567890abcdef1234567890abcdef",
+                        "current_version": "2026.1208.191005",
+                        "target_commit": "e305de471234567890abcdef1234567890abcdef",
+                        "update_available": true
+                    }
+                ],
+                "client": {}
+            })"));
+            std::unique_ptr<QObject> win = createFleetDialogWindow(sharedQmlEngine(), guiDir);
+            QVERIFY(win != nullptr);
+            QObject* dlg = win->property("fleetDialog").value<QObject*>();
+            QVERIFY(dlg);
+            QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+            QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
+
+            QTRY_COMPARE_WITH_TIMEOUT(findQmlObjects(dlg, QStringLiteral("hostOsBadgeLabel")).size(), 1, 2000);
+            QObject* osLabel = findQmlObjects(dlg, QStringLiteral("hostOsBadgeLabel")).at(0);
+            QCOMPARE(osLabel->property("text").toString(), QStringLiteral("Windows"));
+
+            QObject* osBadge = findQmlObjects(dlg, QStringLiteral("hostOsBadge")).at(0);
+            QVERIFY(osBadge->property("visible").toBool());
+
+            QObject* checkBox = findQmlObjects(dlg, QStringLiteral("hostCheckBox")).at(0);
+            QCOMPARE(checkBox->property("enabled").toBool(), false);
+            QCOMPARE(checkBox->property("checked").toBool(), false);
+
+            QObject* sshRow = findQmlObjects(dlg, QStringLiteral("hostSshRow")).at(0);
+            QCOMPARE(sshRow->property("visible").toBool(), false);
+
+            QObject* verLabel = findQmlObjects(dlg, QStringLiteral("hostVersionLabel")).at(0);
+            const QString verText = verLabel->property("text").toString();
+            QVERIFY2(verText.contains(QStringLiteral("2026.1208.191005 (11223344)")), qPrintable(verText));
+            QVERIFY2(verText.contains(QStringLiteral("2026.1209.063122 (e305de47)")), qPrintable(verText));
+
+            QObject* statusLbl = findQmlObjects(dlg, QStringLiteral("hostStatusLabel")).at(0);
+            QCOMPARE(statusLbl->property("text").toString(), QStringLiteral("Update available"));
+
+            QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+            QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
+        }
     }
 };
 
