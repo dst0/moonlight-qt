@@ -175,6 +175,9 @@ PlVkRenderer::~PlVkRenderer()
         for (int i = 0; i < (int)SDL_arraysize(m_Textures); i++) {
             pl_tex_destroy(m_Vulkan->gpu, &m_Textures[i]);
         }
+
+        pl_tex_destroy(m_Vulkan->gpu, &m_PackedRgbTex);
+        pl_dispatch_destroy(&m_PackedDispatch);
     }
 
     {
@@ -459,10 +462,87 @@ bool PlVkRenderer::isExtensionSupportedByPhysicalDevice(VkPhysicalDevice device,
         return false; \
     }
 
+bool PlVkRenderer::isVulkanAvailable(SDL_Window* window)
+{
+    if (!window) {
+        return false;
+    }
+
+    unsigned int instanceExtensionCount = 0;
+    if (!SDL_Vulkan_GetInstanceExtensions(window, &instanceExtensionCount, nullptr)) {
+        return false;
+    }
+
+    std::vector<const char*> instanceExtensions(instanceExtensionCount);
+    if (!SDL_Vulkan_GetInstanceExtensions(window, &instanceExtensionCount, instanceExtensions.data())) {
+        return false;
+    }
+
+    pl_log_params logParams = pl_log_default_params;
+    logParams.log_cb = pl_log_cb;
+    logParams.log_level = PL_LOG_ERR;
+    pl_log log = pl_log_create(PL_API_VER, &logParams);
+    if (!log) {
+        return false;
+    }
+
+    pl_vk_inst_params vkInstParams = pl_vk_inst_default_params;
+    vkInstParams.get_proc_addr = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+    vkInstParams.extensions = instanceExtensions.data();
+    vkInstParams.num_extensions = (int)instanceExtensions.size();
+    pl_vk_inst inst = pl_vk_inst_create(log, &vkInstParams);
+    if (!inst) {
+        pl_log_destroy(&log);
+        return false;
+    }
+
+    auto enumDevs = (PFN_vkEnumeratePhysicalDevices)inst->get_proc_addr(inst->instance, "vkEnumeratePhysicalDevices");
+    auto getProps = (PFN_vkGetPhysicalDeviceProperties)inst->get_proc_addr(inst->instance, "vkGetPhysicalDeviceProperties");
+    bool found = false;
+    if (enumDevs && getProps) {
+        uint32_t count = 0;
+        if (enumDevs(inst->instance, &count, nullptr) == VK_SUCCESS && count > 0) {
+            std::vector<VkPhysicalDevice> devs(count);
+            if (enumDevs(inst->instance, &count, devs.data()) == VK_SUCCESS) {
+                const bool allowSoftware = (qgetenv("PLVK_ALLOW_SOFTWARE") == "1");
+                for (uint32_t i = 0; i < count; i++) {
+                    VkPhysicalDeviceProperties props = {};
+                    getProps(devs[i], &props);
+                    if (props.apiVersion >= PL_VK_MIN_VERSION &&
+                        (allowSoftware || props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    pl_vk_inst_destroy(&inst);
+    pl_log_destroy(&log);
+    return found;
+}
+
 bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
 {
     m_Window = params->window;
     m_MaxVideoFps = params->frameRate;
+    m_PackedYCoCgRMode = params->packedYCoCgRMode;
+    m_PackedLayout = {};
+
+    if (m_PackedYCoCgRMode == 1 && !params->testOnly) {
+        m_PackedLayout = computePackedYCoCgRA1Layout(params->logicalWidth,
+                                                     params->logicalHeight,
+                                                     qMax(params->width, 8192),
+                                                     qMax(params->height, 4352));
+        if (!m_PackedLayout.valid) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "Invalid packed YCoCg-R logical dimensions: %dx%d",
+                         params->logicalWidth,
+                         params->logicalHeight);
+            return false;
+        }
+    }
 
     unsigned int instanceExtensionCount = 0;
     if (!SDL_Vulkan_GetInstanceExtensions(params->window, &instanceExtensionCount, nullptr)) {
@@ -525,8 +605,10 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
     //
     // For HDR streaming, we try to find an HDR-capable Vulkan device first then
     // try another search without the HDR requirement if the first attempt fails.
-    if (!chooseVulkanDevice(params, params->videoFormat & VIDEO_FORMAT_MASK_10BIT) &&
-        (!(params->videoFormat & VIDEO_FORMAT_MASK_10BIT) || !chooseVulkanDevice(params, false))) {
+    // SDR packed YCoCg-R 4:4:4 never requires HDR output.
+    const bool wantHdrOutput = (m_PackedYCoCgRMode == 0) && !!(params->videoFormat & VIDEO_FORMAT_MASK_10BIT);
+    if (!chooseVulkanDevice(params, wantHdrOutput) &&
+        (!wantHdrOutput || !chooseVulkanDevice(params, false))) {
         return false;
     }
 
@@ -577,6 +659,15 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "pl_renderer_create() failed");
         return false;
+    }
+
+    if (m_PackedYCoCgRMode == 1) {
+        m_PackedDispatch = pl_dispatch_create(m_Log, m_Vulkan->gpu);
+        if (m_PackedDispatch == nullptr) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "pl_dispatch_create() failed");
+            return false;
+        }
     }
 
 #ifdef PLVK_USE_EARLY_RENDER_TO_WAIT
@@ -658,7 +749,7 @@ bool PlVkRenderer::initialize(PDECODER_PARAMETERS params)
     // Set an initial wide colorspace hint to ensure that MoltenVK sets wantsExtendedDynamicRangeContent
     // before we request the first drawable. If we don't do this, our Metal layer ends up stuck in SDR
     // mode even if we later change the colorspace to VK_COLOR_SPACE_HDR10_ST2084_EXT.
-    if (params->videoFormat & VIDEO_FORMAT_MASK_10BIT) {
+    if (m_PackedYCoCgRMode == 0 && (params->videoFormat & VIDEO_FORMAT_MASK_10BIT)) {
         pl_color_space wideColorspace = {};
         wideColorspace.primaries = PL_COLOR_PRIM_BT_709;
         wideColorspace.transfer = PL_COLOR_TRC_SCRGB;
@@ -1029,22 +1120,189 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
         return;
     }
 
-    // Adjust the swapchain if the colorspace of incoming frames has changed
-    if (!pl_color_space_equal(&mappedFrame.color, &m_LastColorspace)) {
-        m_LastColorspace = mappedFrame.color;
-        SDL_assert(pl_color_space_equal(&mappedFrame.color, &m_LastColorspace));
+    pl_frame rgbFrame = {};
+    const pl_frame* sourceFrame = &mappedFrame;
 
-#ifdef Q_OS_DARWIN
-        // There is a gamma mismatch on macOS between what libplacebo thinks BT.709
-        // should use and what the Metal layer actually displays. Use sRGB for the
-        // swapchain when the incoming frames are BT.709 as a workaround.
-        if (pl_color_space_equal(&mappedFrame.color, &pl_color_space_bt709)) {
+    if (m_PackedYCoCgRMode == 1) {
+        auto abortPackedFrame = [&]() {
+            m_HasPendingSwapchainFrame = false;
+            if (!pl_swapchain_submit_frame(m_Swapchain)) {
+                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                             "pl_swapchain_submit_frame() failed");
+                SDL_Event event;
+                event.type = SDL_RENDER_DEVICE_RESET;
+                SDL_PushEvent(&event);
+            }
+            unmapAvFrameFromPlacebo(frame, &mappedFrame);
+        };
+
+        if (!m_PackedLayout.valid || m_PackedDispatch == nullptr ||
+            frame->width < m_PackedLayout.encW || frame->height < m_PackedLayout.encH) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Packed YCoCg-R frame (%dx%d) invalid or smaller than expected coded layout (%dx%d)",
+                        frame->width, frame->height, m_PackedLayout.encW, m_PackedLayout.encH);
+            abortPackedFrame();
+            return;
+        }
+
+        pl_fmt rgba8Fmt = pl_find_named_fmt(m_Vulkan->gpu, "rgba8");
+        if (!rgba8Fmt) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "pl_find_named_fmt(rgba8) failed");
+            abortPackedFrame();
+            return;
+        }
+
+        pl_tex_params rgbTexParams = {};
+        rgbTexParams.w = m_PackedLayout.logicalW;
+        rgbTexParams.h = m_PackedLayout.logicalH;
+        rgbTexParams.format = rgba8Fmt;
+        rgbTexParams.sampleable = true;
+        rgbTexParams.renderable = true;
+        rgbTexParams.storable = !!(rgba8Fmt->caps & PL_FMT_CAP_STORABLE);
+        rgbTexParams.blit_src = !!(rgba8Fmt->caps & PL_FMT_CAP_BLITTABLE);
+        rgbTexParams.debug_tag = PL_DEBUG_TAG;
+        if (!pl_tex_recreate(m_Vulkan->gpu, &m_PackedRgbTex, &rgbTexParams)) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "pl_tex_recreate(m_PackedRgbTex) failed");
+            abortPackedFrame();
+            return;
+        }
+
+        float lumaUnormScale = 65535.0f;
+        if (mappedFrame.repr.bits.bit_shift == 6) {
+            lumaUnormScale = 65535.0f / 64.0f;
+        }
+        else if (mappedFrame.repr.bits.bit_shift == 0 && mappedFrame.repr.bits.color_depth == 10) {
+            lumaUnormScale = 65535.0f;
+        }
+        else if (mappedFrame.repr.bits.bit_shift > 0 && mappedFrame.repr.bits.sample_depth > 0) {
+            lumaUnormScale = static_cast<float>((1u << mappedFrame.repr.bits.sample_depth) - 1u) /
+                             static_cast<float>(1u << mappedFrame.repr.bits.bit_shift);
+        }
+
+        bool acquired = true;
+        if (mappedFrame.acquire) {
+            acquired = mappedFrame.acquire(m_Vulkan->gpu, &mappedFrame);
+        }
+
+        bool dispatched = false;
+        if (acquired && mappedFrame.num_planes >= 1 && mappedFrame.planes[0].texture != nullptr) {
+            uint32_t tileW = static_cast<uint32_t>(m_PackedLayout.tileW);
+            uint32_t tileH = static_cast<uint32_t>(m_PackedLayout.tileH);
+            uint32_t splitX = static_cast<uint32_t>(m_PackedLayout.splitX);
+            uint32_t logicalW = static_cast<uint32_t>(m_PackedLayout.logicalW);
+            uint32_t logicalH = static_cast<uint32_t>(m_PackedLayout.logicalH);
+
+            pl_shader_desc lumaDesc = {};
+            lumaDesc.desc.name = "luma_plane";
+            lumaDesc.desc.type = PL_DESC_SAMPLED_TEX;
+            lumaDesc.binding.object = mappedFrame.planes[0].texture;
+            lumaDesc.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+            lumaDesc.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+
+            pl_shader_var vars[6] = {};
+            vars[0] = { pl_var_uint("tile_w"), &tileW, true };
+            vars[1] = { pl_var_uint("tile_h"), &tileH, true };
+            vars[2] = { pl_var_uint("split_x"), &splitX, true };
+            vars[3] = { pl_var_uint("logical_w"), &logicalW, true };
+            vars[4] = { pl_var_uint("logical_h"), &logicalH, true };
+            vars[5] = { pl_var_float("luma_unorm_scale"), &lumaUnormScale, true };
+
+            pl_custom_shader custom = {};
+            custom.description = "Packed YCoCg-R 4:4:4 unpack";
+            custom.header =
+                "int floorDiv2(int v) {\n"
+                "    return (v >= 0) ? (v >> 1) : -((-v + 1) >> 1);\n"
+                "}\n";
+            custom.body =
+                "ivec2 p = clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), ivec2(int(logical_w) - 1, int(logical_h) - 1));\n"
+                "float yVal = texelFetch(luma_plane, p, 0).r;\n"
+                "float coVal = texelFetch(luma_plane, ivec2(p.x, int(tile_h) + p.y), 0).r;\n"
+                "ivec2 cgCoord = (uint(p.x) < split_x)\n"
+                "    ? ivec2(int(tile_w) + p.x, p.y)\n"
+                "    : ivec2(int(tile_w) + (p.x - int(split_x)), int(tile_h) + p.y);\n"
+                "float cgVal = texelFetch(luma_plane, cgCoord, 0).r;\n"
+                "int y10 = int(roundEven(yVal * luma_unorm_scale));\n"
+                "int co10 = int(roundEven(coVal * luma_unorm_scale));\n"
+                "int cg10 = int(roundEven(cgVal * luma_unorm_scale));\n"
+                "int y = clamp(int(roundEven(float(y10) * 0.25)), 0, 255);\n"
+                "int co = clamp(int(roundEven(float(co10 - 512) * 0.5)), -255, 255);\n"
+                "int cg = clamp(int(roundEven(float(cg10 - 512) * 0.5)), -255, 255);\n"
+                "int t = y - floorDiv2(cg);\n"
+                "int g = clamp(cg + t, 0, 255);\n"
+                "int b = clamp(t - floorDiv2(co), 0, 255);\n"
+                "int r = clamp(b + co, 0, 255);\n"
+                "color = vec4(vec3(float(r), float(g), float(b)) / 255.0, 1.0);\n";
+            custom.input = PL_SHADER_SIG_NONE;
+            custom.output = PL_SHADER_SIG_COLOR;
+            custom.descriptors = &lumaDesc;
+            custom.num_descriptors = 1;
+            custom.variables = vars;
+            custom.num_variables = 6;
+            custom.output_w = m_PackedLayout.logicalW;
+            custom.output_h = m_PackedLayout.logicalH;
+
+            pl_dispatch_reset_frame(m_PackedDispatch);
+            pl_shader sh = pl_dispatch_begin(m_PackedDispatch);
+            if (sh && pl_shader_custom(sh, &custom)) {
+                pl_dispatch_params dpParams = {};
+                dpParams.shader = &sh;
+                dpParams.target = m_PackedRgbTex;
+                dispatched = pl_dispatch_finish(m_PackedDispatch, &dpParams);
+            }
+            else if (sh) {
+                pl_dispatch_abort(m_PackedDispatch, &sh);
+            }
+        }
+
+        if (acquired && mappedFrame.release) {
+            mappedFrame.release(m_Vulkan->gpu, &mappedFrame);
+        }
+
+        if (!dispatched) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "Packed YCoCg-R Vulkan unpack dispatch failed");
+            abortPackedFrame();
+            return;
+        }
+
+        rgbFrame.num_planes = 1;
+        rgbFrame.planes[0].texture = m_PackedRgbTex;
+        rgbFrame.planes[0].components = 4;
+        rgbFrame.planes[0].component_mapping[0] = 0;
+        rgbFrame.planes[0].component_mapping[1] = 1;
+        rgbFrame.planes[0].component_mapping[2] = 2;
+        rgbFrame.planes[0].component_mapping[3] = 3;
+        rgbFrame.repr = pl_color_repr_rgb;
+        rgbFrame.repr.levels = PL_COLOR_LEVELS_FULL;
+        rgbFrame.color = pl_color_space_srgb;
+        rgbFrame.crop = { 0.0f, 0.0f, (float)m_PackedLayout.logicalW, (float)m_PackedLayout.logicalH };
+        sourceFrame = &rgbFrame;
+
+        if (!pl_color_space_equal(&rgbFrame.color, &m_LastColorspace)) {
+            m_LastColorspace = rgbFrame.color;
             pl_swapchain_colorspace_hint(m_Swapchain, &pl_color_space_srgb);
         }
-        else
+    }
+    else {
+        // Adjust the swapchain if the colorspace of incoming frames has changed
+        if (!pl_color_space_equal(&mappedFrame.color, &m_LastColorspace)) {
+            m_LastColorspace = mappedFrame.color;
+            SDL_assert(pl_color_space_equal(&mappedFrame.color, &m_LastColorspace));
+
+#ifdef Q_OS_DARWIN
+            // There is a gamma mismatch on macOS between what libplacebo thinks BT.709
+            // should use and what the Metal layer actually displays. Use sRGB for the
+            // swapchain when the incoming frames are BT.709 as a workaround.
+            if (pl_color_space_equal(&mappedFrame.color, &pl_color_space_bt709)) {
+                pl_swapchain_colorspace_hint(m_Swapchain, &pl_color_space_srgb);
+            }
+            else
 #endif
-        {
-            pl_swapchain_colorspace_hint(m_Swapchain, &mappedFrame.color);
+            {
+                pl_swapchain_colorspace_hint(m_Swapchain, &mappedFrame.color);
+            }
         }
     }
 
@@ -1108,10 +1366,10 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
     SDL_AtomicUnlock(&m_OverlayLock);
 
     SDL_Rect src;
-    src.x = mappedFrame.crop.x0;
-    src.y = mappedFrame.crop.y0;
-    src.w = mappedFrame.crop.x1 - mappedFrame.crop.x0;
-    src.h = mappedFrame.crop.y1 - mappedFrame.crop.y0;
+    src.x = sourceFrame->crop.x0;
+    src.y = sourceFrame->crop.y0;
+    src.w = sourceFrame->crop.x1 - sourceFrame->crop.x0;
+    src.h = sourceFrame->crop.y1 - sourceFrame->crop.y0;
 
     SDL_Rect dst;
     dst.x = targetFrame.crop.x0;
@@ -1135,7 +1393,7 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
     // Render the video image and overlays into the swapchain buffer
     targetFrame.num_overlays = (int)overlays.size();
     targetFrame.overlays = overlays.data();
-    if (!pl_render_image(m_Renderer, &mappedFrame, &targetFrame, &pl_render_fast_params)) {
+    if (!pl_render_image(m_Renderer, sourceFrame, &targetFrame, &pl_render_fast_params)) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "pl_render_image() failed");
         // NB: We must fallthrough to call pl_swapchain_submit_frame()
@@ -1337,6 +1595,10 @@ bool PlVkRenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info)
 
 int PlVkRenderer::getRendererAttributes()
 {
+    if (m_PackedYCoCgRMode == 1) {
+        return 0;
+    }
+
     // This renderer supports HDR (including tone mapping to SDR displays)
     return RENDERER_ATTRIBUTE_HDR_SUPPORT;
 }

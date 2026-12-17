@@ -194,7 +194,11 @@ win32:!winrt {
     }
     HEADERS += \
         test_d3d11_lossless.h \
-        $$APP_DIR/streaming/video/lossless_d3d11_hlsl.h
-    SOURCES += test_d3d11_lossless.cpp
+        test_d3d11_ycocgr.h \
+        $$APP_DIR/streaming/video/lossless_d3d11_hlsl.h \
+        $$APP_DIR/streaming/video/packed444_d3d11_hlsl.h
+    SOURCES += \
+        test_d3d11_lossless.cpp \
+        test_d3d11_ycocgr.cpp
     LIBS += -ld3d11 -ld3dcompiler -ldxgi -lshell32 -luser32 -lSDL2
 }

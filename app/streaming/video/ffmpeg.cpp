@@ -349,6 +349,22 @@ bool FFmpegVideoDecoder::initializeRendererInternal(IFFmpegRenderer* renderer, P
     return true;
 }
 
+bool FFmpegVideoDecoder::isPacked444RendererAvailable(SDL_Window* window)
+{
+#if defined(Q_OS_DARWIN)
+    Q_UNUSED(window);
+    return VTMetalRendererFactory::isMetalAvailable();
+#elif defined(Q_OS_WIN32)
+    Q_UNUSED(window);
+    return D3D11VARenderer::isD3D11VAAvailable();
+#elif defined(HAVE_LIBPLACEBO_VULKAN)
+    return PlVkRenderer::isVulkanAvailable(window);
+#else
+    Q_UNUSED(window);
+    return false;
+#endif
+}
+
 bool FFmpegVideoDecoder::createFrontendRenderer(PDECODER_PARAMETERS params, bool useAlternateFrontend)
 {
     bool glIsSlow;
@@ -372,6 +388,30 @@ bool FFmpegVideoDecoder::createFrontendRenderer(PDECODER_PARAMETERS params, bool
 
     Q_UNUSED(glIsSlow);
     Q_UNUSED(vulkanIsSlow);
+
+    if (params->packedYCoCgRMode != 0) {
+        if (useAlternateFrontend && m_BackendRenderer->getRendererType() != IFFmpegRenderer::RendererType::Vulkan) {
+#if !defined(Q_OS_DARWIN) && !defined(Q_OS_WIN32) && defined(HAVE_LIBPLACEBO_VULKAN)
+            m_FrontendRenderer = new PlVkRenderer(AV_HWDEVICE_TYPE_NONE, m_BackendRenderer);
+            if (initializeRendererInternal(m_FrontendRenderer, params)) {
+                return true;
+            }
+            delete m_FrontendRenderer;
+            m_FrontendRenderer = nullptr;
+#endif
+            return false;
+        }
+
+        if (m_BackendRenderer->isDirectRenderingSupported() &&
+            (m_BackendRenderer->getRendererType() == IFFmpegRenderer::RendererType::VTMetal ||
+             m_BackendRenderer->getRendererType() == IFFmpegRenderer::RendererType::D3D11VA ||
+             m_BackendRenderer->getRendererType() == IFFmpegRenderer::RendererType::Vulkan)) {
+            m_FrontendRenderer = m_BackendRenderer;
+            return true;
+        }
+
+        return false;
+    }
 
     // For cases where we're already using Vulkan Video decoding, always use the Vulkan renderer too.
     // The alternate frontend logic is primarily for cases where a different renderer like EGL or DRM
@@ -1071,24 +1111,55 @@ IFFmpegRenderer* FFmpegVideoDecoder::createHwAccelRenderer(const AVCodecHWConfig
 #endif
 #ifdef HAVE_LIBVA
         case AV_HWDEVICE_TYPE_VAAPI:
+            if (params->packedYCoCgRMode != 0) {
+#ifdef HAVE_LIBPLACEBO_VULKAN
+                if (params->renderer != StreamingPreferences::RS_AUTO &&
+                    params->renderer != StreamingPreferences::RS_VULKAN &&
+                    params->renderer != StreamingPreferences::RS_PROBE_ONLY) {
+                    return nullptr;
+                }
+#else
+                return nullptr;
+#endif
+            }
             return new VAAPIRenderer(pass);
 #endif
 #ifdef HAVE_LIBVDPAU
         case AV_HWDEVICE_TYPE_VDPAU:
+            if (params->packedYCoCgRMode != 0) {
+                return nullptr;
+            }
             return new VDPAURenderer(pass);
 #endif
 #ifdef HAVE_DRM
         case AV_HWDEVICE_TYPE_DRM:
+            if (params->packedYCoCgRMode != 0) {
+                return nullptr;
+            }
             return new DrmRenderer(hwDecodeCfg->device_type);
 #endif
 #ifdef HAVE_LIBPLACEBO_VULKAN
         case AV_HWDEVICE_TYPE_VULKAN:
+            if (params->packedYCoCgRMode != 0) {
+#if defined(Q_OS_DARWIN) || defined(Q_OS_WIN32)
+                return nullptr;
+#else
+                if (params->renderer != StreamingPreferences::RS_AUTO &&
+                    params->renderer != StreamingPreferences::RS_VULKAN &&
+                    params->renderer != StreamingPreferences::RS_PROBE_ONLY) {
+                    return nullptr;
+                }
+#endif
+            }
             return new PlVkRenderer(hwDecodeCfg->device_type);
 #endif
         default:
             switch (hwDecodeCfg->pix_fmt) {
 #ifdef HAVE_DRM
             case AV_PIX_FMT_DRM_PRIME:
+                if (params->packedYCoCgRMode != 0) {
+                    return nullptr;
+                }
                 // Support out-of-tree non-DRM hwaccels that output DRM_PRIME frames
                 // https://patchwork.ffmpeg.org/project/ffmpeg/list/?series=12604
                 return new DrmRenderer(hwDecodeCfg->device_type);
@@ -1103,6 +1174,9 @@ IFFmpegRenderer* FFmpegVideoDecoder::createHwAccelRenderer(const AVCodecHWConfig
         switch (hwDecodeCfg->device_type) {
 #ifdef HAVE_CUDA
         case AV_HWDEVICE_TYPE_CUDA:
+            if (params->packedYCoCgRMode != 0) {
+                return nullptr;
+            }
             // CUDA should only be used to cover the NVIDIA+Wayland case
             return new CUDARenderer();
 #endif
@@ -1111,6 +1185,9 @@ IFFmpegRenderer* FFmpegVideoDecoder::createHwAccelRenderer(const AVCodecHWConfig
         // Since DXVA2 is in the hwaccel list first, we'll first try to fall back
         // to that before giving D3D11VA another try as a last resort.
         case AV_HWDEVICE_TYPE_DXVA2:
+            if (params->packedYCoCgRMode != 0) {
+                return nullptr;
+            }
             return new DXVA2Renderer(pass);
         case AV_HWDEVICE_TYPE_D3D11VA:
             return new D3D11VARenderer(pass);
@@ -1125,10 +1202,24 @@ IFFmpegRenderer* FFmpegVideoDecoder::createHwAccelRenderer(const AVCodecHWConfig
 #endif
 #ifdef HAVE_LIBVA
         case AV_HWDEVICE_TYPE_VAAPI:
+            if (params->packedYCoCgRMode != 0) {
+#ifdef HAVE_LIBPLACEBO_VULKAN
+                if (params->renderer != StreamingPreferences::RS_AUTO &&
+                    params->renderer != StreamingPreferences::RS_VULKAN &&
+                    params->renderer != StreamingPreferences::RS_PROBE_ONLY) {
+                    return nullptr;
+                }
+#else
+                return nullptr;
+#endif
+            }
             return new VAAPIRenderer(pass);
 #endif
 #ifdef HAVE_LIBVDPAU
         case AV_HWDEVICE_TYPE_VDPAU:
+            if (params->packedYCoCgRMode != 0) {
+                return nullptr;
+            }
             return new VDPAURenderer(pass);
 #endif
         default:
@@ -1138,6 +1229,9 @@ IFFmpegRenderer* FFmpegVideoDecoder::createHwAccelRenderer(const AVCodecHWConfig
     // Third pass for the generic hwaccel backend if we didn't have a specific renderer for
     // any supported hwaccel device type exposed by this decoder.
     else if (pass == 2) {
+        if (params->packedYCoCgRMode != 0) {
+            return nullptr;
+        }
         switch (hwDecodeCfg->device_type) {
         case AV_HWDEVICE_TYPE_VDPAU:
         case AV_HWDEVICE_TYPE_CUDA:
@@ -1429,6 +1523,36 @@ bool FFmpegVideoDecoder::tryInitializeRendererForUnknownDecoder(const AVCodec* d
                 probeRenderer->isPixelFormatSupported(params->videoFormat, decoder_pix_fmts[i]) &&
                 tryInitializeRenderer(decoder, decoder_pix_fmts[i], params, nullptr, nullptr,
                                       []() -> IFFmpegRenderer* { return VTMetalRendererFactory::createRenderer(false); })) {
+                return true;
+            }
+        }
+#elif !defined(Q_OS_WIN32) && defined(HAVE_LIBPLACEBO_VULKAN)
+        if (params->packedYCoCgRMode == 0) {
+            return false;
+        }
+        if (params->renderer != StreamingPreferences::RS_AUTO &&
+            params->renderer != StreamingPreferences::RS_VULKAN &&
+            params->renderer != StreamingPreferences::RS_PROBE_ONLY) {
+            return false;
+        }
+        if (decoder_pix_fmts == NULL) {
+            return tryInitializeRenderer(decoder, AV_PIX_FMT_NONE, params, nullptr, nullptr,
+                                         []() -> IFFmpegRenderer* { return new PlVkRenderer(); });
+        }
+
+        PlVkRenderer probeRenderer;
+        for (int i = 0; decoder_pix_fmts[i] != AV_PIX_FMT_NONE; i++) {
+            if (probeRenderer.getPreferredPixelFormat(params->videoFormat) == decoder_pix_fmts[i] &&
+                tryInitializeRenderer(decoder, decoder_pix_fmts[i], params, nullptr, nullptr,
+                                      []() -> IFFmpegRenderer* { return new PlVkRenderer(); })) {
+                return true;
+            }
+        }
+        for (int i = 0; decoder_pix_fmts[i] != AV_PIX_FMT_NONE; i++) {
+            if (decoder_pix_fmts[i] != probeRenderer.getPreferredPixelFormat(params->videoFormat) &&
+                probeRenderer.isPixelFormatSupported(params->videoFormat, decoder_pix_fmts[i]) &&
+                tryInitializeRenderer(decoder, decoder_pix_fmts[i], params, nullptr, nullptr,
+                                      []() -> IFFmpegRenderer* { return new PlVkRenderer(); })) {
                 return true;
             }
         }

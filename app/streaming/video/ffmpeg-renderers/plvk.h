@@ -1,13 +1,16 @@
 #pragma once
 
 #include "renderer.h"
+#include "streaming/video/packed444.h"
 
 #ifdef Q_OS_WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
 #endif
 
+#include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 #include <libplacebo/renderer.h>
+#include <libplacebo/shaders/custom.h>
 #include <libplacebo/vulkan.h>
 
 #ifdef Q_OS_DARWIN
@@ -53,6 +56,8 @@ public:
     virtual int getDecoderCapabilities() override;
     virtual bool isPixelFormatSupported(int videoFormat, enum AVPixelFormat pixelFormat) override;
     virtual AVPixelFormat getPreferredPixelFormat(int videoFormat) override;
+
+    static bool isVulkanAvailable(SDL_Window* window);
 
 private:
     static void lockQueue(AVHWDeviceContext *dev_ctx, uint32_t queue_family, uint32_t index);
@@ -103,8 +108,12 @@ private:
     pl_vulkan m_Vulkan = nullptr;
     pl_swapchain m_Swapchain = nullptr;
     pl_renderer m_Renderer = nullptr;
+    pl_dispatch m_PackedDispatch = nullptr;
+    pl_tex m_PackedRgbTex = nullptr;
     pl_tex m_Textures[PL_MAX_PLANES] = {};
     pl_color_space m_LastColorspace = {};
+    int m_PackedYCoCgRMode = 0;
+    PackedYCoCgRLayout m_PackedLayout = {};
 
 #ifdef PLVK_USE_EARLY_RENDER_TO_WAIT
     pl_overlay m_EmptyOverlay = {};

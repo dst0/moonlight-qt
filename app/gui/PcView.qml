@@ -1474,9 +1474,14 @@ CenteredGridView {
                         Layout.fillWidth: true
 
                         readonly property int mode: pcSettingsDialog.effectiveVideoMode
-                        readonly property bool nonMetalRenderer: SystemProperties.isDarwin &&
-                                                                 pcSettingsDialog.effectiveRenderer !== StreamingPreferences.RS_AUTO &&
-                                                                 pcSettingsDialog.effectiveRenderer !== StreamingPreferences.RS_METAL
+                        readonly property bool nonPacked444Renderer: (SystemProperties.isDarwin &&
+                                                                        pcSettingsDialog.effectiveRenderer !== StreamingPreferences.RS_AUTO &&
+                                                                        pcSettingsDialog.effectiveRenderer !== StreamingPreferences.RS_METAL) ||
+                                                                       (SystemProperties.clientOs === "linux" &&
+                                                                        pcSettingsDialog.effectiveRenderer !== StreamingPreferences.RS_AUTO &&
+                                                                        pcSettingsDialog.effectiveRenderer !== StreamingPreferences.RS_VULKAN) ||
+                                                                       (SystemProperties.clientOs === "windows" &&
+                                                                        pcSettingsDialog.effectiveRenderer !== StreamingPreferences.RS_AUTO)
                         readonly property bool hostMissingLossless: mode === StreamingPreferences.VM_LOSSLESS &&
                                                                     pcSettingsDialog.capabilitiesKnown &&
                                                                     !pcSettingsDialog.supportsLosslessVideo
@@ -1489,7 +1494,7 @@ CenteredGridView {
                         readonly property bool yuv444CodecConflict: mode === StreamingPreferences.VM_YUV444 &&
                                                                     (pcSettingsDialog.effectiveVideoCodec === StreamingPreferences.VCC_FORCE_H264 ||
                                                                      pcSettingsDialog.effectiveVideoCodec === StreamingPreferences.VCC_FORCE_AV1)
-                        readonly property bool yuv444RendererConflict: mode === StreamingPreferences.VM_YUV444 && nonMetalRenderer
+                        readonly property bool yuv444RendererConflict: mode === StreamingPreferences.VM_YUV444 && nonPacked444Renderer
                         readonly property bool hasWarning: hostMissingLossless || adaptiveNotDarwin || hostMissingAdaptive ||
                                                          clientMissingHdr || yuv444CodecConflict || yuv444RendererConflict
 
@@ -1530,14 +1535,27 @@ CenteredGridView {
                                     yuv444Warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or HEVC codec; H.264/AV1 falls back to 4:2:0 on hosts without native 4:4:4."))
                                 }
                                 if (yuv444RendererConflict) {
-                                    yuv444Warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or Metal renderer on macOS; Vulkan/AVSampleBufferDisplayLayer falls back to 4:2:0."))
+                                    if (SystemProperties.isDarwin) {
+                                        yuv444Warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or Metal renderer on macOS; Vulkan/AVSampleBufferDisplayLayer falls back to 4:2:0."))
+                                    } else if (SystemProperties.clientOs === "linux") {
+                                        yuv444Warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or Vulkan renderer on Linux; other renderers fall back to 4:2:0."))
+                                    } else {
+                                        yuv444Warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic renderer (D3D11VA) on Windows; other renderers fall back to 4:2:0."))
+                                    }
                                 }
                                 return yuv444Warnings.join("\n")
                             }
                             if (mode === StreamingPreferences.VM_YUV444) {
-                                return SystemProperties.isDarwin
-                                    ? qsTr("Uses native 4:4:4 when supported, or packed 10-bit HEVC YCoCg-R 4:4:4 via Metal.")
-                                    : qsTr("Uses native 4:4:4 when supported (falls back to 4:2:0 on unsupported hosts).")
+                                if (SystemProperties.isDarwin) {
+                                    return qsTr("Uses native 4:4:4 when supported, or packed 10-bit HEVC YCoCg-R 4:4:4 via Metal.")
+                                }
+                                if (SystemProperties.clientOs === "windows") {
+                                    return qsTr("Uses native 4:4:4 when supported, or packed 10-bit HEVC YCoCg-R 4:4:4 via D3D11VA.")
+                                }
+                                if (SystemProperties.clientOs === "linux") {
+                                    return qsTr("Uses native 4:4:4 when supported, or packed 10-bit HEVC YCoCg-R 4:4:4 via Vulkan.")
+                                }
+                                return qsTr("Uses native 4:4:4 when supported (falls back to 4:2:0 on unsupported hosts).")
                             }
                             return qsTr("Standard 4:2:0 SDR streaming with lowest latency and bandwidth.")
                         }
@@ -1549,12 +1567,16 @@ CenteredGridView {
                                 return qsTr("Use Automatic codec for this PC")
                             }
                             if (yuv444RendererConflict) {
-                                return qsTr("Use Metal for this PC")
+                                return SystemProperties.isDarwin
+                                    ? qsTr("Use Metal for this PC")
+                                    : qsTr("Use Automatic renderer for this PC")
                             }
                             return ""
                         }
                         secondaryActionText: (yuv444CodecConflict && yuv444RendererConflict)
-                                             ? qsTr("Use Metal for this PC")
+                                             ? (SystemProperties.isDarwin
+                                                ? qsTr("Use Metal for this PC")
+                                                : qsTr("Use Automatic renderer for this PC"))
                                              : ""
                         onActionTriggered: {
                             if (hostMissingLossless || adaptiveNotDarwin || hostMissingAdaptive || clientMissingHdr) {
@@ -1562,11 +1584,15 @@ CenteredGridView {
                             } else if (yuv444CodecConflict) {
                                 pcSettingsDialog.videoCodecOverride = StreamingPreferences.VCC_AUTO
                             } else if (yuv444RendererConflict) {
-                                pcSettingsDialog.rendererOverride = StreamingPreferences.RS_METAL
+                                pcSettingsDialog.rendererOverride = SystemProperties.isDarwin
+                                    ? StreamingPreferences.RS_METAL
+                                    : StreamingPreferences.RS_AUTO
                             }
                         }
                         onSecondaryActionTriggered: {
-                            pcSettingsDialog.rendererOverride = StreamingPreferences.RS_METAL
+                            pcSettingsDialog.rendererOverride = SystemProperties.isDarwin
+                                ? StreamingPreferences.RS_METAL
+                                : StreamingPreferences.RS_AUTO
                         }
                     }
 

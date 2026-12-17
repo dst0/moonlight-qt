@@ -117,12 +117,28 @@ Packed444Decision resolvePacked444Decision(const Packed444Inputs& in)
         return decision;
     }
 
-    if (!in.isMacOSMetalAvailable ||
-        (in.rendererSelection != StreamingPreferences::RS_AUTO &&
-         in.rendererSelection != StreamingPreferences::RS_METAL)) {
+    bool rendererAllowed = false;
+    QString rendererWarning;
+    switch (in.clientPlatform) {
+    case Packed444Inputs::ClientPlatform::MacOS:
+        rendererAllowed = (in.rendererSelection == StreamingPreferences::RS_AUTO ||
+                           in.rendererSelection == StreamingPreferences::RS_METAL);
+        rendererWarning = QStringLiteral("Hardware packed 4:4:4 requires Automatic or Metal renderer.");
+        break;
+    case Packed444Inputs::ClientPlatform::Windows:
+        rendererAllowed = (in.rendererSelection == StreamingPreferences::RS_AUTO);
+        rendererWarning = QStringLiteral("Hardware packed 4:4:4 requires Automatic renderer with D3D11VA support.");
+        break;
+    case Packed444Inputs::ClientPlatform::Linux:
+        rendererAllowed = (in.rendererSelection == StreamingPreferences::RS_AUTO ||
+                           in.rendererSelection == StreamingPreferences::RS_VULKAN);
+        rendererWarning = QStringLiteral("Hardware packed 4:4:4 requires Automatic or Vulkan renderer.");
+        break;
+    }
+
+    if (!in.clientPacked444RendererAvailable || !rendererAllowed) {
         decision.fallbackReason = QStringLiteral("unsupported_renderer");
-        decision.userWarning = QStringLiteral(
-            "Hardware packed 4:4:4 requires Automatic or Metal renderer.");
+        decision.userWarning = rendererWarning;
         return decision;
     }
 

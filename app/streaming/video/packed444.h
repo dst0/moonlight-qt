@@ -40,6 +40,24 @@ PackedYCoCgRLayout computePackedYCoCgRA1Layout(int logicalW,
  */
 struct Packed444Inputs
 {
+    enum class ClientPlatform
+    {
+        MacOS,
+        Windows,
+        Linux,
+    };
+
+    static constexpr ClientPlatform defaultClientPlatform()
+    {
+#if defined(Q_OS_DARWIN)
+        return ClientPlatform::MacOS;
+#elif defined(Q_OS_WIN32)
+        return ClientPlatform::Windows;
+#else
+        return ClientPlatform::Linux;
+#endif
+    }
+
     bool enableYUV444 = false;
     bool enableHdr = false;
     StreamingPreferences::VideoCodecConfig videoCodecConfig = StreamingPreferences::VCC_AUTO;
@@ -53,7 +71,8 @@ struct Packed444Inputs
     int maxPackedH = 4352;
     int logicalW = 0;
     int logicalH = 0;
-    bool isMacOSMetalAvailable = false;
+    bool clientPacked444RendererAvailable = false;
+    ClientPlatform clientPlatform = defaultClientPlatform();
 };
 
 /**

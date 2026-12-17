@@ -519,7 +519,8 @@ win32:!winrt {
     HEADERS += \
         streaming/video/ffmpeg-renderers/dxva2.h \
         streaming/video/ffmpeg-renderers/d3d11va.h \
-        streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.h
+        streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.h \
+        streaming/video/packed444_d3d11_hlsl.h
 }
 macx {
     message(VideoToolbox renderer selected)

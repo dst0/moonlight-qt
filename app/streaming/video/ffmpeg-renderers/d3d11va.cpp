@@ -8,10 +8,13 @@
 
 #include "streaming/streamutils.h"
 #include "streaming/session.h"
+#include "streaming/video/packed444_d3d11_hlsl.h"
 
 #include <SDL_syswm.h>
 
+#include <d3dcompiler.h>
 #include <dwmapi.h>
+#include <cstring>
 
 using Microsoft::WRL::ComPtr;
 
@@ -60,8 +63,13 @@ D3D11VARenderer::D3D11VARenderer(int decoderSelectionPass)
       m_DecoderSelectionPass(decoderSelectionPass),
       m_DevicesWithFL11Support(0),
       m_DevicesWithCodecSupport(0),
+      m_DisplayWidth(0),
+      m_DisplayHeight(0),
+      m_LastRenderWidth(0),
+      m_LastRenderHeight(0),
       m_SwapChainColorTrc(AVCOL_TRC_UNSPECIFIED),
       m_AllowTearing(false),
+      m_LastPackedIsScaled(UINT32_MAX),
       m_OverlayLock(0),
       m_HwDeviceContext(nullptr)
 {
@@ -77,6 +85,7 @@ D3D11VARenderer::~D3D11VARenderer()
     SDL_DestroyMutex(m_ContextLock);
 
     m_VideoVertexBuffer.Reset();
+    m_PackedYCoCgRPixelShader.Reset();
     for (auto& shader : m_VideoPixelShaders) {
         shader.Reset();
     }
@@ -466,12 +475,73 @@ Exit:
     return success;
 }
 
+bool D3D11VARenderer::isD3D11VAAvailable()
+{
+    if (qgetenv("D3D11VA_ENABLED") == "0") {
+        return false;
+    }
+
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        return false;
+    }
+
+    const D3D_FEATURE_LEVEL supportedFeatureLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; i++) {
+        DXGI_ADAPTER_DESC1 adapterDesc = {};
+        if (FAILED(adapter->GetDesc1(&adapterDesc)) || (adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            adapter.Reset();
+            continue;
+        }
+
+        ComPtr<ID3D11Device> device;
+        D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_9_1;
+        HRESULT hr = D3D11CreateDevice(adapter.Get(),
+                                       D3D_DRIVER_TYPE_UNKNOWN,
+                                       nullptr,
+                                       D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                       supportedFeatureLevels,
+                                       ARRAYSIZE(supportedFeatureLevels),
+                                       D3D11_SDK_VERSION,
+                                       &device,
+                                       &featureLevel,
+                                       nullptr);
+        adapter.Reset();
+        if (SUCCEEDED(hr) && featureLevel >= D3D_FEATURE_LEVEL_11_0) {
+            if (adapterDesc.VendorId == 0x8086 && featureLevel <= D3D_FEATURE_LEVEL_11_0 &&
+                !qEnvironmentVariableIntValue("D3D11VA_ENABLED")) {
+                continue;
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
 {
     int outputIndex;
     HRESULT hr;
 
     m_DecoderParams = *params;
+    m_PackedLayout = {};
+    m_LastPackedIsScaled = UINT32_MAX;
+
+    if (m_DecoderParams.packedYCoCgRMode == 1 && !params->testOnly) {
+        m_PackedLayout = computePackedYCoCgRA1Layout(m_DecoderParams.logicalWidth,
+                                                     m_DecoderParams.logicalHeight,
+                                                     qMax(m_DecoderParams.width, 8192),
+                                                     qMax(m_DecoderParams.height, 4352));
+        if (!m_PackedLayout.valid) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "Invalid packed YCoCg-R logical dimensions: %dx%d",
+                         m_DecoderParams.logicalWidth,
+                         m_DecoderParams.logicalHeight);
+            return false;
+        }
+    }
 
     if (qgetenv("D3D11VA_ENABLED") == "0") {
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
@@ -582,7 +652,7 @@ bool D3D11VARenderer::initialize(PDECODER_PARAMETERS params)
     m_DisplayWidth = swapChainDesc.Width;
     m_DisplayHeight = swapChainDesc.Height;
 
-    if (params->videoFormat & VIDEO_FORMAT_MASK_10BIT) {
+    if ((params->videoFormat & VIDEO_FORMAT_MASK_10BIT) && params->packedYCoCgRMode == 0) {
         swapChainDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
     }
     else {
@@ -800,8 +870,10 @@ void D3D11VARenderer::renderFrame(AVFrame* frame)
 
     HRESULT hr;
 
-    if (frame->color_trc != m_SwapChainColorTrc) {
-        if (frame->color_trc == AVCOL_TRC_SMPTE2084) {
+    const AVColorTransferCharacteristic targetColorTrc =
+        (m_DecoderParams.packedYCoCgRMode == 1) ? AVCOL_TRC_IEC61966_2_1 : frame->color_trc;
+    if (targetColorTrc != m_SwapChainColorTrc) {
+        if (targetColorTrc == AVCOL_TRC_SMPTE2084) {
             // Switch to Rec 2020 PQ (SMPTE ST 2084) colorspace for HDR10 rendering
             hr = m_SwapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
             if (FAILED(hr)) {
@@ -820,7 +892,7 @@ void D3D11VARenderer::renderFrame(AVFrame* frame)
             }
         }
 
-        m_SwapChainColorTrc = frame->color_trc;
+        m_SwapChainColorTrc = targetColorTrc;
     }
 
     // Present according to the decoder parameters
@@ -888,15 +960,24 @@ void D3D11VARenderer::renderOverlay(Overlay::OverlayType type)
 void D3D11VARenderer::bindVideoVertexBuffer(bool frameChanged, AVFrame* frame)
 {
     if (frameChanged || !m_VideoVertexBuffer) {
+        const bool packed = (m_DecoderParams.packedYCoCgRMode == 1 &&
+                             m_DecoderParams.logicalWidth > 0 &&
+                             m_DecoderParams.logicalHeight > 0);
+        const int videoWidth = packed ? m_DecoderParams.logicalWidth : frame->width;
+        const int videoHeight = packed ? m_DecoderParams.logicalHeight : frame->height;
+
         // Scale video to the window size while preserving aspect ratio
         SDL_Rect src, dst;
         src.x = src.y = 0;
-        src.w = frame->width;
-        src.h = frame->height;
+        src.w = videoWidth;
+        src.h = videoHeight;
         dst.x = dst.y = 0;
         dst.w = m_DisplayWidth;
         dst.h = m_DisplayHeight;
         StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+
+        m_LastRenderWidth = dst.w;
+        m_LastRenderHeight = dst.h;
 
         // Convert screen space to normalized device coordinates
         SDL_FRect renderRect;
@@ -904,8 +985,8 @@ void D3D11VARenderer::bindVideoVertexBuffer(bool frameChanged, AVFrame* frame)
 
         // Don't sample from the alignment padding area
         auto framesContext = (AVHWFramesContext*)frame->hw_frames_ctx->data;
-        float uMax = (float)frame->width / framesContext->width;
-        float vMax = (float)frame->height / framesContext->height;
+        float uMax = packed ? 1.0f : (float)frame->width / framesContext->width;
+        float vMax = packed ? 1.0f : (float)frame->height / framesContext->height;
 
         VERTEX verts[] =
         {
@@ -943,6 +1024,49 @@ void D3D11VARenderer::bindVideoVertexBuffer(bool frameChanged, AVFrame* frame)
 
 void D3D11VARenderer::bindColorConversion(bool frameChanged, AVFrame* frame)
 {
+    if (m_DecoderParams.packedYCoCgRMode == 1) {
+        m_RenderDeviceContext->PSSetShader(m_PackedYCoCgRPixelShader.Get(), nullptr, 0);
+
+        const std::uint32_t isScaled =
+            (m_LastRenderWidth != m_DecoderParams.logicalWidth ||
+             m_LastRenderHeight != m_DecoderParams.logicalHeight) ? 1u : 0u;
+        if (!frameChanged && isScaled == m_LastPackedIsScaled) {
+            return;
+        }
+
+        sds::packed444::d3d11_hlsl::Packed444Params packedBuf = {};
+        packedBuf.logicalSize[0] = static_cast<std::uint32_t>(m_DecoderParams.logicalWidth);
+        packedBuf.logicalSize[1] = static_cast<std::uint32_t>(m_DecoderParams.logicalHeight);
+        packedBuf.codedSize[0] = static_cast<std::uint32_t>(frame->width);
+        packedBuf.codedSize[1] = static_cast<std::uint32_t>(frame->height);
+        packedBuf.tileW = static_cast<std::uint32_t>(m_PackedLayout.tileW);
+        packedBuf.tileH = static_cast<std::uint32_t>(m_PackedLayout.tileH);
+        packedBuf.splitX = static_cast<std::uint32_t>(m_PackedLayout.splitX);
+        packedBuf.isScaled = isScaled;
+        packedBuf.lumaUnormScale = 65535.0f / 64.0f;
+
+        D3D11_BUFFER_DESC constDesc = {};
+        constDesc.ByteWidth = sizeof(packedBuf);
+        constDesc.Usage = D3D11_USAGE_IMMUTABLE;
+        constDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+
+        D3D11_SUBRESOURCE_DATA constData = {};
+        constData.pSysMem = &packedBuf;
+
+        ComPtr<ID3D11Buffer> constantBuffer;
+        HRESULT hr = m_RenderDevice->CreateBuffer(&constDesc, &constData, &constantBuffer);
+        if (SUCCEEDED(hr)) {
+            m_RenderDeviceContext->PSSetConstantBuffers(0, 1, constantBuffer.GetAddressOf());
+            m_LastPackedIsScaled = isScaled;
+        }
+        else {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "ID3D11Device::CreateBuffer(Packed444Params) failed: %x",
+                         hr);
+        }
+        return;
+    }
+
     bool yuv444 = (m_DecoderParams.videoFormat & VIDEO_FORMAT_MASK_YUV444);
     auto framesContext = (AVHWFramesContext*)frame->hw_frames_ctx->data;
 
@@ -1021,6 +1145,14 @@ void D3D11VARenderer::bindColorConversion(bool frameChanged, AVFrame* frame)
 
 void D3D11VARenderer::renderVideo(AVFrame* frame)
 {
+    if (m_DecoderParams.packedYCoCgRMode == 1 &&
+        (!m_PackedLayout.valid || frame->width < m_PackedLayout.encW || frame->height < m_PackedLayout.encH)) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Packed YCoCg-R frame (%dx%d) smaller than expected coded layout (%dx%d)",
+                    frame->width, frame->height, m_PackedLayout.encW, m_PackedLayout.encH);
+        return;
+    }
+
     // Insert a fence to force the render context to wait for the decode context to finish writing
     if (m_DecodeDevice != m_RenderDevice) {
         SDL_assert(m_DecodeD2RFence);
@@ -1492,8 +1624,10 @@ int D3D11VARenderer::getRendererAttributes()
 {
     int attributes = 0;
 
-    // This renderer supports HDR
-    attributes |= RENDERER_ATTRIBUTE_HDR_SUPPORT;
+    // This renderer supports HDR unless running SDR packed YCoCg-R 4:4:4
+    if (m_DecoderParams.packedYCoCgRMode == 0) {
+        attributes |= RENDERER_ATTRIBUTE_HDR_SUPPORT;
+    }
 
     // This renderer requires frame pacing to synchronize with VBlank when we're in full-screen.
     // In windowed mode, we will render as fast we can and DWM will grab whatever is latest at the
@@ -1614,6 +1748,46 @@ bool D3D11VARenderer::setupRenderingResources()
         if (FAILED(hr)) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "ID3D11Device::CreatePixelShader() failed: %x",
+                         hr);
+            return false;
+        }
+    }
+
+    if (m_DecoderParams.packedYCoCgRMode == 1) {
+        const D3D_SHADER_MACRO arrayMacros[] = {
+            { "USE_TEX2D_ARRAY", "1" },
+            { nullptr, nullptr }
+        };
+        const D3D_SHADER_MACRO* macros = m_BindDecoderOutputTextures ? arrayMacros : nullptr;
+
+        ComPtr<ID3DBlob> psBlob;
+        ComPtr<ID3DBlob> errBlob;
+        hr = D3DCompile(sds::packed444::d3d11_hlsl::kHlslPacked444Source,
+                        std::strlen(sds::packed444::d3d11_hlsl::kHlslPacked444Source),
+                        "packed444_d3d11.hlsl",
+                        macros,
+                        nullptr,
+                        "ps_draw_ycocgr_a1",
+                        "ps_5_0",
+                        D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                        0,
+                        &psBlob,
+                        &errBlob);
+        if (FAILED(hr) || !psBlob) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "D3DCompile(ps_draw_ycocgr_a1) failed: %x (%s)",
+                         hr,
+                         errBlob ? static_cast<const char*>(errBlob->GetBufferPointer()) : "unknown");
+            return false;
+        }
+
+        hr = m_RenderDevice->CreatePixelShader(psBlob->GetBufferPointer(),
+                                               psBlob->GetBufferSize(),
+                                               nullptr,
+                                               &m_PackedYCoCgRPixelShader);
+        if (FAILED(hr)) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "ID3D11Device::CreatePixelShader(ps_draw_ycocgr_a1) failed: %x",
                          hr);
             return false;
         }

@@ -66,7 +66,8 @@ Packed444Inputs makeValidPackedInputs()
     in.maxPackedH = 4352;
     in.logicalW = 1920;
     in.logicalH = 1080;
-    in.isMacOSMetalAvailable = true;
+    in.clientPacked444RendererAvailable = true;
+    in.clientPlatform = Packed444Inputs::ClientPlatform::MacOS;
     return in;
 }
 
@@ -327,7 +328,8 @@ private slots:
         in.hostNativeYuv444Supported = hostNative444;
         in.logicalW = logicalW;
         in.logicalH = logicalH;
-        in.isMacOSMetalAvailable = metalAvail;
+        in.clientPacked444RendererAvailable = metalAvail;
+        in.clientPlatform = Packed444Inputs::ClientPlatform::MacOS;
 
         const Packed444Decision d = resolvePacked444Decision(in);
         QCOMPARE(d.usePackedYCoCgRA1, expUsePacked);
@@ -386,6 +388,78 @@ private slots:
             QVERIFY(d.forceHevcMain10);
             QVERIFY(d.keep444Bitrate);
             QCOMPARE(d.userWarning, QString());
+        }
+    }
+
+    void crossPlatformRendererDecisions()
+    {
+        using SP = StreamingPreferences;
+
+        // macOS: RS_AUTO and RS_METAL allowed; RS_VULKAN and RS_AVSBDL rejected
+        {
+            Packed444Inputs in = makeValidPackedInputs();
+            in.clientPlatform = Packed444Inputs::ClientPlatform::MacOS;
+            in.rendererSelection = SP::RS_AUTO;
+            QVERIFY(resolvePacked444Decision(in).usePackedYCoCgRA1);
+            in.rendererSelection = SP::RS_METAL;
+            QVERIFY(resolvePacked444Decision(in).usePackedYCoCgRA1);
+            in.rendererSelection = SP::RS_VULKAN;
+            QVERIFY(!resolvePacked444Decision(in).usePackedYCoCgRA1);
+            in.rendererSelection = SP::RS_AVSBDL;
+            QVERIFY(!resolvePacked444Decision(in).usePackedYCoCgRA1);
+        }
+
+        // Windows (D3D11VA): RS_AUTO allowed; non-auto rejected; unavailable D3D11VA rejected with warning
+        {
+            Packed444Inputs in = makeValidPackedInputs();
+            in.clientPlatform = Packed444Inputs::ClientPlatform::Windows;
+            in.rendererSelection = SP::RS_AUTO;
+            const Packed444Decision ok = resolvePacked444Decision(in);
+            QVERIFY(ok.usePackedYCoCgRA1);
+            QVERIFY(ok.forceHevcMain10);
+            QVERIFY(ok.keep444Bitrate);
+            QCOMPARE(ok.userWarning, QString());
+
+            in.rendererSelection = SP::RS_VULKAN;
+            const Packed444Decision badRen = resolvePacked444Decision(in);
+            QVERIFY(!badRen.usePackedYCoCgRA1);
+            QCOMPARE(badRen.fallbackReason, QStringLiteral("unsupported_renderer"));
+            QVERIFY(badRen.userWarning.contains(QStringLiteral("D3D11VA")));
+
+            in.rendererSelection = SP::RS_AUTO;
+            in.clientPacked444RendererAvailable = false;
+            const Packed444Decision noD3d = resolvePacked444Decision(in);
+            QVERIFY(!noD3d.usePackedYCoCgRA1);
+            QCOMPARE(noD3d.fallbackReason, QStringLiteral("unsupported_renderer"));
+            QVERIFY(noD3d.userWarning.contains(QStringLiteral("D3D11VA")));
+        }
+
+        // Linux (PlVkRenderer): RS_AUTO and RS_VULKAN allowed; RS_METAL/RS_AVSBDL and unavailable Vulkan rejected
+        {
+            Packed444Inputs in = makeValidPackedInputs();
+            in.clientPlatform = Packed444Inputs::ClientPlatform::Linux;
+            in.rendererSelection = SP::RS_AUTO;
+            QVERIFY(resolvePacked444Decision(in).usePackedYCoCgRA1);
+
+            in.rendererSelection = SP::RS_VULKAN;
+            const Packed444Decision vkOk = resolvePacked444Decision(in);
+            QVERIFY(vkOk.usePackedYCoCgRA1);
+            QVERIFY(vkOk.forceHevcMain10);
+            QVERIFY(vkOk.keep444Bitrate);
+            QCOMPARE(vkOk.userWarning, QString());
+
+            in.rendererSelection = SP::RS_METAL;
+            const Packed444Decision badMetal = resolvePacked444Decision(in);
+            QVERIFY(!badMetal.usePackedYCoCgRA1);
+            QCOMPARE(badMetal.fallbackReason, QStringLiteral("unsupported_renderer"));
+            QVERIFY(badMetal.userWarning.contains(QStringLiteral("Vulkan")));
+
+            in.rendererSelection = SP::RS_VULKAN;
+            in.clientPacked444RendererAvailable = false;
+            const Packed444Decision noVk = resolvePacked444Decision(in);
+            QVERIFY(!noVk.usePackedYCoCgRA1);
+            QCOMPARE(noVk.fallbackReason, QStringLiteral("unsupported_renderer"));
+            QVERIFY(noVk.userWarning.contains(QStringLiteral("Vulkan")));
         }
     }
 
