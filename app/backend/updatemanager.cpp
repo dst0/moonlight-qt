@@ -263,6 +263,24 @@ bool hostMatchesSelectedKeys(const QVariantMap& host, const QStringList& selecte
            (!name.isEmpty() && selectedKeys.contains(name));
 }
 
+QString normalizeHostOs(const QString& raw)
+{
+    const QString trimmed = raw.trimmed().toLower();
+    if (trimmed == QLatin1String("linux") ||
+        trimmed == QLatin1String("windows") ||
+        trimmed == QLatin1String("macos")) {
+        return trimmed;
+    }
+    return {};
+}
+
+bool isNonLinuxHostOs(const QString& hostOs)
+{
+    const QString normalized = hostOs.trimmed().toLower();
+    return normalized == QLatin1String("windows") ||
+           normalized == QLatin1String("macos");
+}
+
 } // namespace
 
 UpdateManager::UpdateManager(QObject* parent)
@@ -976,6 +994,14 @@ bool UpdateManager::commitsMatch(const QString& a, const QString& b)
     return al.size() >= bl.size() ? al.startsWith(bl) : bl.startsWith(al);
 }
 
+bool UpdateManager::versionsMatch(const QString& a, const QString& b)
+{
+    if (!isSafeVersionToken(a) || !isSafeVersionToken(b)) {
+        return false;
+    }
+    return a.trimmed() == b.trimmed();
+}
+
 QString UpdateManager::shortCommit(const QString& commit)
 {
     const QString trimmed = commit.trimmed();
@@ -1118,6 +1144,12 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
         entry.insert(QStringLiteral("online"), snap.value(QStringLiteral("online")).toBool());
         entry.insert(QStringLiteral("paired"), snap.value(QStringLiteral("paired")).toBool());
         entry.insert(QStringLiteral("streaming"), snap.value(QStringLiteral("streaming")).toBool());
+        const QString snapHostOs = normalizeHostOs(snap.value(QStringLiteral("hostOs")).toString());
+        if (!snapHostOs.isEmpty()) {
+            entry.insert(QStringLiteral("hostOs"), snapHostOs);
+        }
+        const QString effectiveHostOs = normalizeHostOs(entry.value(QStringLiteral("hostOs")).toString());
+        const bool nonLinux = isNonLinuxHostOs(effectiveHostOs);
 
         const QString buildCommit = snap.value(QStringLiteral("currentCommit")).toString().trimmed().toLower();
         const QString existingCommit = entry.value(QStringLiteral("currentCommit")).toString();
@@ -1127,30 +1159,41 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
         const bool acceptCommit = isSafeCommitHex(buildCommit) &&
                                   (!preserveAuthoritativeCommits || existingCommit.isEmpty()) &&
                                   !keepDeployed;
+        const QString buildVer = snap.value(QStringLiteral("currentVersion")).toString().trimmed();
+        const bool acceptVer = isSafeVersionToken(buildVer) &&
+                               (!preserveAuthoritativeCommits || entry.value(QStringLiteral("currentVersion")).toString().isEmpty()) &&
+                               !keepDeployed;
+        if (acceptVer) {
+            entry.insert(QStringLiteral("currentVersion"), buildVer);
+        }
         if (acceptCommit) {
             entry.insert(QStringLiteral("currentCommit"), buildCommit);
             entry.insert(QStringLiteral("currentCommitShort"), shortCommit(buildCommit));
-            if (isSafeCommitHex(m_TargetSunshineCommit)) {
-                const bool currentlyMarkedOutdated =
-                    entry.value(QStringLiteral("updateAvailable")).toBool();
-                const bool hasHealthIssue =
-                    !entry.value(QStringLiteral("error")).toString().isEmpty() ||
-                    (entry.contains(QStringLiteral("reachable")) && !entry.value(QStringLiteral("reachable")).toBool()) ||
-                    (entry.contains(QStringLiteral("serviceActive")) && !entry.value(QStringLiteral("serviceActive")).toBool()) ||
-                    (entry.contains(QStringLiteral("pqTlsOk")) && !entry.value(QStringLiteral("pqTlsOk")).toBool());
-                const bool commitsDiffer = !commitsMatch(buildCommit, m_TargetSunshineCommit);
-                if (commitsDiffer || !(currentlyMarkedOutdated && hasHealthIssue)) {
-                    entry.insert(QStringLiteral("updateAvailable"), commitsDiffer);
-                }
-            }
         }
-        const QString buildVer = snap.value(QStringLiteral("currentVersion")).toString().trimmed();
-        if (isSafeVersionToken(buildVer) &&
-            (!preserveAuthoritativeCommits || entry.value(QStringLiteral("currentVersion")).toString().isEmpty()) &&
-            !keepDeployed) {
-            entry.insert(QStringLiteral("currentVersion"), buildVer);
+
+        const QString effectiveCurCommit = entry.value(QStringLiteral("currentCommit")).toString().trimmed().toLower();
+        const QString effectiveCurVer = entry.value(QStringLiteral("currentVersion")).toString().trimmed();
+        const QString rawTargetCommit = entry.value(QStringLiteral("targetCommit")).toString().trimmed();
+        const QString effectiveTargetCommit = isSafeCommitHex(rawTargetCommit)
+            ? rawTargetCommit.toLower()
+            : m_TargetSunshineCommit.trimmed().toLower();
+        const QString rawTargetVer = entry.value(QStringLiteral("targetVersion")).toString().trimmed();
+        const QString effectiveTargetVer = isSafeVersionToken(rawTargetVer)
+            ? rawTargetVer
+            : m_TargetSunshineVersion.trimmed();
+
+        if ((acceptCommit || acceptVer) &&
+            isSafeCommitHex(effectiveCurCommit) &&
+            isSafeCommitHex(effectiveTargetCommit)) {
+            const bool commitOk = commitsMatch(effectiveCurCommit, effectiveTargetCommit);
+            const bool hasTargetVer = isSafeVersionToken(effectiveTargetVer);
+            const bool versionOk = !hasTargetVer || versionsMatch(effectiveCurVer, effectiveTargetVer);
+            entry.insert(QStringLiteral("updateAvailable"), !(commitOk && versionOk));
         }
-        if (!entry.contains(QStringLiteral("selected"))) {
+
+        if (nonLinux) {
+            entry.insert(QStringLiteral("selected"), false);
+        } else if (!entry.contains(QStringLiteral("selected"))) {
             entry.insert(QStringLiteral("selected"), true);
         }
         if (idx >= 0) {
@@ -1239,6 +1282,10 @@ QByteArray UpdateManager::buildHostSpecsJson(const QStringList& selectedKeys, bo
         const QString curVer = m.value(QStringLiteral("currentVersion")).toString();
         if (!curVer.isEmpty()) {
             obj.insert(QStringLiteral("current_version_hint"), curVer);
+        }
+        const QString hostOs = normalizeHostOs(m.value(QStringLiteral("hostOs")).toString());
+        if (!hostOs.isEmpty()) {
+            obj.insert(QStringLiteral("host_os"), hostOs);
         }
         arr.append(obj);
     }
@@ -1538,12 +1585,21 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
             item.insert(QStringLiteral("fromComputerManager"), true);
         }
 
+        const QString jsonHostOs = normalizeHostOs(readJsonString(obj, "host_os"));
+        const QString prevHostOs = normalizeHostOs(prev.value(QStringLiteral("hostOs")).toString());
+        const QString effectiveHostOs = !jsonHostOs.isEmpty() ? jsonHostOs : prevHostOs;
+        if (!effectiveHostOs.isEmpty()) {
+            item.insert(QStringLiteral("hostOs"), effectiveHostOs);
+        }
+        const bool nonLinux = isNonLinuxHostOs(effectiveHostOs);
+
         const QString rawCurCommit = readJsonString(obj, "current_commit");
         const QString curCommit = isSafeCommitHex(rawCurCommit) ? rawCurCommit.trimmed().toLower() : QString();
         item.insert(QStringLiteral("currentCommit"), curCommit);
         item.insert(QStringLiteral("currentCommitShort"), shortCommit(curCommit));
         const QString rawCurVer = readJsonString(obj, "current_version");
-        item.insert(QStringLiteral("currentVersion"), isSafeVersionToken(rawCurVer) ? rawCurVer.trimmed() : QString());
+        const QString curVer = isSafeVersionToken(rawCurVer) ? rawCurVer.trimmed() : QString();
+        item.insert(QStringLiteral("currentVersion"), curVer);
         item.insert(QStringLiteral("currentBinarySha256"), readJsonString(obj, "current_binary_sha256"));
 
         const QString rawTgtCommit = readJsonString(obj, "target_commit");
@@ -1551,23 +1607,43 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
         item.insert(QStringLiteral("targetCommit"), tgtCommit);
         item.insert(QStringLiteral("targetCommitShort"), shortCommit(tgtCommit));
         const QString rawTgtVer = readJsonString(obj, "target_version");
-        item.insert(QStringLiteral("targetVersion"),
-                    isSafeVersionToken(rawTgtVer) ? rawTgtVer.trimmed() : m_TargetSunshineVersion);
+        const QString tgtVer = isSafeVersionToken(rawTgtVer) ? rawTgtVer.trimmed() : m_TargetSunshineVersion;
+        item.insert(QStringLiteral("targetVersion"), tgtVer);
         const QString hostError = readJsonString(obj, "error");
         item.insert(QStringLiteral("error"), hostError);
 
         const QJsonValue uaVal = obj.value(QStringLiteral("update_available"));
-        const bool hasExplicitTrue = uaVal.isBool() && uaVal.toBool();
-        if (hasExplicitTrue) {
-            item.insert(QStringLiteral("updateAvailable"), true);
-        } else if (!tgtCommit.isEmpty() && uaVal.isBool() && hostError.isEmpty()) {
-            item.insert(QStringLiteral("updateAvailable"), false);
+        const QString effectiveTgtCommit = !tgtCommit.isEmpty()
+            ? tgtCommit
+            : (obj.contains(QStringLiteral("target_commit")) ? QString() : m_TargetSunshineCommit.trimmed().toLower());
+        if (isSafeCommitHex(effectiveTgtCommit) && isSafeCommitHex(curCommit)) {
+            const bool commitOk = commitsMatch(curCommit, effectiveTgtCommit);
+            if (!commitOk) {
+                item.insert(QStringLiteral("updateAvailable"), true);
+            } else if (!tgtVer.isEmpty() && !curVer.isEmpty()) {
+                item.insert(QStringLiteral("updateAvailable"), !versionsMatch(curVer, tgtVer));
+            } else if (tgtVer.isEmpty()) {
+                item.insert(QStringLiteral("updateAvailable"), false);
+            } else if (uaVal.isBool()) {
+                item.insert(QStringLiteral("updateAvailable"), uaVal.toBool());
+            }
+        } else {
+            const bool hasExplicitTrue = uaVal.isBool() && uaVal.toBool();
+            if (hasExplicitTrue) {
+                item.insert(QStringLiteral("updateAvailable"), true);
+            } else if (!tgtCommit.isEmpty() && uaVal.isBool() && hostError.isEmpty()) {
+                item.insert(QStringLiteral("updateAvailable"), false);
+            }
         }
 
         item.insert(QStringLiteral("online"), prev.value(QStringLiteral("online"), item.value(QStringLiteral("pqTlsOk")).toBool()));
         item.insert(QStringLiteral("paired"), prev.value(QStringLiteral("paired"), true));
         item.insert(QStringLiteral("streaming"), prev.value(QStringLiteral("streaming"), false));
-        item.insert(QStringLiteral("selected"), prev.contains(QStringLiteral("selected")) ? prev.value(QStringLiteral("selected")) : QVariant(true));
+        if (nonLinux) {
+            item.insert(QStringLiteral("selected"), false);
+        } else {
+            item.insert(QStringLiteral("selected"), prev.contains(QStringLiteral("selected")) ? prev.value(QStringLiteral("selected")) : QVariant(true));
+        }
         item.insert(QStringLiteral("deployStatus"), QString());
         item.insert(QStringLiteral("deployProgress"), 0);
         item.insert(QStringLiteral("deployMessage"), QString());
@@ -1581,7 +1657,7 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
     QVariantMap clientMap;
     const QString installedPath = readJsonString(clientObj, "installed_path");
     clientMap.insert(QStringLiteral("installedPath"), installedPath);
-    const QString curClient = readJsonString(clientObj, "current_commit");
+    const QString curClient = readJsonString(clientObj, "current_commit").trimmed().toLower();
     clientMap.insert(QStringLiteral("currentCommit"), curClient);
     clientMap.insert(QStringLiteral("currentCommitShort"), shortCommit(curClient));
     const QString rawCurClientVer = readJsonString(clientObj, "current_version");
@@ -1598,20 +1674,38 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
         }
     }
     clientMap.insert(QStringLiteral("currentVersion"), curClientVer);
-    clientMap.insert(QStringLiteral("currentProtocolCommit"), readJsonString(clientObj, "current_protocol_commit"));
-    clientMap.insert(QStringLiteral("clientDirty"), clientObj.value(QStringLiteral("client_dirty")).toBool());
+    const QString curProto = readJsonString(clientObj, "current_protocol_commit").trimmed().toLower();
+    clientMap.insert(QStringLiteral("currentProtocolCommit"), curProto);
+    const bool clientDirty = clientObj.value(QStringLiteral("client_dirty")).toBool();
+    clientMap.insert(QStringLiteral("clientDirty"), clientDirty);
     const QString rawTgtClient = readJsonString(clientObj, "target_commit");
-    const QString tgtClient = isSafeCommitHex(rawTgtClient) ? rawTgtClient.trimmed().toLower() : QString();
+    QString tgtClient = isSafeCommitHex(rawTgtClient) ? rawTgtClient.trimmed().toLower() : QString();
+    if (tgtClient.isEmpty() && !clientObj.contains(QStringLiteral("target_commit")) &&
+        isSafeCommitHex(m_TargetClientCommit)) {
+        tgtClient = m_TargetClientCommit.trimmed().toLower();
+    }
     clientMap.insert(QStringLiteral("targetCommit"), tgtClient);
     clientMap.insert(QStringLiteral("targetCommitShort"), shortCommit(tgtClient));
     const QString rawTgtClientVer = readJsonString(clientObj, "target_version");
-    clientMap.insert(QStringLiteral("targetVersion"),
-                     isSafeVersionToken(rawTgtClientVer) ? rawTgtClientVer.trimmed() : m_TargetClientVersion);
-    clientMap.insert(QStringLiteral("targetProtocolCommit"), readJsonString(clientObj, "target_protocol_commit"));
+    const QString tgtClientVer = isSafeVersionToken(rawTgtClientVer) ? rawTgtClientVer.trimmed() : m_TargetClientVersion;
+    clientMap.insert(QStringLiteral("targetVersion"), tgtClientVer);
+    const QString tgtProto = readJsonString(clientObj, "target_protocol_commit").trimmed().toLower();
+    clientMap.insert(QStringLiteral("targetProtocolCommit"), tgtProto);
     const QString clientErr = readJsonString(clientObj, "error");
     clientMap.insert(QStringLiteral("error"), clientErr);
     const QJsonValue clientUaVal = clientObj.value(QStringLiteral("update_available"));
-    if (clientUaVal.isBool() && clientUaVal.toBool()) {
+    if (isSafeCommitHex(tgtClient) && isSafeCommitHex(curClient)) {
+        const bool commitOk = commitsMatch(curClient, tgtClient);
+        const bool protoOk = !isSafeCommitHex(tgtProto) || commitsMatch(curProto, tgtProto);
+        const bool versionOk = tgtClientVer.isEmpty() || curClientVer.isEmpty() || versionsMatch(curClientVer, tgtClientVer);
+        if (clientDirty || !commitOk || !protoOk || !versionOk) {
+            clientMap.insert(QStringLiteral("updateAvailable"), true);
+        } else if (tgtClientVer.isEmpty() || !curClientVer.isEmpty()) {
+            clientMap.insert(QStringLiteral("updateAvailable"), false);
+        } else if (clientUaVal.isBool()) {
+            clientMap.insert(QStringLiteral("updateAvailable"), clientUaVal.toBool());
+        }
+    } else if (clientUaVal.isBool() && clientUaVal.toBool()) {
         clientMap.insert(QStringLiteral("updateAvailable"), true);
     } else if (!tgtClient.isEmpty() && clientUaVal.isBool() && clientErr.isEmpty()) {
         clientMap.insert(QStringLiteral("updateAvailable"), false);
@@ -1672,13 +1766,27 @@ void UpdateManager::startUpdate(bool includeHosts,
         return;
     }
 
-    QStringList chosenKeys = selectedKeys;
-    if (includeHosts && chosenKeys.isEmpty()) {
-        for (const QVariant& v : std::as_const(m_Hosts)) {
-            const QVariantMap m = v.toMap();
-            if (m.value(QStringLiteral("selected"), true).toBool()) {
+    QStringList chosenKeys;
+    if (includeHosts) {
+        if (selectedKeys.isEmpty()) {
+            for (const QVariant& v : std::as_const(m_Hosts)) {
+                const QVariantMap m = v.toMap();
+                if (m.value(QStringLiteral("selected"), true).toBool() &&
+                    !isNonLinuxHostOs(m.value(QStringLiteral("hostOs")).toString())) {
+                    const QString key = hostPrimaryKey(m);
+                    if (!key.isEmpty()) {
+                        chosenKeys.append(key);
+                    }
+                }
+            }
+        } else {
+            for (const QVariant& v : std::as_const(m_Hosts)) {
+                const QVariantMap m = v.toMap();
+                if (isNonLinuxHostOs(m.value(QStringLiteral("hostOs")).toString())) {
+                    continue;
+                }
                 const QString key = hostPrimaryKey(m);
-                if (!key.isEmpty()) {
+                if (hostMatchesSelectedKeys(m, selectedKeys, key) && !key.isEmpty()) {
                     chosenKeys.append(key);
                 }
             }
@@ -1712,7 +1820,9 @@ void UpdateManager::startUpdate(bool includeHosts,
     for (int i = 0; i < m_Hosts.size(); ++i) {
         QVariantMap m = m_Hosts.at(i).toMap();
         const QString k = hostPrimaryKey(m);
-        const bool active = includeHosts && hostMatchesSelectedKeys(m, chosenKeys, k);
+        const bool active = includeHosts &&
+                            !isNonLinuxHostOs(m.value(QStringLiteral("hostOs")).toString()) &&
+                            hostMatchesSelectedKeys(m, chosenKeys, k);
         m.insert(QStringLiteral("deployStatus"), active ? QStringLiteral("pending") : QString());
         m.insert(QStringLiteral("deployProgress"), 0);
         m.insert(QStringLiteral("deployMessage"), active ? tr("Queued...") : QString());
@@ -2446,6 +2556,9 @@ void UpdateManager::setHostSelected(const QString& key, bool selected)
         return;
     }
     QVariantMap item = m_Hosts.at(idx).toMap();
+    if (isNonLinuxHostOs(item.value(QStringLiteral("hostOs")).toString())) {
+        selected = false;
+    }
     if (item.value(QStringLiteral("selected")).toBool() == selected) {
         return;
     }

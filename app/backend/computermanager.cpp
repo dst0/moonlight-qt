@@ -633,6 +633,7 @@ QVariantList ComputerManager::sdsFleetHosts() const
         if (!pc->sdsBuildVersion.isEmpty()) {
             item.insert(QStringLiteral("currentVersion"), pc->sdsBuildVersion);
         }
+        item.insert(QStringLiteral("hostOs"), pc->sdsHostOs.trimmed().toLower());
         result.append(item);
     }
     std::stable_sort(result.begin(), result.end(), [](const QVariant& a, const QVariant& b) {

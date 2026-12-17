@@ -125,6 +125,7 @@ public:
     static bool isSafeHostIpOrName(const QString& host);
     static bool isSafeUuid(const QString& uuid);
     static bool commitsMatch(const QString& a, const QString& b);
+    static bool versionsMatch(const QString& a, const QString& b);
     static QString shortCommit(const QString& commit);
 
 signals:
