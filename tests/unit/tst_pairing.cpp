@@ -1,5 +1,6 @@
 #include <QtTest>
 #include <QHostAddress>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QSslCertificate>
 #include <QSslConfiguration>
@@ -426,6 +427,11 @@ private slots:
         const QString iniPath = profileDir.filePath(QStringLiteral("legacy.ini"));
 #ifdef Q_OS_DARWIN
         const QString svc = Keychain::identityServiceForProfile(iniPath);
+        auto removeTestKeychain = qScopeGuard([&svc]() {
+            QString cleanupErr;
+            Keychain::remove(svc, Keychain::ClientKeyAccount, &cleanupErr);
+            Keychain::remove(svc, Keychain::ClientKeyLegacyBackupAccount, &cleanupErr);
+        });
         QString kcErr;
         Keychain::remove(svc, Keychain::ClientKeyAccount, &kcErr);
         Keychain::remove(svc, Keychain::ClientKeyLegacyBackupAccount, &kcErr);
@@ -477,11 +483,6 @@ private slots:
             QVERIFY(!im2.rotatedLegacyIdentity());
             QCOMPARE(im2.getCertificate(), rotatedCertPem);
         }
-
-#ifdef Q_OS_DARWIN
-        Keychain::remove(svc, Keychain::ClientKeyAccount, &kcErr);
-        Keychain::remove(svc, Keychain::ClientKeyLegacyBackupAccount, &kcErr);
-#endif
     }
 
     void pairV2RecoversDespiteStalePinnedServerCertOnHost()

@@ -154,6 +154,10 @@ ApplicationWindow {
                 wow64Dialog.open()
             }
 
+            if (ComputerManager.rotatedLegacyPairedHostCount > 0) {
+                legacyIdentityRotatedDialog.open()
+            }
+
             // Hardware acceleration and unmapped gamepads are checked asynchronously
             SystemProperties.hasHardwareAccelerationChanged.connect(hasHardwareAccelerationChanged)
             SystemProperties.unmappedGamepadsChanged.connect(hasUnmappedGamepadsChanged)
@@ -651,6 +655,13 @@ ApplicationWindow {
         onAccepted: {
             Qt.openUrlExternally("https://github.com/moonlight-stream/moonlight-qt/releases");
         }
+    }
+
+    NavigableMessageDialog {
+        id: legacyIdentityRotatedDialog
+        standardButtons: Dialog.Ok
+        imageSrc: window.tintedUrl(window.theme.warningText, "res/baseline-warning-24px.svg")
+        text: qsTr("Moonlight upgraded its client certificate to CNSA 2.0 (ECDSA P-384) and cleared %1 legacy host pairing(s). Please re-pair your host PC(s) once via the Sunshine Web UI.").arg(ComputerManager.rotatedLegacyPairedHostCount)
     }
 
     ErrorMessageDialog {
