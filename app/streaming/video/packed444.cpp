@@ -5,7 +5,6 @@ namespace {
 constexpr int kCtuAlignment = 64;
 constexpr int kDefaultMaxEncW = 8192;
 constexpr int kDefaultMaxEncH = 4352;
-constexpr int kMaxSafeDimension = 65536;
 
 int alignUp64(int value)
 {
@@ -45,31 +44,6 @@ QString formatResolutionLimitWarning(int logicalW, int logicalH, int maxEncW, in
 }
 
 } // namespace
-
-PackedYCoCgRLayout computePackedYCoCgRA1Layout(int logicalW, int logicalH, int maxEncW, int maxEncH)
-{
-    PackedYCoCgRLayout layout;
-    layout.logicalW = logicalW;
-    layout.logicalH = logicalH;
-
-    if (logicalW <= 0 || logicalH <= 0 ||
-        logicalW > kMaxSafeDimension || logicalH > kMaxSafeDimension ||
-        maxEncW < kCtuAlignment || maxEncH < kCtuAlignment) {
-        return layout;
-    }
-
-    layout.tileW = alignUp64(logicalW);
-    layout.splitX = (logicalW + 1) / 2;
-    layout.halfW = alignUp64(layout.splitX);
-    layout.tileH = alignUp64(logicalH);
-    layout.encW = layout.tileW + layout.halfW;
-    layout.encH = 2 * layout.tileH;
-    layout.valid = (logicalW >= kCtuAlignment &&
-                    logicalH >= kCtuAlignment &&
-                    layout.encW <= maxEncW &&
-                    layout.encH <= maxEncH);
-    return layout;
-}
 
 Packed444Decision resolvePacked444Decision(const Packed444Inputs& in)
 {
@@ -117,12 +91,28 @@ Packed444Decision resolvePacked444Decision(const Packed444Inputs& in)
         return decision;
     }
 
-    if (!in.isMacOSMetalAvailable ||
-        (in.rendererSelection != StreamingPreferences::RS_AUTO &&
-         in.rendererSelection != StreamingPreferences::RS_METAL)) {
+    bool rendererAllowed = false;
+    QString rendererWarning;
+    switch (in.clientPlatform) {
+    case Packed444Inputs::ClientPlatform::MacOS:
+        rendererAllowed = (in.rendererSelection == StreamingPreferences::RS_AUTO ||
+                           in.rendererSelection == StreamingPreferences::RS_METAL);
+        rendererWarning = QStringLiteral("Hardware packed 4:4:4 requires Automatic or Metal renderer.");
+        break;
+    case Packed444Inputs::ClientPlatform::Windows:
+        rendererAllowed = (in.rendererSelection == StreamingPreferences::RS_AUTO);
+        rendererWarning = QStringLiteral("Hardware packed 4:4:4 requires Automatic renderer with D3D11VA support.");
+        break;
+    case Packed444Inputs::ClientPlatform::Linux:
+        rendererAllowed = (in.rendererSelection == StreamingPreferences::RS_AUTO ||
+                           in.rendererSelection == StreamingPreferences::RS_VULKAN);
+        rendererWarning = QStringLiteral("Hardware packed 4:4:4 requires Automatic or Vulkan renderer.");
+        break;
+    }
+
+    if (!in.clientPacked444RendererAvailable || !rendererAllowed) {
         decision.fallbackReason = QStringLiteral("unsupported_renderer");
-        decision.userWarning = QStringLiteral(
-            "Hardware packed 4:4:4 requires Automatic or Metal renderer.");
+        decision.userWarning = rendererWarning;
         return decision;
     }
 
@@ -141,24 +131,4 @@ Packed444Decision resolvePacked444Decision(const Packed444Inputs& in)
     decision.forceHevcMain10 = true;
     decision.keep444Bitrate = true;
     return decision;
-}
-
-bool reconcilePackedYCoCgRA1ForReportedResolution(bool& inOutUsePackedYCoCgRA1,
-                                                  PackedYCoCgRLayout& inOutLayout,
-                                                  int reportedLogicalW,
-                                                  int reportedLogicalH,
-                                                  int maxPackedW,
-                                                  int maxPackedH)
-{
-    if (!inOutUsePackedYCoCgRA1) {
-        return false;
-    }
-    const int maxW = (maxPackedW > 0) ? maxPackedW : kDefaultMaxEncW;
-    const int maxH = (maxPackedH > 0) ? maxPackedH : kDefaultMaxEncH;
-    inOutLayout = computePackedYCoCgRA1Layout(reportedLogicalW, reportedLogicalH, maxW, maxH);
-    if (!inOutLayout.valid) {
-        inOutUsePackedYCoCgRA1 = false;
-        return false;
-    }
-    return true;
 }

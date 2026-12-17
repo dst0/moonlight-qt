@@ -41,4 +41,5 @@ int runVulkanLosslessTests(int argc, char** argv);
 #endif
 #ifdef Q_OS_WIN32
 int runD3d11LosslessTests(int argc, char** argv);
+int runD3d11YCoCgRTests(int argc, char** argv);
 #endif

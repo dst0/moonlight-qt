@@ -1,7 +1,9 @@
 #pragma once
 
 #include "renderer.h"
+#include "streaming/video/packed444.h"
 
+#include <cstdint>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 
@@ -26,6 +28,8 @@ public:
     virtual int getRendererAttributes() override;
     virtual int getDecoderCapabilities() override;
     virtual InitFailureReason getInitFailureReason() override;
+
+    static bool isD3D11VAAvailable();
 
     enum PixelShaders {
         GENERIC_YUV_420,
@@ -90,9 +94,14 @@ private:
     DXGI_FORMAT m_TextureFormat;
     int m_DisplayWidth;
     int m_DisplayHeight;
+    int m_LastRenderWidth;
+    int m_LastRenderHeight;
     AVColorTransferCharacteristic m_SwapChainColorTrc;
 
     bool m_AllowTearing;
+    PackedYCoCgRLayout m_PackedLayout;
+    std::uint32_t m_LastPackedIsScaled;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> m_PackedYCoCgRPixelShader;
 
     std::array<Microsoft::WRL::ComPtr<ID3D11PixelShader>, PixelShaders::_COUNT> m_VideoPixelShaders;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_VideoVertexBuffer;

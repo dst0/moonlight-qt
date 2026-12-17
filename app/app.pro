@@ -225,6 +225,7 @@ SOURCES += \
     streaming/video/adaptiverefinement_codec.cpp \
     streaming/video/clientgpumetrics.cpp \
     streaming/video/packed444.cpp \
+    streaming/video/packed444_layout.cpp \
     path.cpp \
     startuphardening.cpp \
     settings/mappingmanager.cpp \
@@ -280,6 +281,7 @@ HEADERS += \
     streaming/video/adaptiverefinement.h \
     streaming/video/adaptiverefinement_codec.h \
     streaming/video/packed444.h \
+    streaming/video/packed444_layout.h \
     streaming/bandwidth.h \
     streaming/streamutils.h \
     path.h \
@@ -519,7 +521,8 @@ win32:!winrt {
     HEADERS += \
         streaming/video/ffmpeg-renderers/dxva2.h \
         streaming/video/ffmpeg-renderers/d3d11va.h \
-        streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.h
+        streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.h \
+        streaming/video/packed444_d3d11_hlsl.h
 }
 macx {
     message(VideoToolbox renderer selected)

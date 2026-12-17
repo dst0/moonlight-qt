@@ -1044,9 +1044,15 @@ Flickable {
                     readonly property bool badCodecForPacked444: isYuv444 && !isHdr &&
                                                                  (StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_H264 ||
                                                                   StreamingPreferences.videoCodecConfig === StreamingPreferences.VCC_FORCE_AV1)
-                    readonly property bool badRendererForPacked444: isYuv444 && !isHdr && SystemProperties.isDarwin &&
-                                                                    StreamingPreferences.rendererSelection !== StreamingPreferences.RS_AUTO &&
-                                                                    StreamingPreferences.rendererSelection !== StreamingPreferences.RS_METAL
+                    readonly property bool badRendererForPacked444: isYuv444 && !isHdr &&
+                                                                    ((SystemProperties.isDarwin &&
+                                                                      StreamingPreferences.rendererSelection !== StreamingPreferences.RS_AUTO &&
+                                                                      StreamingPreferences.rendererSelection !== StreamingPreferences.RS_METAL) ||
+                                                                     (SystemProperties.clientOs === "linux" &&
+                                                                      StreamingPreferences.rendererSelection !== StreamingPreferences.RS_AUTO &&
+                                                                      StreamingPreferences.rendererSelection !== StreamingPreferences.RS_VULKAN) ||
+                                                                     (SystemProperties.clientOs === "windows" &&
+                                                                      StreamingPreferences.rendererSelection !== StreamingPreferences.RS_AUTO))
                     readonly property int packedTileW: Math.floor((StreamingPreferences.width + 63) / 64) * 64
                     readonly property int packedHalfW: Math.floor((Math.floor((StreamingPreferences.width + 1) / 2) + 63) / 64) * 64
                     readonly property int packedTileH: Math.floor((StreamingPreferences.height + 63) / 64) * 64
@@ -1068,7 +1074,13 @@ Flickable {
                                 warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or HEVC codec; forcing H.264/AV1 falls back to 4:2:0 on hosts without native 4:4:4."))
                             }
                             if (badRendererForPacked444) {
-                                warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or Metal renderer on macOS; Vulkan/AVSampleBufferDisplayLayer falls back to 4:2:0 on hosts without native 4:4:4."))
+                                if (SystemProperties.isDarwin) {
+                                    warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or Metal renderer on macOS; Vulkan/AVSampleBufferDisplayLayer falls back to 4:2:0 on hosts without native 4:4:4."))
+                                } else if (SystemProperties.clientOs === "linux") {
+                                    warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic or Vulkan renderer on Linux; other renderers fall back to 4:2:0 on hosts without native 4:4:4."))
+                                } else {
+                                    warnings.push(qsTr("Packed hardware 4:4:4 requires Automatic renderer (D3D11VA) on Windows; other renderers fall back to 4:2:0 on hosts without native 4:4:4."))
+                                }
                             }
                             if (packedResTooSmall) {
                                 warnings.push(qsTr("Selected resolution is below the 64x64 minimum for packed hardware 4:4:4."))
@@ -1084,9 +1096,16 @@ Flickable {
                             return qsTr("The stream will be 10-bit HDR-capable, though some games require an HDR monitor on the host PC.")
                         }
                         if (isYuv444) {
-                            return SystemProperties.isDarwin
-                                ? qsTr("Uses native 4:4:4 when the host supports it, or packed 10-bit HEVC YCoCg-R 4:4:4 via Metal on compatible hosts (4:2:0 fallback on legacy hosts).")
-                                : qsTr("Uses native 4:4:4 when the host supports it (falls back to 4:2:0 on unsupported hosts).")
+                            if (SystemProperties.isDarwin) {
+                                return qsTr("Uses native 4:4:4 when the host supports it, or packed 10-bit HEVC YCoCg-R 4:4:4 via Metal on compatible hosts (4:2:0 fallback on legacy hosts).")
+                            }
+                            if (SystemProperties.clientOs === "windows") {
+                                return qsTr("Uses native 4:4:4 when the host supports it, or packed 10-bit HEVC YCoCg-R 4:4:4 via D3D11VA on compatible hosts (4:2:0 fallback on unsupported hosts).")
+                            }
+                            if (SystemProperties.clientOs === "linux") {
+                                return qsTr("Uses native 4:4:4 when the host supports it, or packed 10-bit HEVC YCoCg-R 4:4:4 via Vulkan on compatible hosts (4:2:0 fallback on unsupported hosts).")
+                            }
+                            return qsTr("Uses native 4:4:4 when the host supports it (falls back to 4:2:0 on unsupported hosts).")
                         }
                         return qsTr("Fastest 4:2:0 SDR streaming with lowest latency and bandwidth.")
                     }

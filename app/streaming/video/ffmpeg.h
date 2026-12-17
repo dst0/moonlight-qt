@@ -32,6 +32,8 @@ public:
 
     virtual IFFmpegRenderer* getBackendRenderer();
 
+    static bool isPacked444RendererAvailable(SDL_Window* window);
+
 private:
     enum class TestMode {
         // No test frame and prepare for rendering

@@ -1046,6 +1046,12 @@ bool Session::initialize(QQuickWindow* qtWindow)
 #else
             false;
 #endif
+        const bool packed444RendererAvailable =
+#ifdef HAVE_FFMPEG
+            FFmpegVideoDecoder::isPacked444RendererAvailable(testWindow);
+#else
+            metalAvailable;
+#endif
 
         if (!m_LosslessModeActive && m_EnableHdr &&
             m_VideoCodecConfig == StreamingPreferences::VCC_FORCE_H264) {
@@ -1135,7 +1141,7 @@ bool Session::initialize(QQuickWindow* qtWindow)
         packedInputs.maxPackedH = (maxPackedHeight > 0) ? maxPackedHeight : 4352;
         packedInputs.logicalW = m_StreamConfig.width;
         packedInputs.logicalH = m_StreamConfig.height;
-        packedInputs.isMacOSMetalAvailable = metalAvailable;
+        packedInputs.clientPacked444RendererAvailable = packed444RendererAvailable;
 
         m_Packed444Decision = resolvePacked444Decision(packedInputs);
         if (!m_Packed444Decision.userWarning.isEmpty()) {
@@ -1170,8 +1176,8 @@ bool Session::initialize(QQuickWindow* qtWindow)
                     m_Packed444Decision.usePackedYCoCgRA1 = false;
                     m_Packed444Decision.forceHevcMain10 = false;
                     m_Packed444Decision.keep444Bitrate = false;
-                    m_Packed444Decision.fallbackReason = QStringLiteral("client_no_hevc_main10_metal");
-                    emitLaunchWarning(tr("This PC lacks 10-bit HEVC Metal decoding required for hardware packed 4:4:4."));
+                    m_Packed444Decision.fallbackReason = QStringLiteral("client_no_hevc_main10_packed444");
+                    emitLaunchWarning(tr("This PC lacks 10-bit HEVC decoding required for hardware packed 4:4:4."));
                 }
                 else {
                     m_UsePackedYCoCgRA1 = true;
@@ -2367,9 +2373,14 @@ bool Session::startConnectionAsync()
                                                           m_StreamConfig.height,
                                                           maxPackedWidth,
                                                           maxPackedHeight)) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "Disabling Packed YCoCg-R 4:4:4 after host reported %dx%d exceeding packed bounds",
-                        m_StreamConfig.width, m_StreamConfig.height);
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "Host reported %dx%d exceeding Packed YCoCg-R 4:4:4 decoder bounds after launch",
+                         m_StreamConfig.width, m_StreamConfig.height);
+            clearStreamSecrets();
+            emit displayLaunchError(tr("Host stream resolution %1x%2 exceeds Packed YCoCg-R 4:4:4 decoder limits.")
+                                        .arg(m_StreamConfig.width)
+                                        .arg(m_StreamConfig.height));
+            return false;
         }
     }
 
