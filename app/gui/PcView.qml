@@ -692,6 +692,9 @@ CenteredGridView {
         property var displayBackends: []
         property string defaultDisplayBackend: ""
         property string selectedDisplayBackend: ""
+        readonly property string effectiveDisplayBackend: selectedDisplayBackend.length > 0
+                                                          ? selectedDisplayBackend
+                                                          : defaultDisplayBackend
         property var adapters: []
         property string selectedAdapterId: ""
         property string selectedCaptureAdapterId: ""
@@ -920,12 +923,18 @@ CenteredGridView {
             pcAdapterComboBox.currentIndex = encIdx
             pcAdapterComboBox.recalculateWidth()
 
+            var isX11Backend = (effectiveDisplayBackend === "x11")
             pcCaptureAdapterListModel.clear()
-            pcCaptureAdapterListModel.append({ "text": qsTr("Automatic (Host current X11)"), "adapterId": "" })
+            pcCaptureAdapterListModel.append({
+                "text": isX11Backend ? qsTr("Automatic (Host current X11)") : qsTr("Automatic (Host active display)"),
+                "adapterId": ""
+            })
             var capIdx = 0
             for (var j = 0; j < adapters.length; j++) {
                 var ca = adapters[j]
-                var capLabel = ca.isCaptureDefault ? qsTr("%1 (Active X11)").arg(ca.name) : ca.name
+                var capLabel = ca.isCaptureDefault
+                        ? (isX11Backend ? qsTr("%1 (Active X11)").arg(ca.name) : qsTr("%1 (Active Display)").arg(ca.name))
+                        : ca.name
                 pcCaptureAdapterListModel.append({ "text": capLabel, "adapterId": ca.id })
                 if (ca.id === selectedCaptureAdapterId) {
                     capIdx = j + 1
@@ -1896,6 +1905,7 @@ CenteredGridView {
                             onActivated: {
                                 if (currentIndex >= 0 && currentIndex < pcDisplayBackendListModel.count) {
                                     pcSettingsDialog.selectedDisplayBackend = pcDisplayBackendListModel.get(currentIndex).backendId
+                                    pcSettingsDialog.syncAdapterCombos()
                                 }
                             }
                         }
@@ -1943,7 +1953,10 @@ CenteredGridView {
 
                         Label {
                             Layout.fillWidth: true
-                            text: qsTr("Host X11 / Capture GPU")
+                            textFormat: Text.PlainText
+                            text: pcSettingsDialog.effectiveDisplayBackend === "x11"
+                                  ? qsTr("Host X11 / Capture GPU")
+                                  : qsTr("Host Capture / Render GPU")
                             wrapMode: Text.Wrap
 
                             MouseArea {
@@ -1955,7 +1968,9 @@ CenteredGridView {
                             ToolTip.delay: 800
                             ToolTip.timeout: 7000
                             ToolTip.visible: captureGpuTipHover.containsMouse
-                            ToolTip.text: qsTr("Controls KMS capture card and per-session app offload (DRI_PRIME / Vulkan) independently of the video encoder GPU. Shared X11 compositing stays on the host's (Active X11) GPU.")
+                            ToolTip.text: pcSettingsDialog.effectiveDisplayBackend === "x11"
+                                          ? qsTr("Controls KMS capture card and per-session app offload (DRI_PRIME / Vulkan) independently of the video encoder GPU. Shared X11 compositing stays on the host's (Active X11) GPU.")
+                                          : qsTr("Controls KMS capture card and per-session app offload (DRI_PRIME / Vulkan) independently of the video encoder GPU.")
                         }
 
                         AutoResizingComboBox {
