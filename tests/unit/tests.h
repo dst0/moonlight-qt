@@ -4,6 +4,7 @@
 
 // Each test file provides one entry point that runs its QTest classes
 int runCertPinningTests(int argc, char** argv);
+int runCnsa2PqcTests(int argc, char** argv);
 int runKeyMappingTests(int argc, char** argv);
 int runShortcutTranslatorTests(int argc, char** argv);
 int runShortcutConflictsTests(int argc, char** argv);

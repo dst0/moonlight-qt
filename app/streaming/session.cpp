@@ -1,4 +1,5 @@
 #include "session.h"
+#include "backend/cnsa2pqc.h"
 #include "backend/identitymanager.h"
 #include "backend/lanpolicy.h"
 #include "backend/sdsclient.h"
@@ -2352,8 +2353,46 @@ bool Session::startConnectionAsync()
     const int requestedStreamWidth = m_StreamConfig.width;
     const int requestedStreamHeight = m_StreamConfig.height;
 
+    QByteArray combinedKemKey;
+    const auto cleanseCombinedKemKey = [&combinedKemKey]() {
+        if (!combinedKemKey.isEmpty()) {
+            OPENSSL_cleanse(combinedKemKey.data(), static_cast<size_t>(combinedKemKey.size()));
+            combinedKemKey.clear();
+        }
+    };
+
     try {
         NvHTTP http(activeAddress, activeHttpsPort, serverCert, !isNvidiaServerSoftware);
+        QString sdsKemCt;
+        if (!isNvidiaServerSoftware &&
+            !serverCert.isNull() &&
+            m_StreamConfig.remoteInputAesKeyLength == 32 &&
+            Cnsa2Pqc::isRuntimeSupported()) {
+            const QString manifestXml = http.getServerInfo(NvHTTP::NVLL_ERROR, false, true);
+            Cnsa2Pqc::VerifiedPqcManifest manifest;
+            QString manifestErr;
+            const auto status = Cnsa2Pqc::parseAndVerifyManifest(manifestXml, serverCert, manifest, &manifestErr);
+            if (status == Cnsa2Pqc::ManifestParseStatus::Invalid) {
+                clearStreamSecrets();
+                emit displayLaunchError(tr("Host PQC manifest verification failed: %1").arg(manifestErr));
+                return false;
+            }
+            if (status == Cnsa2Pqc::ManifestParseStatus::Verified) {
+                QByteArray rawRikey(reinterpret_cast<const char*>(m_StreamConfig.remoteInputAesKey256),
+                                    sizeof(m_StreamConfig.remoteInputAesKey256));
+                QByteArray rikeyHex = rawRikey.toHex();
+                const bool ok = Cnsa2Pqc::encapsulateSessionKem(manifest, rawRikey, rikeyHex, sdsKemCt, combinedKemKey);
+                OPENSSL_cleanse(rawRikey.data(), static_cast<size_t>(rawRikey.size()));
+                OPENSSL_cleanse(rikeyHex.data(), static_cast<size_t>(rikeyHex.size()));
+                if (!ok || combinedKemKey.size() != 32) {
+                    cleanseCombinedKemKey();
+                    clearStreamSecrets();
+                    emit displayLaunchError(tr("Failed to encapsulate CNSA 2.0 hybrid session KEM"));
+                    return false;
+                }
+                m_StreamConfig.enableChannelKdf = true;
+            }
+        }
         http.startApp(currentGameId != 0 ? "resume" : "launch",
                       isNvidiaServerSoftware,
                       m_App.id, &m_StreamConfig,
@@ -2368,12 +2407,20 @@ bool Session::startConnectionAsync()
                       m_LosslessModeActive,
                       m_LosslessModeActive ? StreamingPreferences::losslessHashQueryValue(m_Preferences->losslessHashMode) : QString(),
                       m_LosslessModeActive ? StreamingPreferences::losslessHostEncoderQueryValue(m_Preferences->losslessHostEncoderMode) : QString(),
-                      tileRefinementThreshold);
+                      tileRefinementThreshold,
+                      sdsKemCt);
+        if (!sdsKemCt.isEmpty()) {
+            memcpy(m_StreamConfig.remoteInputAesKey256, combinedKemKey.constData(), 32);
+            memcpy(m_StreamConfig.remoteInputAesKey, combinedKemKey.constData(), sizeof(m_StreamConfig.remoteInputAesKey));
+            cleanseCombinedKemKey();
+        }
     } catch (const GfeHttpResponseException& e) {
+        cleanseCombinedKemKey();
         clearStreamSecrets();
         emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
         return false;
     } catch (const QtNetworkReplyException& e) {
+        cleanseCombinedKemKey();
         clearStreamSecrets();
         emit displayLaunchError(e.toQString());
         return false;

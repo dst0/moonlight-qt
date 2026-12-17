@@ -40,6 +40,7 @@ int main(int argc, char** argv)
     failures += runShortcutTranslatorTests(argc, argv) != 0;
     failures += runShortcutConflictsTests(argc, argv) != 0;
     failures += runCertPinningTests(argc, argv) != 0;
+    failures += runCnsa2PqcTests(argc, argv) != 0;
     failures += runSourcePolicyTests(argc, argv) != 0;
 #ifdef Q_OS_DARWIN
     failures += runKeychainTests(argc, argv) != 0;

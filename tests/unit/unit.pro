@@ -33,6 +33,7 @@ SOURCES += \
     testcerts.cpp \
     tst_boxart.cpp \
     tst_certpinning.cpp \
+    tst_cnsa2pqc.cpp \
     tst_keymapping.cpp \
     tst_shortcutconflicts.cpp \
     tst_shortcuttranslator.cpp \
@@ -58,6 +59,7 @@ SOURCES += \
     $$APP_DIR/backend/nvpairingmanager.cpp \
     $$APP_DIR/backend/nvaddress.cpp \
     $$APP_DIR/backend/certpinning.cpp \
+    $$APP_DIR/backend/cnsa2pqc.cpp \
     $$APP_DIR/backend/lanpolicy.cpp \
     $$APP_DIR/backend/wakeplan.cpp \
     $$APP_DIR/backend/identitymanager.cpp \
