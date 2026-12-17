@@ -93,9 +93,9 @@ jobs:
             nmake.exe || exit /b 1
           )
           if exist release\tests-d3d11.exe (
-            release\tests-d3d11.exe -v2 || exit /b 1
+            release\tests-d3d11.exe -v2 -o -,txt || exit /b 1
           ) else (
-            tests-d3d11.exe -v2 || exit /b 1
+            tests-d3d11.exe -v2 -o -,txt || exit /b 1
           )
           popd
         env:

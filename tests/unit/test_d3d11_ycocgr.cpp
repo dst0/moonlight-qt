@@ -166,12 +166,20 @@ class HeadlessD3D11YCoCgRRunner
 public:
     bool init(QString* outReason)
     {
-        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
         D3D_FEATURE_LEVEL achieved {};
         HRESULT hr = D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-            levels, 1, D3D11_SDK_VERSION,
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
             &m_Device, &achieved, &m_Ctx);
+        if (FAILED(hr) || !m_Device || !m_Ctx) {
+            m_Device.Reset();
+            m_Ctx.Reset();
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+                levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                &m_Device, &achieved, &m_Ctx);
+        }
         if (FAILED(hr) || !m_Device || !m_Ctx) {
             if (outReason) {
                 *outReason = QStringLiteral("WARP D3D11 device unavailable: 0x%1").arg(hr, 8, 16, QLatin1Char('0'));
@@ -284,33 +292,15 @@ public:
         const UINT arraySize = useArraySrv ? 3u : 1u;
         const UINT targetSlice = useArraySrv ? 2u : 0u;
 
-        D3D11_TEXTURE2D_DESC p010Desc {};
-        p010Desc.Width = static_cast<UINT>(layout.encW);
-        p010Desc.Height = static_cast<UINT>(layout.encH);
-        p010Desc.MipLevels = 1;
-        p010Desc.ArraySize = arraySize;
-        p010Desc.Format = DXGI_FORMAT_P010;
-        p010Desc.SampleDesc.Count = 1;
-        p010Desc.Usage = D3D11_USAGE_DEFAULT;
-        p010Desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-        std::vector<uint16_t> emptySlice(p010Slice.size(), 0u);
-        std::vector<D3D11_SUBRESOURCE_DATA> initData(arraySize);
-        for (UINT s = 0; s < arraySize; ++s) {
-            initData[s].pSysMem = (s == targetSlice) ? p010Slice.data() : emptySlice.data();
-            initData[s].SysMemPitch = static_cast<UINT>(layout.encW * sizeof(uint16_t));
-            initData[s].SysMemSlicePitch = static_cast<UINT>(p010Slice.size() * sizeof(uint16_t));
-        }
-
-        ComPtr<ID3D11Texture2D> p010Tex;
-        HRESULT hr = m_Device->CreateTexture2D(&p010Desc, initData.data(), &p010Tex);
-        if (FAILED(hr)) {
-            if (outError) {
-                *outError = QStringLiteral("CreateTexture2D(DXGI_FORMAT_P010, array=%1) failed: 0x%2")
-                    .arg(arraySize).arg(hr, 8, 16, QLatin1Char('0'));
-            }
-            return false;
-        }
+        D3D11_TEXTURE2D_DESC srcDesc {};
+        srcDesc.Width = static_cast<UINT>(layout.encW);
+        srcDesc.Height = static_cast<UINT>(layout.encH);
+        srcDesc.MipLevels = 1;
+        srcDesc.ArraySize = arraySize;
+        srcDesc.Format = DXGI_FORMAT_P010;
+        srcDesc.SampleDesc.Count = 1;
+        srcDesc.Usage = D3D11_USAGE_DEFAULT;
+        srcDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
         D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc {};
         srvDesc.Format = DXGI_FORMAT_R16_UNORM;
@@ -327,13 +317,45 @@ public:
             srvDesc.Texture2D.MipLevels = 1;
         }
 
+        ComPtr<ID3D11Texture2D> srcTex;
         ComPtr<ID3D11ShaderResourceView> srv;
-        hr = m_Device->CreateShaderResourceView(p010Tex.Get(), &srvDesc, &srv);
-        if (FAILED(hr)) {
-            if (outError) {
-                *outError = QStringLiteral("CreateShaderResourceView(R16_UNORM) failed: 0x%1").arg(hr, 8, 16, QLatin1Char('0'));
+        HRESULT hr = m_Device->CreateTexture2D(&srcDesc, nullptr, &srcTex);
+        if (SUCCEEDED(hr) && srcTex) {
+            const UINT subresource = D3D11CalcSubresource(0, targetSlice, 1);
+            const UINT rowPitch = static_cast<UINT>(layout.encW * sizeof(uint16_t));
+            m_Ctx->UpdateSubresource(srcTex.Get(), subresource, nullptr, p010Slice.data(), rowPitch, 0);
+            hr = m_Device->CreateShaderResourceView(srcTex.Get(), &srvDesc, &srv);
+        }
+
+        if (FAILED(hr) || !srv) {
+            // WARP on headless runners may reject DXGI_FORMAT_P010 texture or R16_UNORM SRV creation;
+            // fall back to DXGI_FORMAT_R16_UNORM directly for the luma-plane unpack verification.
+            srcTex.Reset();
+            srv.Reset();
+            srcDesc.Format = DXGI_FORMAT_R16_UNORM;
+            const size_t lumaCount = static_cast<size_t>(layout.encW) * static_cast<size_t>(layout.encH);
+            std::vector<uint16_t> emptyLuma(lumaCount, 0u);
+            std::vector<D3D11_SUBRESOURCE_DATA> initData(arraySize);
+            for (UINT s = 0; s < arraySize; ++s) {
+                initData[s].pSysMem = (s == targetSlice) ? p010Slice.data() : emptyLuma.data();
+                initData[s].SysMemPitch = static_cast<UINT>(layout.encW * sizeof(uint16_t));
+                initData[s].SysMemSlicePitch = static_cast<UINT>(lumaCount * sizeof(uint16_t));
             }
-            return false;
+            hr = m_Device->CreateTexture2D(&srcDesc, initData.data(), &srcTex);
+            if (FAILED(hr) || !srcTex) {
+                if (outError) {
+                    *outError = QStringLiteral("CreateTexture2D(R16_UNORM fallback, array=%1) failed: 0x%2")
+                        .arg(arraySize).arg(hr, 8, 16, QLatin1Char('0'));
+                }
+                return false;
+            }
+            hr = m_Device->CreateShaderResourceView(srcTex.Get(), &srvDesc, &srv);
+            if (FAILED(hr) || !srv) {
+                if (outError) {
+                    *outError = QStringLiteral("CreateShaderResourceView(R16_UNORM) failed: 0x%1").arg(hr, 8, 16, QLatin1Char('0'));
+                }
+                return false;
+            }
         }
 
         D3D11_TEXTURE2D_DESC rtDesc {};
