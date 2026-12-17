@@ -9,7 +9,7 @@
 
 #include <QtTest>
 
-#include "streaming/video/packed444.h"
+#include "streaming/video/packed444_layout.h"
 #include "streaming/video/packed444_d3d11_hlsl.h"
 #include "test_d3d11_ycocgr.h"
 

@@ -225,6 +225,7 @@ SOURCES += \
     streaming/video/adaptiverefinement_codec.cpp \
     streaming/video/clientgpumetrics.cpp \
     streaming/video/packed444.cpp \
+    streaming/video/packed444_layout.cpp \
     path.cpp \
     startuphardening.cpp \
     settings/mappingmanager.cpp \
@@ -280,6 +281,7 @@ HEADERS += \
     streaming/video/adaptiverefinement.h \
     streaming/video/adaptiverefinement_codec.h \
     streaming/video/packed444.h \
+    streaming/video/packed444_layout.h \
     streaming/bandwidth.h \
     streaming/streamutils.h \
     path.h \

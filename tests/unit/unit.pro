@@ -93,7 +93,8 @@ SOURCES += \
     $$APP_DIR/streaming/video/lossless_codec.cpp \
     $$APP_DIR/streaming/video/lossless_cursor.cpp \
     $$APP_DIR/streaming/video/lossless_hash.cpp \
-    $$APP_DIR/streaming/video/packed444.cpp
+    $$APP_DIR/streaming/video/packed444.cpp \
+    $$APP_DIR/streaming/video/packed444_layout.cpp
 
 HEADERS += \
     $$APP_DIR/backend/boxartmanager.h \
@@ -146,7 +147,8 @@ HEADERS += \
     $$APP_DIR/streaming/video/lossless_codec.h \
     $$APP_DIR/streaming/video/lossless_cursor.h \
     $$APP_DIR/streaming/video/lossless_hash.h \
-    $$APP_DIR/streaming/video/packed444.h
+    $$APP_DIR/streaming/video/packed444.h \
+    $$APP_DIR/streaming/video/packed444_layout.h
 
 macx {
     PKGCONFIG += SDL2_ttf
