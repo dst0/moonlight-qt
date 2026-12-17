@@ -197,6 +197,10 @@ private:
     void getWindowDimensions(int& x, int& y,
                              int& width, int& height);
 
+    void getWindowDimensions(int desiredWidth, int desiredHeight, bool onlyPixelPerfect,
+                             int& x, int& y,
+                             int& width, int& height);
+
     void toggleFullscreen();
 
     void focusWindowOnMainThread();

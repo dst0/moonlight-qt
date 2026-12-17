@@ -1880,6 +1880,21 @@ private:
 void Session::getWindowDimensions(int& x, int& y,
                                   int& width, int& height)
 {
+    int streamConfigW = 0;
+    int streamConfigH = 0;
+    {
+        QMutexLocker lk(&m_StreamSizeMutex);
+        streamConfigW = m_StreamConfig.width;
+        streamConfigH = m_StreamConfig.height;
+    }
+
+    getWindowDimensions(streamConfigW, streamConfigH, false, x, y, width, height);
+}
+
+void Session::getWindowDimensions(int desiredWidth, int desiredHeight, bool onlyPixelPerfect,
+                                  int& x, int& y,
+                                  int& width, int& height)
+{
     int displayIndex = 0;
 
     if (m_Window != nullptr) {
@@ -1934,29 +1949,35 @@ void Session::getWindowDimensions(int& x, int& y,
         SDL_zero(usableBounds);
     }
 
-    int streamConfigW = 0;
-    int streamConfigH = 0;
-    {
-        QMutexLocker lk(&m_StreamSizeMutex);
-        streamConfigW = m_StreamConfig.width;
-        streamConfigH = m_StreamConfig.height;
+    QString videoDriver(SDL_GetCurrentVideoDriver());
+    if (videoDriver != "cocoa" && videoDriver != "wayland") {
+        // The window size is in physical pixels, so we must adjust for DPI scaling ourselves
+        float ddpi;
+        if (SDL_GetDisplayDPI(displayIndex, &ddpi, nullptr, nullptr) == 0) {
+            // Don't allow scaling below 50% to avoid bogus DPI EDID data
+            float scale = SDL_max(ddpi, 48.0f) / 96.0f;
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "DPI scaling factor: %.02f", scale);
+
+            desiredWidth = (int)SDL_roundf(desiredWidth * scale) & ~0x1;    // even width
+            desiredHeight = (int)SDL_roundf(desiredHeight * scale) & ~0x1;  // even height
+        }
     }
 
     // Use the usable display bounds if they are valid
     if (usableBounds.w != 0 &&
             WMUtils::hasDisplayUsableBounds() &&
-            streamConfigW <= ((int)(usableBounds.w * 0.95f)) &&
-            streamConfigH <= ((int)(usableBounds.h * 0.95f))) {
+            desiredWidth <= ((int)(usableBounds.w * 0.95f)) &&
+            desiredHeight <= ((int)(usableBounds.h * 0.95f))) {
         // We fit pixel-perfect in the usable area, so don't scale at all
-        width = streamConfigW;
-        height = streamConfigH;
+        width = desiredWidth;
+        height = desiredHeight;
     }
-    else if (usableBounds.w != 0 || SDL_GetDisplayBounds(displayIndex, &usableBounds) == 0) {
+    else if (!onlyPixelPerfect && (usableBounds.w != 0 || SDL_GetDisplayBounds(displayIndex, &usableBounds) == 0)) {
         // Otherwise, use 80% of usable bounds and preserve aspect ratio
         SDL_Rect src, dst;
         src.x = src.y = dst.x = dst.y = 0;
-        src.w = streamConfigW;
-        src.h = streamConfigH;
+        src.w = desiredWidth;
+        src.h = desiredHeight;
 
         dst.w = ((int)(usableBounds.w * 0.80f)) & ~0x1;  // even width
         dst.h = ((int)(usableBounds.h * 0.80f)) & ~0x1;  // even height
@@ -1964,19 +1985,19 @@ void Session::getWindowDimensions(int& x, int& y,
         StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
 
         // Only scale the size down, never up
-        if (streamConfigW >= dst.w || streamConfigH >= dst.h) {
+        if (desiredWidth >= dst.w || desiredHeight >= dst.h) {
             width = dst.w;
             height = dst.h;
         }
         else {
-            width = streamConfigW;
-            height = streamConfigH;
+            width = desiredWidth;
+            height = desiredHeight;
         }
     }
     else {
         // Oh well, hope for the best
-        width = streamConfigW;
-        height = streamConfigH;
+        width = desiredWidth;
+        height = desiredHeight;
     }
 
     x = y = SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex);
@@ -2646,6 +2667,7 @@ void Session::exec()
 
     int x, y, width, height;
     getWindowDimensions(x, y, width, height);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Initial window dimensions: %dx%d", width, height);
 
 #ifdef STEAM_LINK
     // We need a little delay before creating the window or we will trigger some kind
