@@ -50,7 +50,6 @@ jobs:
           cache: true
           set-env: ${{ runner.os != 'Windows' }}
           add-tools-to-path: ${{ runner.os != 'Windows' }}
-          tools: ${{ runner.os == 'Windows' && 'tools_qtcreator_gui' || '' }}
           version: ${{ matrix.qt_version }}
           aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
 
@@ -63,6 +62,17 @@ jobs:
           add-tools-to-path: false
           arch: win64_msvc2022_arm64_cross_compiled
           version: ${{ matrix.qt_version }}
+
+      - name: Install jom (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command jom.exe -ErrorAction SilentlyContinue)) {
+            choco install jom -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Chocolatey jom install failed (exit $LASTEXITCODE); falling back to nmake.exe."
+            }
+          }
 
       - name: Build x64 binaries (Windows)
         if: runner.os == 'Windows'
