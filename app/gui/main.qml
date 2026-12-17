@@ -141,7 +141,6 @@ ApplicationWindow {
             window.showFullScreen()
         }
 
-        // Display any modal dialogs for configuration warnings
         if (isGuiLaunch) {
             StreamSessionManager.setComputerManager(ComputerManager)
             UpdateManager.setComputerManager(ComputerManager)
@@ -150,17 +149,23 @@ ApplicationWindow {
                 startupUpdateCheckTimer.start()
             }
 
-            if (SystemProperties.isWow64) {
-                wow64Dialog.open()
-            }
-
             if (ComputerManager.rotatedLegacyPairedHostCount > 0) {
                 legacyIdentityRotatedDialog.open()
             }
 
-            // Hardware acceleration and unmapped gamepads are checked asynchronously
-            SystemProperties.hasHardwareAccelerationChanged.connect(hasHardwareAccelerationChanged)
-            SystemProperties.unmappedGamepadsChanged.connect(hasUnmappedGamepadsChanged)
+            // Display any modal dialogs for configuration warnings
+            if (StreamingPreferences.configurationWarnings) {
+                if (SystemProperties.isWow64) {
+                    wow64Dialog.open()
+                }
+
+                // Hardware acceleration and unmapped gamepads are checked asynchronously
+                SystemProperties.hasHardwareAccelerationChanged.connect(hasHardwareAccelerationChanged)
+                SystemProperties.unmappedGamepadsChanged.connect(hasUnmappedGamepadsChanged)
+            }
+
+            // We still need to load the remaining properties even if config warnings are disabled,
+            // since some of them are used by the SettingsView to enable/disable certain options.
             SystemProperties.startAsyncLoad()
         }
     }
