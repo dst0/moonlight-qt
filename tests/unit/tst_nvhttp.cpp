@@ -11,6 +11,7 @@
 #include <Limelight.h>
 #include <QMutex>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QSslServer>
@@ -1031,6 +1032,130 @@ private slots:
         }
         QCOMPARE(rsaErr, 495);
         QCOMPARE(httpRequests, 0);
+    }
+
+    void rotatedLegacyPairedHostCountTracksClearedPairings()
+    {
+        auto clearHostSettings = []() {
+            QSettings settings;
+            settings.remove(QStringLiteral("hosts"));
+            settings.remove(QStringLiteral("hostsbackup"));
+            settings.sync();
+        };
+        auto guard = qScopeGuard(clearHostSettings);
+
+        // 1. 0 hosts with rotated=true -> 0
+        clearHostSettings();
+        {
+            ComputerManager cm(nullptr, true);
+            QCOMPARE(cm.rotatedLegacyPairedHostCount(), 0);
+            QVERIFY(cm.getComputers().isEmpty());
+        }
+
+        // 2. Unpaired host (empty srvcert) and corrupt-PEM srvcert with rotated=true -> 0
+        clearHostSettings();
+        {
+            QSettings settings;
+            settings.beginWriteArray(QStringLiteral("hosts"));
+            settings.setArrayIndex(0);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("unpaired-only"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("44444444-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.100"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+
+            settings.setArrayIndex(1);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("corrupt-pem"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("44444444-2222-3333-4444-666666666666"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.105"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+            settings.setValue(QStringLiteral("srvcert"),
+                              QByteArrayLiteral("-----BEGIN CERTIFICATE-----\nnot-valid-pem\n-----END CERTIFICATE-----\n"));
+            settings.endArray();
+            settings.sync();
+        }
+        {
+            ComputerManager cm(nullptr, true);
+            QCOMPARE(cm.rotatedLegacyPairedHostCount(), 0);
+            const QVector<NvComputer*> computers = cm.getComputers();
+            QCOMPARE(computers.size(), 2);
+            for (NvComputer* pc : computers) {
+                QVERIFY(pc->serverCert.isNull());
+            }
+        }
+
+        // 3. 2 paired hosts + 1 unpaired host with rotated=true -> 2, both srvcert cleared & PS_NOT_PAIRED
+        const TestCert certA = TestCerts::makeSelfSigned("LegacyHostA");
+        const TestCert certB = TestCerts::makeSelfSigned("LegacyHostB");
+        clearHostSettings();
+        {
+            QSettings settings;
+            settings.beginWriteArray(QStringLiteral("hosts"));
+            settings.setArrayIndex(0);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("paired-a"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("55555555-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.101"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+            settings.setValue(QStringLiteral("srvcert"), certA.cert().toPem());
+
+            settings.setArrayIndex(1);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("paired-b"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("66666666-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.102"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+            settings.setValue(QStringLiteral("srvcert"), certB.cert().toPem());
+
+            settings.setArrayIndex(2);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("unpaired-c"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("77777777-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.103"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+            settings.endArray();
+            settings.sync();
+        }
+        {
+            ComputerManager cm(nullptr, true);
+            QCOMPARE(cm.rotatedLegacyPairedHostCount(), 2);
+            const QVector<NvComputer*> computers = cm.getComputers();
+            QCOMPARE(computers.size(), 3);
+            for (NvComputer* pc : computers) {
+                QVERIFY(pc->serverCert.isNull());
+                if (pc->uuid == QStringLiteral("55555555-2222-3333-4444-555555555555") ||
+                    pc->uuid == QStringLiteral("66666666-2222-3333-4444-555555555555")) {
+                    QCOMPARE(pc->pairState, NvComputer::PS_NOT_PAIRED);
+                }
+            }
+        }
+        {
+            ComputerManager cmAfter(nullptr, true);
+            QCOMPARE(cmAfter.rotatedLegacyPairedHostCount(), 0);
+            const QVector<NvComputer*> computersAfter = cmAfter.getComputers();
+            QCOMPARE(computersAfter.size(), 3);
+            for (NvComputer* pc : computersAfter) {
+                QVERIFY(pc->serverCert.isNull());
+            }
+        }
+
+        // 4. Paired host with rotated=false -> 0 and srvcert preserved
+        clearHostSettings();
+        {
+            QSettings settings;
+            settings.beginWriteArray(QStringLiteral("hosts"));
+            settings.setArrayIndex(0);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("paired-keep"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("88888888-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.104"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+            settings.setValue(QStringLiteral("srvcert"), certA.cert().toPem());
+            settings.endArray();
+            settings.sync();
+        }
+        {
+            ComputerManager cm(nullptr, false);
+            QCOMPARE(cm.rotatedLegacyPairedHostCount(), 0);
+            const QVector<NvComputer*> computers = cm.getComputers();
+            QCOMPARE(computers.size(), 1);
+            QCOMPARE(computers.at(0)->serverCert, certA.cert());
+        }
     }
 
 private:

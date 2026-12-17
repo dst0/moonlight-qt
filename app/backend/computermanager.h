@@ -17,6 +17,8 @@
 #include <QMutex>
 #include <QWaitCondition>
 
+#include <optional>
+
 class ComputerManager;
 
 class DelayedFlushThread : public QThread
@@ -209,6 +211,7 @@ private:
 class ComputerManager : public QObject
 {
     Q_OBJECT
+    Q_PROPERTY(int rotatedLegacyPairedHostCount READ rotatedLegacyPairedHostCount CONSTANT)
 
     friend class DeferredHostDeletionTask;
     friend class PendingAddTask;
@@ -216,9 +219,12 @@ class ComputerManager : public QObject
     friend class DelayedFlushThread;
 
 public:
-    explicit ComputerManager(StreamingPreferences* prefs);
+    explicit ComputerManager(StreamingPreferences* prefs,
+                             std::optional<bool> rotatedIdentityOverride = std::nullopt);
 
     virtual ~ComputerManager();
+
+    int rotatedLegacyPairedHostCount() const { return m_RotatedLegacyPairedHostCount; }
 
     Q_INVOKABLE void startPolling();
 
@@ -287,4 +293,5 @@ private:
     QMutex m_DelayedFlushMutex; // Lock ordering: Must never be acquired while holding NvComputer lock
     QWaitCondition m_DelayedFlushCondition;
     bool m_NeedsDelayedFlush;
+    int m_RotatedLegacyPairedHostCount = 0;
 };

@@ -199,11 +199,13 @@ private:
     NvComputer* m_Computer;
 };
 
-ComputerManager::ComputerManager(StreamingPreferences* prefs)
+ComputerManager::ComputerManager(StreamingPreferences* prefs,
+                                 std::optional<bool> rotatedIdentityOverride)
     : m_Prefs(prefs),
       m_PollingRef(0),
       m_MdnsBrowser(nullptr),
-      m_NeedsDelayedFlush(false)
+      m_NeedsDelayedFlush(false),
+      m_RotatedLegacyPairedHostCount(0)
 {
     QSettings settings;
 
@@ -216,7 +218,9 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
         hosts = settings.beginReadArray(SER_HOSTS);
     }
 
-    const bool rotatedIdentity = IdentityManager::get()->rotatedLegacyIdentity();
+    const bool rotatedIdentity = rotatedIdentityOverride.has_value()
+                                     ? *rotatedIdentityOverride
+                                     : IdentityManager::get()->rotatedLegacyIdentity();
     bool clearedAnyLegacyPins = false;
 
     // Inflate our hosts from QSettings
@@ -236,6 +240,7 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
             computer->serverCert = QSslCertificate();
             computer->pairState = NvComputer::PS_NOT_PAIRED;
             clearedAnyLegacyPins = true;
+            m_RotatedLegacyPairedHostCount++;
         }
     }
     settings.endArray();
@@ -245,6 +250,11 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
     m_DelayedFlushThread->start();
     if (clearedAnyLegacyPins) {
         saveHosts();
+    }
+    if (m_RotatedLegacyPairedHostCount > 0) {
+        qWarning() << "Moonlight upgraded its client certificate to CNSA 2.0 (ECDSA P-384) and cleared"
+                   << m_RotatedLegacyPairedHostCount
+                   << "legacy host pairing(s); one-time re-pairing via the Sunshine Web UI is required.";
     }
 
     // To quit in a timely manner, we must block additional requests
