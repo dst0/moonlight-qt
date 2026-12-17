@@ -219,7 +219,7 @@ class ComputerManager : public QObject
     friend class DelayedFlushThread;
 
 public:
-    explicit ComputerManager(StreamingPreferences* prefs = nullptr,
+    explicit ComputerManager(StreamingPreferences* prefs,
                              std::optional<bool> rotatedIdentityOverride = std::nullopt);
 
     virtual ~ComputerManager();

@@ -661,7 +661,9 @@ ApplicationWindow {
         id: legacyIdentityRotatedDialog
         standardButtons: Dialog.Ok
         imageSrc: window.tintedUrl(window.theme.warningText, "res/baseline-warning-24px.svg")
-        text: qsTr("Moonlight upgraded its client certificate to CNSA 2.0 (ECDSA P-384) and cleared %1 legacy host pairing(s). Please re-pair your host PC(s) once via the Sunshine Web UI.").arg(ComputerManager.rotatedLegacyPairedHostCount)
+        text: ComputerManager.rotatedLegacyPairedHostCount === 1
+            ? qsTr("Moonlight upgraded its client certificate to CNSA 2.0 (ECDSA P-384) and cleared 1 legacy host pairing. Please re-pair your host PC once via the Sunshine Web UI.")
+            : qsTr("Moonlight upgraded its client certificate to CNSA 2.0 (ECDSA P-384) and cleared %1 legacy host pairings. Please re-pair your host PCs once via the Sunshine Web UI.").arg(ComputerManager.rotatedLegacyPairedHostCount)
     }
 
     ErrorMessageDialog {

@@ -251,6 +251,11 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs,
     if (clearedAnyLegacyPins) {
         saveHosts();
     }
+    if (m_RotatedLegacyPairedHostCount > 0) {
+        qWarning() << "Moonlight upgraded its client certificate to CNSA 2.0 (ECDSA P-384) and cleared"
+                   << m_RotatedLegacyPairedHostCount
+                   << "legacy host pairing(s); one-time re-pairing via the Sunshine Web UI is required.";
+    }
 
     // To quit in a timely manner, we must block additional requests
     // after we receive the aboutToQuit() signal. This is necessary

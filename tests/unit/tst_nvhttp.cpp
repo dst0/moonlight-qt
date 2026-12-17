@@ -1052,7 +1052,7 @@ private slots:
             QVERIFY(cm.getComputers().isEmpty());
         }
 
-        // 2. Unpaired host only (empty srvcert) with rotated=true -> 0
+        // 2. Unpaired host (empty srvcert) and corrupt-PEM srvcert with rotated=true -> 0
         clearHostSettings();
         {
             QSettings settings;
@@ -1062,14 +1062,25 @@ private slots:
             settings.setValue(QStringLiteral("uuid"), QStringLiteral("44444444-2222-3333-4444-555555555555"));
             settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.100"));
             settings.setValue(QStringLiteral("localport"), 47989);
+
+            settings.setArrayIndex(1);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("corrupt-pem"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("44444444-2222-3333-4444-666666666666"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("192.168.10.105"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+            settings.setValue(QStringLiteral("srvcert"),
+                              QByteArrayLiteral("-----BEGIN CERTIFICATE-----\nnot-valid-pem\n-----END CERTIFICATE-----\n"));
             settings.endArray();
             settings.sync();
         }
         {
             ComputerManager cm(nullptr, true);
             QCOMPARE(cm.rotatedLegacyPairedHostCount(), 0);
-            QCOMPARE(cm.getComputers().size(), 1);
-            QVERIFY(cm.getComputers().at(0)->serverCert.isNull());
+            const QVector<NvComputer*> computers = cm.getComputers();
+            QCOMPARE(computers.size(), 2);
+            for (NvComputer* pc : computers) {
+                QVERIFY(pc->serverCert.isNull());
+            }
         }
 
         // 3. 2 paired hosts + 1 unpaired host with rotated=true -> 2, both srvcert cleared & PS_NOT_PAIRED
@@ -1112,6 +1123,15 @@ private slots:
                     pc->uuid == QStringLiteral("66666666-2222-3333-4444-555555555555")) {
                     QCOMPARE(pc->pairState, NvComputer::PS_NOT_PAIRED);
                 }
+            }
+        }
+        {
+            ComputerManager cmAfter(nullptr, true);
+            QCOMPARE(cmAfter.rotatedLegacyPairedHostCount(), 0);
+            const QVector<NvComputer*> computersAfter = cmAfter.getComputers();
+            QCOMPARE(computersAfter.size(), 3);
+            for (NvComputer* pc : computersAfter) {
+                QVERIFY(pc->serverCert.isNull());
             }
         }
 
