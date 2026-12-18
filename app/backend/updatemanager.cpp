@@ -19,6 +19,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 
+#include <algorithm>
 #include <utility>
 #ifdef Q_OS_UNIX
 #include <cerrno>
@@ -281,6 +282,50 @@ bool isNonLinuxHostOs(const QString& hostOs)
            normalized == QLatin1String("macos");
 }
 
+bool isHostOffline(const QVariantMap& m)
+{
+    return !m.value(QStringLiteral("online")).toBool() &&
+           !m.value(QStringLiteral("reachable")).toBool();
+}
+
+int hostDisplayRank(const QVariantMap& m)
+{
+    if (m.value(QStringLiteral("online")).toBool()) {
+        return 0;
+    }
+    if (m.value(QStringLiteral("reachable")).toBool()) {
+        return 1;
+    }
+    return 2;
+}
+
+void sortHostsForDisplay(QVariantList& hosts)
+{
+    std::stable_sort(hosts.begin(), hosts.end(), [](const QVariant& a, const QVariant& b) {
+        const QVariantMap ma = a.toMap();
+        const QVariantMap mb = b.toMap();
+        const int ra = hostDisplayRank(ma);
+        const int rb = hostDisplayRank(mb);
+        if (ra != rb) {
+            return ra < rb;
+        }
+        const int nameCmp = QString::compare(
+            ma.value(QStringLiteral("name")).toString(),
+            mb.value(QStringLiteral("name")).toString(),
+            Qt::CaseInsensitive);
+        if (nameCmp != 0) {
+            return nameCmp < 0;
+        }
+        const QString ipA = ma.value(QStringLiteral("hostIp")).toString();
+        const QString ipB = mb.value(QStringLiteral("hostIp")).toString();
+        if (ipA != ipB) {
+            return ipA < ipB;
+        }
+        return ma.value(QStringLiteral("uuid")).toString() <
+               mb.value(QStringLiteral("uuid")).toString();
+    });
+}
+
 } // namespace
 
 UpdateManager::UpdateManager(QObject* parent)
@@ -398,7 +443,8 @@ bool UpdateManager::updateAvailable() const
         return true;
     }
     for (const QVariant& item : m_Hosts) {
-        if (item.toMap().value(QStringLiteral("updateAvailable")).toBool()) {
+        const QVariantMap m = item.toMap();
+        if (!isHostOffline(m) && m.value(QStringLiteral("updateAvailable")).toBool()) {
             return true;
         }
     }
@@ -409,7 +455,8 @@ int UpdateManager::outdatedHostCount() const
 {
     int count = 0;
     for (const QVariant& item : m_Hosts) {
-        if (item.toMap().value(QStringLiteral("updateAvailable")).toBool()) {
+        const QVariantMap m = item.toMap();
+        if (!isHostOffline(m) && m.value(QStringLiteral("updateAvailable")).toBool()) {
             ++count;
         }
     }
@@ -1132,6 +1179,7 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
 
         const int idx = findIndex(uuid, ip, httpsPort > 0 ? httpsPort : 47984, name);
         QVariantMap entry = idx >= 0 ? updated.at(idx).toMap() : QVariantMap();
+        const bool wasOffline = (idx >= 0) && isHostOffline(entry);
         entry.insert(QStringLiteral("uuid"), uuid);
         entry.insert(QStringLiteral("name"), name);
         entry.insert(QStringLiteral("hostIp"), ip);
@@ -1191,9 +1239,9 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
             entry.insert(QStringLiteral("updateAvailable"), !(commitOk && versionOk));
         }
 
-        if (nonLinux) {
+        if (nonLinux || isHostOffline(entry)) {
             entry.insert(QStringLiteral("selected"), false);
-        } else if (!entry.contains(QStringLiteral("selected"))) {
+        } else if (!entry.contains(QStringLiteral("selected")) || wasOffline) {
             entry.insert(QStringLiteral("selected"), true);
         }
         if (idx >= 0) {
@@ -1213,6 +1261,8 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
             updated.removeAt(i);
         }
     }
+
+    sortHostsForDisplay(updated);
 
     if (m_Hosts != updated) {
         m_Hosts = updated;
@@ -1639,10 +1689,14 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
         item.insert(QStringLiteral("online"), prev.value(QStringLiteral("online"), item.value(QStringLiteral("pqTlsOk")).toBool()));
         item.insert(QStringLiteral("paired"), prev.value(QStringLiteral("paired"), true));
         item.insert(QStringLiteral("streaming"), prev.value(QStringLiteral("streaming"), false));
-        if (nonLinux) {
+        if (nonLinux || isHostOffline(item)) {
             item.insert(QStringLiteral("selected"), false);
         } else {
-            item.insert(QStringLiteral("selected"), prev.contains(QStringLiteral("selected")) ? prev.value(QStringLiteral("selected")) : QVariant(true));
+            const bool wasOffline = !prev.isEmpty() && isHostOffline(prev);
+            item.insert(QStringLiteral("selected"),
+                        (!prev.contains(QStringLiteral("selected")) || wasOffline)
+                            ? QVariant(true)
+                            : prev.value(QStringLiteral("selected")));
         }
         item.insert(QStringLiteral("deployStatus"), QString());
         item.insert(QStringLiteral("deployProgress"), 0);
@@ -1652,6 +1706,7 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
     }
     m_Hosts = mergedHosts;
     refreshKnownHostsFromComputerManager(true, false);
+    sortHostsForDisplay(m_Hosts);
 
     const QJsonObject clientObj = root.value(QStringLiteral("client")).toObject();
     QVariantMap clientMap;
@@ -1772,7 +1827,8 @@ void UpdateManager::startUpdate(bool includeHosts,
             for (const QVariant& v : std::as_const(m_Hosts)) {
                 const QVariantMap m = v.toMap();
                 if (m.value(QStringLiteral("selected"), true).toBool() &&
-                    !isNonLinuxHostOs(m.value(QStringLiteral("hostOs")).toString())) {
+                    !isNonLinuxHostOs(m.value(QStringLiteral("hostOs")).toString()) &&
+                    !isHostOffline(m)) {
                     const QString key = hostPrimaryKey(m);
                     if (!key.isEmpty()) {
                         chosenKeys.append(key);
@@ -1782,7 +1838,8 @@ void UpdateManager::startUpdate(bool includeHosts,
         } else {
             for (const QVariant& v : std::as_const(m_Hosts)) {
                 const QVariantMap m = v.toMap();
-                if (isNonLinuxHostOs(m.value(QStringLiteral("hostOs")).toString())) {
+                if (isNonLinuxHostOs(m.value(QStringLiteral("hostOs")).toString()) ||
+                    isHostOffline(m)) {
                     continue;
                 }
                 const QString key = hostPrimaryKey(m);
@@ -1822,6 +1879,7 @@ void UpdateManager::startUpdate(bool includeHosts,
         const QString k = hostPrimaryKey(m);
         const bool active = includeHosts &&
                             !isNonLinuxHostOs(m.value(QStringLiteral("hostOs")).toString()) &&
+                            !isHostOffline(m) &&
                             hostMatchesSelectedKeys(m, chosenKeys, k);
         m.insert(QStringLiteral("deployStatus"), active ? QStringLiteral("pending") : QString());
         m.insert(QStringLiteral("deployProgress"), 0);
@@ -2556,7 +2614,7 @@ void UpdateManager::setHostSelected(const QString& key, bool selected)
         return;
     }
     QVariantMap item = m_Hosts.at(idx).toMap();
-    if (isNonLinuxHostOs(item.value(QStringLiteral("hostOs")).toString())) {
+    if (isNonLinuxHostOs(item.value(QStringLiteral("hostOs")).toString()) || isHostOffline(item)) {
         selected = false;
     }
     if (item.value(QStringLiteral("selected")).toBool() == selected) {
