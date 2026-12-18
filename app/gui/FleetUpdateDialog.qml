@@ -73,12 +73,16 @@ NavigableDialog {
         return os === "windows" || os === "macos"
     }
 
+    function isOfflineHost(hostObj) {
+        return !!(hostObj && !hostObj.online && !hostObj.reachable)
+    }
+
     function selectedHostKeysList() {
         var keys = []
         var list = UpdateManager.hosts
         for (var i = 0; i < list.length; ++i) {
             var h = list[i]
-            if (!dialog.isNonLinuxHost(h) && h.selected !== false) {
+            if (!dialog.isNonLinuxHost(h) && !dialog.isOfflineHost(h) && h.selected !== false) {
                 if (h.uuid && h.uuid.length > 0) {
                     keys.push(h.uuid)
                 } else if (h.hostIp && h.hostIp.length > 0) {
@@ -95,7 +99,7 @@ NavigableDialog {
         var list = UpdateManager.hosts
         for (var i = 0; i < list.length; ++i) {
             var h = list[i]
-            if (!dialog.isNonLinuxHost(h) && h.selected !== false && h.updateAvailable === true) {
+            if (!dialog.isNonLinuxHost(h) && !dialog.isOfflineHost(h) && h.selected !== false && h.updateAvailable === true) {
                 return true
             }
         }
@@ -339,6 +343,7 @@ NavigableDialog {
                         readonly property bool isWindowsHost: hostOs === "windows"
                         readonly property bool isMacHost: hostOs === "macos"
                         readonly property bool isNonLinuxHost: isWindowsHost || isMacHost
+                        readonly property bool isOfflineHost: dialog.isOfflineHost(modelData)
                         readonly property string hostOsLabel: isWindowsHost ? qsTr("Windows") : (isMacHost ? qsTr("macOS") : "")
                         readonly property bool editingSsh: !isNonLinuxHost && dialog.editingHostKey.length > 0 && dialog.editingHostKey === hostKey
                         readonly property string hostDeployStatus: modelData.deployStatus || ""
@@ -349,6 +354,7 @@ NavigableDialog {
                         color: dialog.bgCard
                         border.width: 1
                         border.color: dialog.borderColor
+                        opacity: hostCard.isOfflineHost ? 0.72 : 1.0
 
                         ColumnLayout {
                             id: hostInner
@@ -369,8 +375,8 @@ NavigableDialog {
                                 CheckBox {
                                     id: hostCheckBox
                                     objectName: "hostCheckBox"
-                                    checked: !hostCard.isNonLinuxHost && modelData.selected !== false
-                                    enabled: !hostCard.isNonLinuxHost && !UpdateManager.updating
+                                    checked: !hostCard.isNonLinuxHost && !hostCard.isOfflineHost && modelData.selected !== false
+                                    enabled: !hostCard.isNonLinuxHost && !hostCard.isOfflineHost && !UpdateManager.updating
                                     padding: 0
                                     topPadding: 0
                                     bottomPadding: 0
@@ -427,12 +433,37 @@ NavigableDialog {
                                     }
                                 }
 
+                                Rectangle {
+                                    objectName: "hostOfflineBadge"
+                                    visible: hostCard.isOfflineHost
+                                    radius: 4
+                                    color: dialog.isDarkTheme ? "#21262d" : "#eaeef2"
+                                    border.width: 1
+                                    border.color: dialog.borderColor
+                                    implicitWidth: hostOfflineBadgeLabel.implicitWidth + 10
+                                    implicitHeight: hostOfflineBadgeLabel.implicitHeight + 4
+                                    Layout.alignment: Qt.AlignVCenter
+
+                                    Label {
+                                        id: hostOfflineBadgeLabel
+                                        objectName: "hostOfflineBadgeLabel"
+                                        anchors.centerIn: parent
+                                        text: qsTr("Offline")
+                                        textFormat: Text.PlainText
+                                        font.pixelSize: 10
+                                        font.bold: true
+                                        color: dialog.textMuted
+                                    }
+                                }
+
                                 Label {
-                                    text: modelData.online ? qsTr("Online") : (!hostCard.isNonLinuxHost && modelData.reachable ? qsTr("SSH Ready") : qsTr("Offline"))
+                                    objectName: "hostOnlineStatusLabel"
+                                    visible: modelData.online === true || (!hostCard.isNonLinuxHost && modelData.reachable === true)
+                                    text: modelData.online === true ? qsTr("Online") : qsTr("SSH Ready")
                                     textFormat: Text.PlainText
                                     font.pixelSize: 11
                                     font.bold: true
-                                    color: modelData.online ? dialog.successColor : (!hostCard.isNonLinuxHost && modelData.reachable ? dialog.warnColor : dialog.dangerColor)
+                                    color: modelData.online === true ? dialog.successColor : dialog.warnColor
                                     Layout.alignment: Qt.AlignVCenter
                                 }
 
@@ -550,26 +581,28 @@ NavigableDialog {
                                     readonly property string effectiveTargetCommit: modelData.targetCommit || UpdateManager.targetSunshineCommit || ""
                                     readonly property bool hasTargetAndCurrent: !!(effectiveTargetCommit.length > 0 &&
                                                                                    modelData.currentCommit && modelData.currentCommit.length > 0)
-                                    readonly property bool hasHostError: !!(modelData.error && modelData.error.length > 0)
-                                    readonly property bool isUpToDate: modelData.updateAvailable === false && hasTargetAndCurrent && !hasHostError
-                                    readonly property bool isOffline: !modelData.online && !modelData.reachable
-                                    text: hasHostError
-                                          ? qsTr("Error")
-                                          : (modelData.updateAvailable === true
-                                             ? qsTr("Update available")
-                                             : (isUpToDate
-                                                ? qsTr("Up to date")
-                                                : (UpdateManager.checking
-                                                   ? qsTr("Checking...")
-                                                   : (isOffline ? qsTr("Offline") : qsTr("Unknown")))))
+                                    readonly property bool isOffline: hostCard.isOfflineHost
+                                    readonly property bool hasHostError: !isOffline && !!(modelData.error && modelData.error.length > 0)
+                                    readonly property bool isUpToDate: !isOffline && modelData.updateAvailable === false && hasTargetAndCurrent && !hasHostError
+                                    text: isOffline
+                                          ? qsTr("Offline")
+                                          : (hasHostError
+                                             ? qsTr("Error")
+                                             : (modelData.updateAvailable === true
+                                                ? qsTr("Update available")
+                                                : (isUpToDate
+                                                   ? qsTr("Up to date")
+                                                   : (UpdateManager.checking ? qsTr("Checking...") : qsTr("Unknown")))))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 11
                                     font.bold: true
-                                    color: hasHostError
-                                           ? dialog.dangerColor
-                                           : (isUpToDate
-                                              ? dialog.successColor
-                                              : (modelData.updateAvailable === true ? dialog.accentColor : dialog.textMuted))
+                                    color: isOffline
+                                           ? dialog.textMuted
+                                           : (hasHostError
+                                              ? dialog.dangerColor
+                                              : (isUpToDate
+                                                 ? dialog.successColor
+                                                 : (modelData.updateAvailable === true ? dialog.accentColor : dialog.textMuted)))
                                     horizontalAlignment: Text.AlignRight
                                     Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
                                 }
@@ -718,9 +751,10 @@ NavigableDialog {
                             }
 
                             Label {
+                                objectName: "hostErrorOrDeployLabel"
                                 readonly property string hostErrText: modelData.error || ""
                                 readonly property string hostDeployMsg: modelData.deployMessage || ""
-                                visible: hostErrText.length > 0 || hostDeployMsg.length > 0
+                                visible: !hostCard.isOfflineHost && (hostErrText.length > 0 || hostDeployMsg.length > 0)
                                 Layout.fillWidth: true
                                 Layout.leftMargin: hostInner.contentInset
                                 wrapMode: Text.Wrap

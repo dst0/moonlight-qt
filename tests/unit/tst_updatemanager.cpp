@@ -506,8 +506,8 @@ private slots:
             "target_sunshine_commit": "deadbeef12345678",
             "target_client_commit": "cafe1234567890ab",
             "hosts": [
-                {"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "update_available": true},
-                {"uuid": "u2", "name": "host2", "host_ip": "192.168.10.11", "update_available": true}
+                {"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "reachable": true, "pq_tls_ok": true, "update_available": true},
+                {"uuid": "u2", "name": "host2", "host_ip": "192.168.10.11", "reachable": true, "pq_tls_ok": true, "update_available": true}
             ],
             "client": {"current_commit": "04c50f7b", "target_commit": "cafe1234567890ab", "update_available": true}
         })"));
@@ -634,6 +634,7 @@ private slots:
             h.insert(QStringLiteral("name"), QStringLiteral("host-%1").arg(i));
             h.insert(QStringLiteral("host_ip"), QStringLiteral("192.168.8.%1").arg((i % 200) + 10));
             h.insert(QStringLiteral("install_dir"), bigDir);
+            h.insert(QStringLiteral("reachable"), true);
             h.insert(QStringLiteral("update_available"), true);
             hosts.append(h);
         }
@@ -984,7 +985,7 @@ private slots:
         mgr.setRepoRootOverride(tmp.path());
         mgr.setInstallerPathOverride(scriptPath);
         QVERIFY(mgr.parseStatusReportJson(R"({
-            "hosts": [{"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "update_available": true}],
+            "hosts": [{"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "reachable": true, "update_available": true}],
             "client": {"update_available": true}
         })"));
 
@@ -1085,7 +1086,7 @@ private slots:
         mgr.setRepoRootOverride(dir.path());
         mgr.setInstallerPathOverride(sigScriptPath);
         QVERIFY(mgr.parseStatusReportJson(R"({
-            "hosts": [{"uuid":"u1","name":"h1","host_ip":"192.168.10.10","ssh_target":"h1","update_available":true}],
+            "hosts": [{"uuid":"u1","name":"h1","host_ip":"192.168.10.10","ssh_target":"h1","reachable":true,"update_available":true}],
             "client": {}
         })"));
         QSignalSpy doneSpy(&mgr, &UpdateManager::updateCompleted);
@@ -1166,7 +1167,7 @@ private slots:
         mgr.setRepoRootOverride(tmp.path());
         mgr.setInstallerPathOverride(scriptPath);
         QVERIFY(mgr.parseStatusReportJson(R"({
-            "hosts": [{"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "update_available": true}],
+            "hosts": [{"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "reachable": true, "update_available": true}],
             "client": {"update_available": true}
         })"));
 
@@ -1212,7 +1213,7 @@ private slots:
                               "case \"$1\" in\n"
                               "  fleet-status)\n"
                               "    printf '%s\\n' '{\"repo_root\":\"") + canonStatusRepo.toUtf8() +
-            QByteArrayLiteral("\",\"hosts\":[{\"uuid\":\"u1\",\"name\":\"host1\",\"host_ip\":\"192.168.10.10\",\"update_available\":false,\"target_commit\":\"abcdef1234567890\",\"current_commit\":\"abcdef1234567890\"}],\"client\":{}}'\n"
+            QByteArrayLiteral("\",\"hosts\":[{\"uuid\":\"u1\",\"name\":\"host1\",\"host_ip\":\"192.168.10.10\",\"reachable\":true,\"update_available\":false,\"target_commit\":\"abcdef1234567890\",\"current_commit\":\"abcdef1234567890\"}],\"client\":{}}'\n"
                               "    exit 0\n"
                               "    ;;\n"
                               "  fleet-update)\n"
@@ -1277,7 +1278,7 @@ private slots:
         mgr.setRepoRootOverride(tmp.path());
         mgr.setInstallerPathOverride(scriptPath);
         QVERIFY(mgr.parseStatusReportJson(R"({
-            "hosts": [{"uuid":"u1","name":"h1","host_ip":"192.168.10.10","update_available":true}],
+            "hosts": [{"uuid":"u1","name":"h1","host_ip":"192.168.10.10","reachable":true,"update_available":true}],
             "client": {}
         })"));
 
@@ -1732,8 +1733,8 @@ private slots:
         QVERIFY(mgr.parseStatusReportJson(R"({
             "target_sunshine_version": "2026.1209.063122",
             "hosts": [
-                {"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "update_available": true},
-                {"uuid": "u2", "name": "host2", "host_ip": "192.168.10.11", "update_available": true}
+                {"uuid": "u1", "name": "host1", "host_ip": "192.168.10.10", "reachable": true, "update_available": true},
+                {"uuid": "u2", "name": "host2", "host_ip": "192.168.10.11", "reachable": true, "update_available": true}
             ],
             "client": {"update_available": true}
         })"));
@@ -2036,6 +2037,7 @@ private slots:
                     "name": "host-err",
                     "host_ip": "192.168.10.30",
                     "host_os": "linux",
+                    "reachable": true,
                     "current_commit": "1122334455667788",
                     "current_version": "2026.1208.191005",
                     "target_commit": "abcdef1234567890abcdef1234567890abcdef12",
@@ -2199,6 +2201,7 @@ private slots:
                         "name": "win-pc",
                         "host_ip": "192.168.10.50",
                         "host_os": "windows",
+                        "pq_tls_ok": true,
                         "current_commit": "112233441234567890abcdef1234567890abcdef",
                         "current_version": "2026.1208.191005",
                         "target_commit": "e305de471234567890abcdef1234567890abcdef",
@@ -2235,6 +2238,313 @@ private slots:
 
             QObject* statusLbl = findQmlObjects(dlg, QStringLiteral("hostStatusLabel")).at(0);
             QCOMPARE(statusLbl->property("text").toString(), QStringLiteral("Update available"));
+
+            QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+            QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
+        }
+    }
+
+    void offlineHostsSortLastAreNonSelectableAndRenderStandardOfflineLabels()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QDir dir(tmp.path());
+        QVERIFY(createSyntheticWorkspace(dir));
+
+        const QString stdinLog = dir.filePath(QStringLiteral("stdin.log"));
+        const QString argsLog = dir.filePath(QStringLiteral("args.log"));
+        const QString scriptPath = dir.filePath(QStringLiteral("fake-offline.sh"));
+        QFile script(scriptPath);
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        const QByteArray sh = QByteArrayLiteral("#!/bin/sh\nset -e\necho \"$@\" >> \"") +
+                              argsLog.toUtf8() +
+                              QByteArrayLiteral("\"\ncat > \"") + stdinLog.toUtf8() +
+                              QByteArrayLiteral("\"\nif [ \"$1\" = \"fleet-update\" ]; then\n"
+                                                "  printf '%s\\n' '{\"type\":\"final_result\",\"result\":{\"ok\":true,\"dry_run\":false,\"summary\":\"Done\",\"host_results\":[],\"client_swap_spawned\":false,\"errors\":[]}}'\n"
+                                                "fi\n"
+                                                "exit 0\n");
+        script.write(sh);
+        script.close();
+        QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(tmp.path());
+        mgr.setInstallerPathOverride(scriptPath);
+
+        MockComputerManager cm;
+        auto makeCmHost = [](const QString& uuid, const QString& name, const QString& ip, bool online, const QString& hostOs = QStringLiteral("linux")) {
+            QVariantMap m;
+            m.insert(QStringLiteral("uuid"), uuid);
+            m.insert(QStringLiteral("name"), name);
+            m.insert(QStringLiteral("hostIp"), ip);
+            m.insert(QStringLiteral("online"), online);
+            m.insert(QStringLiteral("paired"), true);
+            m.insert(QStringLiteral("hostOs"), hostOs);
+            return m;
+        };
+
+        // ComputerManager sorting: online hosts first (case-insensitive alpha, tie-break IP then UUID), offline hosts last
+        cm.hosts = {
+            makeCmHost(QStringLiteral("off-z"), QStringLiteral("zeta-off"), QStringLiteral("192.168.10.40"), false),
+            makeCmHost(QStringLiteral("on-b"), QStringLiteral("Beta"), QStringLiteral("192.168.10.20"), true),
+            makeCmHost(QStringLiteral("off-a"), QStringLiteral("alpha-off"), QStringLiteral("192.168.10.30"), false),
+            makeCmHost(QStringLiteral("on-a"), QStringLiteral("alpha"), QStringLiteral("192.168.10.10"), true),
+            makeCmHost(QStringLiteral("on-dup2"), QStringLiteral("gamma"), QStringLiteral("192.168.10.25"), true),
+            makeCmHost(QStringLiteral("on-dup1"), QStringLiteral("gamma"), QStringLiteral("192.168.10.25"), true),
+        };
+        mgr.setComputerManager(&cm);
+        QCOMPARE(mgr.hosts().size(), 6);
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("on-a"));
+        QCOMPARE(mgr.hosts().at(1).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("on-b"));
+        QCOMPARE(mgr.hosts().at(2).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("on-dup1"));
+        QCOMPARE(mgr.hosts().at(3).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("on-dup2"));
+        QCOMPARE(mgr.hosts().at(4).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("off-a"));
+        QCOMPARE(mgr.hosts().at(5).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("off-z"));
+
+        auto findHost = [&mgr](const QString& uuid) -> QVariantMap {
+            for (const QVariant& v : mgr.hosts()) {
+                const QVariantMap m = v.toMap();
+                if (m.value(QStringLiteral("uuid")).toString() == uuid) {
+                    return m;
+                }
+            }
+            return {};
+        };
+
+        // Offline hosts default to selected=false and refuse setHostSelected(..., true)
+        QCOMPARE(findHost(QStringLiteral("off-a")).value(QStringLiteral("selected")).toBool(), false);
+        QCOMPARE(findHost(QStringLiteral("on-a")).value(QStringLiteral("selected")).toBool(), true);
+        mgr.setHostSelected(QStringLiteral("off-a"), true);
+        QCOMPARE(findHost(QStringLiteral("off-a")).value(QStringLiteral("selected")).toBool(), false);
+
+        // User unchecks an online host -> preserved across poll, whereas offline->online re-enables default selection
+        mgr.setHostSelected(QStringLiteral("on-b"), false);
+        QCOMPARE(findHost(QStringLiteral("on-b")).value(QStringLiteral("selected")).toBool(), false);
+        cm.hosts = {
+            makeCmHost(QStringLiteral("off-z"), QStringLiteral("zeta-off"), QStringLiteral("192.168.10.40"), false),
+            makeCmHost(QStringLiteral("on-b"), QStringLiteral("Beta"), QStringLiteral("192.168.10.20"), true),
+            makeCmHost(QStringLiteral("off-a"), QStringLiteral("alpha-off"), QStringLiteral("192.168.10.30"), true),
+            makeCmHost(QStringLiteral("on-a"), QStringLiteral("alpha"), QStringLiteral("192.168.10.10"), true),
+        };
+        emit cm.computerStateChanged();
+        QCoreApplication::processEvents();
+        QCOMPARE(findHost(QStringLiteral("on-b")).value(QStringLiteral("selected")).toBool(), false);
+        QCOMPARE(findHost(QStringLiteral("off-a")).value(QStringLiteral("selected")).toBool(), true);
+        QCOMPARE(mgr.hosts().at(0).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("on-a"));
+        QCOMPARE(mgr.hosts().at(1).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("off-a"));
+        QCOMPARE(mgr.hosts().at(2).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("on-b"));
+        QCOMPARE(mgr.hosts().at(3).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("off-z"));
+
+        // parseStatusReportJson sorting: Rank 0 (online) -> Rank 1 (SSH Ready: !online && reachable) -> Rank 2 (offline)
+        UpdateManager statusMgr;
+        statusMgr.setRepoRootOverride(tmp.path());
+        statusMgr.setInstallerPathOverride(scriptPath);
+        QVERIFY(statusMgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "e305de471234567890abcdef1234567890abcdef",
+            "target_sunshine_short": "e305de47",
+            "target_sunshine_version": "2026.1209.063122",
+            "hosts": [
+                {"uuid": "off-2", "name": "zebra-offline", "host_ip": "192.168.10.52", "reachable": false, "pq_tls_ok": false, "update_available": true, "error": "SSH connection timed out"},
+                {"uuid": "ssh-2", "name": "delta-ssh", "host_ip": "192.168.10.32", "reachable": true, "pq_tls_ok": false, "update_available": true},
+                {"uuid": "on-2", "name": "charlie-online", "host_ip": "192.168.10.22", "reachable": true, "pq_tls_ok": true, "update_available": false},
+                {"uuid": "off-1", "name": "aardvark-offline", "host_ip": "192.168.10.51", "reachable": false, "pq_tls_ok": false, "update_available": true},
+                {"uuid": "ssh-1", "name": "Bravo-ssh", "host_ip": "192.168.10.31", "reachable": true, "pq_tls_ok": false, "update_available": false},
+                {"uuid": "on-1", "name": "alpha-online", "host_ip": "192.168.10.21", "reachable": true, "pq_tls_ok": true, "update_available": false}
+            ],
+            "client": {"update_available": false}
+        })"));
+        QCOMPARE(statusMgr.hosts().size(), 6);
+        QCOMPARE(statusMgr.hosts().at(0).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("on-1"));
+        QCOMPARE(statusMgr.hosts().at(1).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("on-2"));
+        QCOMPARE(statusMgr.hosts().at(2).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("ssh-1"));
+        QCOMPARE(statusMgr.hosts().at(3).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("ssh-2"));
+        QCOMPARE(statusMgr.hosts().at(4).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("off-1"));
+        QCOMPARE(statusMgr.hosts().at(5).toMap().value(QStringLiteral("uuid")).toString(), QStringLiteral("off-2"));
+
+        // Offline hosts have selected=false and cannot be selected; SSH Ready and Online default to selected=true
+        QCOMPARE(statusMgr.hosts().at(0).toMap().value(QStringLiteral("selected")).toBool(), true);
+        QCOMPARE(statusMgr.hosts().at(2).toMap().value(QStringLiteral("selected")).toBool(), true);
+        QCOMPARE(statusMgr.hosts().at(4).toMap().value(QStringLiteral("selected")).toBool(), false);
+        QCOMPARE(statusMgr.hosts().at(5).toMap().value(QStringLiteral("selected")).toBool(), false);
+        statusMgr.setHostSelected(QStringLiteral("off-1"), true);
+        QCOMPARE(statusMgr.hosts().at(4).toMap().value(QStringLiteral("selected")).toBool(), false);
+
+        // Only ssh-2 (not offline off-1 / off-2) counts toward outdatedHostCount / updateAvailable
+        QCOMPARE(statusMgr.outdatedHostCount(), 1);
+        QVERIFY(statusMgr.updateAvailable());
+
+        // If all online/SSH-ready hosts are up-to-date and only offline hosts report update_available=true,
+        // outdatedHostCount() == 0 and updateAvailable() == false
+        UpdateManager onlyOfflineOutdated;
+        onlyOfflineOutdated.setRepoRootOverride(tmp.path());
+        onlyOfflineOutdated.setInstallerPathOverride(scriptPath);
+        QVERIFY(onlyOfflineOutdated.parseStatusReportJson(R"({
+            "hosts": [
+                {"uuid": "on-1", "name": "online-ok", "host_ip": "192.168.10.21", "reachable": true, "pq_tls_ok": true, "update_available": false},
+                {"uuid": "off-1", "name": "offline-outdated", "host_ip": "192.168.10.51", "reachable": false, "pq_tls_ok": false, "update_available": true}
+            ],
+            "client": {"update_available": false}
+        })"));
+        QCOMPARE(onlyOfflineOutdated.outdatedHostCount(), 0);
+        QVERIFY(!onlyOfflineOutdated.updateAvailable());
+
+        // Explicit startUpdate targeting only an offline host must reject without launching installer
+        onlyOfflineOutdated.startUpdate(true, false, {QStringLiteral("off-1")}, false);
+        QVERIFY(!onlyOfflineOutdated.updating());
+        QVERIFY(!onlyOfflineOutdated.lastError().isEmpty());
+        QVERIFY(!QFile::exists(argsLog));
+
+        // startUpdate(true, false) with mixed hosts excludes offline hosts even when passed explicitly
+        QSignalSpy doneSpy(&statusMgr, &UpdateManager::updateCompleted);
+        statusMgr.startUpdate(true, false, {QStringLiteral("ssh-2"), QStringLiteral("off-1"), QStringLiteral("off-2")}, false);
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 5000);
+        QFile stdinFile(stdinLog);
+        QVERIFY(stdinFile.open(QIODevice::ReadOnly));
+        const QJsonArray sentArr = QJsonDocument::fromJson(stdinFile.readAll()).array();
+        QCOMPARE(sentArr.size(), 1);
+        QCOMPARE(sentArr.at(0).toObject().value(QStringLiteral("uuid")).toString(), QStringLiteral("ssh-2"));
+
+        // QML UI checks: standard neutral "Offline" pill badge + "Offline" status label (not "Error"),
+        // disabled unchecked checkbox, dimmed card, hidden probe error text, and OS+Offline badges on Windows
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) != nullptr) {
+            const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
+            UpdateManager& qmlMgr = sharedQmlUpdateManager();
+            qmlMgr.clearLogs();
+            qmlMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+            qmlMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+            QVERIFY(qmlMgr.parseStatusReportJson(R"({
+                "target_sunshine_commit": "e305de471234567890abcdef1234567890abcdef",
+                "target_sunshine_short": "e305de47",
+                "target_sunshine_version": "2026.1209.063122",
+                "hosts": [
+                    {
+                        "uuid": "lin-on",
+                        "name": "linux-online",
+                        "host_ip": "192.168.10.21",
+                        "host_os": "linux",
+                        "reachable": true,
+                        "pq_tls_ok": true,
+                        "current_commit": "e305de471234567890abcdef1234567890abcdef",
+                        "current_version": "2026.1209.063122",
+                        "target_commit": "e305de471234567890abcdef1234567890abcdef",
+                        "update_available": false
+                    },
+                    {
+                        "uuid": "lin-ssh",
+                        "name": "linux-ssh",
+                        "host_ip": "192.168.10.31",
+                        "host_os": "linux",
+                        "reachable": true,
+                        "pq_tls_ok": false,
+                        "current_commit": "112233441234567890abcdef1234567890abcdef",
+                        "current_version": "2026.1208.191005",
+                        "target_commit": "e305de471234567890abcdef1234567890abcdef",
+                        "update_available": true
+                    },
+                    {
+                        "uuid": "lin-off",
+                        "name": "linux-offline",
+                        "host_ip": "192.168.10.51",
+                        "host_os": "linux",
+                        "reachable": false,
+                        "pq_tls_ok": false,
+                        "update_available": true,
+                        "error": "ssh: connect to host 192.168.10.51 port 22: Operation timed out"
+                    },
+                    {
+                        "uuid": "win-off",
+                        "name": "windows-offline",
+                        "host_ip": "192.168.10.52",
+                        "host_os": "windows",
+                        "reachable": false,
+                        "pq_tls_ok": false,
+                        "update_available": true,
+                        "error": "connect timed out"
+                    }
+                ],
+                "client": {"update_available": false}
+            })"));
+
+            std::unique_ptr<QObject> win = createFleetDialogWindow(sharedQmlEngine(), guiDir);
+            QVERIFY(win != nullptr);
+            QObject* dlg = win->property("fleetDialog").value<QObject*>();
+            QVERIFY(dlg);
+            QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+            QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
+
+            QTRY_COMPARE_WITH_TIMEOUT(findQmlObjects(dlg, QStringLiteral("hostCheckBox")).size(), 4, 2000);
+            const QList<QObject*> checkBoxes = findQmlObjects(dlg, QStringLiteral("hostCheckBox"));
+            const QList<QObject*> osBadges = findQmlObjects(dlg, QStringLiteral("hostOsBadge"));
+            const QList<QObject*> offlineBadges = findQmlObjects(dlg, QStringLiteral("hostOfflineBadge"));
+            const QList<QObject*> offlineBadgeLabels = findQmlObjects(dlg, QStringLiteral("hostOfflineBadgeLabel"));
+            const QList<QObject*> onlineLabels = findQmlObjects(dlg, QStringLiteral("hostOnlineStatusLabel"));
+            const QList<QObject*> statusLabels = findQmlObjects(dlg, QStringLiteral("hostStatusLabel"));
+            const QList<QObject*> errLabels = findQmlObjects(dlg, QStringLiteral("hostErrorOrDeployLabel"));
+
+            QCOMPARE(offlineBadges.size(), 4);
+            QCOMPARE(statusLabels.size(), 4);
+            QCOMPARE(errLabels.size(), 4);
+
+            // Card 0: Linux Online
+            QCOMPARE(checkBoxes.at(0)->property("enabled").toBool(), true);
+            QCOMPARE(checkBoxes.at(0)->property("checked").toBool(), true);
+            QCOMPARE(offlineBadges.at(0)->property("visible").toBool(), false);
+            QCOMPARE(onlineLabels.at(0)->property("visible").toBool(), true);
+            QCOMPARE(onlineLabels.at(0)->property("text").toString(), QStringLiteral("Online"));
+            QCOMPARE(statusLabels.at(0)->property("text").toString(), QStringLiteral("Up to date"));
+
+            // Card 1: Linux SSH Ready
+            QCOMPARE(checkBoxes.at(1)->property("enabled").toBool(), true);
+            QCOMPARE(checkBoxes.at(1)->property("checked").toBool(), true);
+            QCOMPARE(offlineBadges.at(1)->property("visible").toBool(), false);
+            QCOMPARE(onlineLabels.at(1)->property("visible").toBool(), true);
+            QCOMPARE(onlineLabels.at(1)->property("text").toString(), QStringLiteral("SSH Ready"));
+            QCOMPARE(statusLabels.at(1)->property("text").toString(), QStringLiteral("Update available"));
+
+            // Card 2: Linux Offline (badge visible, checkbox disabled/unchecked, statusLabel="Offline", error hidden)
+            QCOMPARE(checkBoxes.at(2)->property("enabled").toBool(), false);
+            QCOMPARE(checkBoxes.at(2)->property("checked").toBool(), false);
+            QCOMPARE(osBadges.at(2)->property("visible").toBool(), false);
+            QCOMPARE(offlineBadges.at(2)->property("visible").toBool(), true);
+            QCOMPARE(offlineBadgeLabels.at(2)->property("text").toString(), QStringLiteral("Offline"));
+            QCOMPARE(onlineLabels.at(2)->property("visible").toBool(), false);
+            QCOMPARE(statusLabels.at(2)->property("text").toString(), QStringLiteral("Offline"));
+            QCOMPARE(errLabels.at(2)->property("visible").toBool(), false);
+
+            // Card 3: Windows Offline (both hostOsBadge and hostOfflineBadge visible)
+            QCOMPARE(checkBoxes.at(3)->property("enabled").toBool(), false);
+            QCOMPARE(checkBoxes.at(3)->property("checked").toBool(), false);
+            QCOMPARE(osBadges.at(3)->property("visible").toBool(), true);
+            QCOMPARE(offlineBadges.at(3)->property("visible").toBool(), true);
+            QCOMPARE(offlineBadgeLabels.at(3)->property("text").toString(), QStringLiteral("Offline"));
+            QCOMPARE(onlineLabels.at(3)->property("visible").toBool(), false);
+            QCOMPARE(statusLabels.at(3)->property("text").toString(), QStringLiteral("Offline"));
+            QCOMPARE(errLabels.at(3)->property("visible").toBool(), false);
+
+            // Verify card opacity dimming on offline cards
+            QQuickItem* linOnCard = qobject_cast<QQuickItem*>(checkBoxes.at(0))->parentItem()->parentItem()->parentItem();
+            QQuickItem* linOffCard = qobject_cast<QQuickItem*>(checkBoxes.at(2))->parentItem()->parentItem()->parentItem();
+            QVERIFY(linOnCard != nullptr && linOffCard != nullptr);
+            QCOMPARE(linOnCard->opacity(), 1.0);
+            QVERIFY(linOffCard->opacity() < 0.8);
+
+            // Verify selectedHostKeysList() excludes offline hosts
+            QVariant keysRet;
+            QVERIFY(QMetaObject::invokeMethod(dlg, "selectedHostKeysList", Q_RETURN_ARG(QVariant, keysRet)));
+            const QStringList selectedKeys = keysRet.toStringList();
+            QCOMPARE(selectedKeys, QStringList({QStringLiteral("lin-on"), QStringLiteral("lin-ssh")}));
+
+            // Verify selectedTargetsHaveUpdate() ignores offline hosts when only offline host has update_available
+            QVERIFY(qmlMgr.parseStatusReportJson(R"({
+                "hosts": [
+                    {"uuid": "lin-on", "name": "linux-online", "host_ip": "192.168.10.21", "reachable": true, "pq_tls_ok": true, "update_available": false},
+                    {"uuid": "lin-off", "name": "linux-offline", "host_ip": "192.168.10.51", "reachable": false, "pq_tls_ok": false, "update_available": true}
+                ],
+                "client": {"update_available": false}
+            })"));
+            QVariant hasUpdateRet;
+            QVERIFY(QMetaObject::invokeMethod(dlg, "selectedTargetsHaveUpdate", Q_RETURN_ARG(QVariant, hasUpdateRet)));
+            QCOMPARE(hasUpdateRet.toBool(), false);
 
             QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
             QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
