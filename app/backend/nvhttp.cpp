@@ -35,7 +35,7 @@ QString sanitizeReplyErrorString(QString errorText, const QUrl& requestUrl, cons
     errorText.remove(kQueryRe);
 
     static const QRegularExpression kSecretParamRe(
-        QStringLiteral("(?:&|\\b)(?:rikey|uniqueid|uuid|clientchallenge|serverchallenge|challenge_response|serverchallengeresp|clientpairingsecret|salt|signature|clientcert|clientnonce|clientfp|servernonce|serverfp|iv|proof|receipt|payload)=[^\\s&]*"),
+        QStringLiteral("(?:&|\\b)(?:rikey|sdsKemCt|uniqueid|uuid|clientchallenge|serverchallenge|challenge_response|serverchallengeresp|clientpairingsecret|salt|signature|clientcert|clientnonce|clientfp|servernonce|serverfp|iv|proof|receipt|payload)=[^\\s&]*"),
         QRegularExpression::CaseInsensitiveOption);
     errorText.remove(kSecretParamRe);
 
@@ -174,7 +174,7 @@ NvHTTP::getCurrentGame(QString serverInfo)
 }
 
 QString
-NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail)
+NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail, bool requestPqcManifest)
 {
     QString serverInfo;
 
@@ -187,7 +187,7 @@ NvHTTP::getServerInfo(NvLogLevel logLevel, bool fastFail)
 
         serverInfo = openConnectionToString(m_BaseUrlHttps,
                                             "serverinfo",
-                                            nullptr,
+                                            requestPqcManifest ? QStringLiteral("sdsPqcManifest=1") : QString(),
                                             fastFail ? FAST_FAIL_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
                                             logLevel);
         verifyResponseStatus(serverInfo);
@@ -280,7 +280,8 @@ NvHTTP::startApp(QString verb,
                  bool sdsLosslessMode,
                  const QString& sdsLosslessHash,
                  const QString& sdsLosslessEncoder,
-                 int sdsTileRefinementThreshold)
+                 int sdsTileRefinementThreshold,
+                 const QString& sdsKemCt)
 {
     int riKeyId;
 
@@ -342,6 +343,9 @@ NvHTTP::startApp(QString verb,
                                    (streamConfig->enableChannelKdf
                                        ? QStringLiteral("&sdsChannelKdf=1")
                                        : QString())+
+                                   (!sdsKemCt.isEmpty()
+                                       ? QStringLiteral("&sdsKemCt=") + QString::fromUtf8(QUrl::toPercentEncoding(sdsKemCt))
+                                       : QString())+
                                    LiGetLaunchUrlQueryParameters()+
                                    extraQueryParams,
                                    LAUNCH_TIMEOUT_MS);
@@ -363,6 +367,10 @@ NvHTTP::startApp(QString verb,
                 throw GfeHttpResponseException(403, QStringLiteral("Host does not support CNSA 2.0 channel KDF"));
             }
             streamConfig->enableChannelKdf = false;
+        }
+        if (!sdsKemCt.isEmpty() && streamConfig->requireCnsa2 &&
+            getXmlString(response, QStringLiteral("sdsKem")) != QStringLiteral("1")) {
+            throw GfeHttpResponseException(403, QStringLiteral("Host did not confirm CNSA 2.0 hybrid session KEM"));
         }
     }
 

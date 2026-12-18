@@ -118,7 +118,7 @@ public:
     getCurrentGame(QString serverInfo);
 
     QString
-    getServerInfo(NvLogLevel logLevel, bool fastFail = false);
+    getServerInfo(NvLogLevel logLevel, bool fastFail = false, bool requestPqcManifest = false);
 
     static
     void
@@ -198,7 +198,8 @@ public:
              bool sdsLosslessMode = false,
              const QString& sdsLosslessHash = QString(),
              const QString& sdsLosslessEncoder = QString(),
-             int sdsTileRefinementThreshold = 10);
+             int sdsTileRefinementThreshold = 10,
+             const QString& sdsKemCt = QString());
 
     QVector<NvApp>
     getAppList();

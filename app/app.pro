@@ -197,6 +197,7 @@ SOURCES += \
     backend/updatemanager.cpp \
     backend/boxartmanager.cpp \
     backend/certpinning.cpp \
+    backend/cnsa2pqc.cpp \
     backend/lanpolicy.cpp \
     backend/wakeplan.cpp \
     cli/commandlineparser.cpp \
@@ -255,6 +256,7 @@ HEADERS += \
     backend/windowactivation.h \
     backend/boxartmanager.h \
     backend/certpinning.h \
+    backend/cnsa2pqc.h \
     backend/lanpolicy.h \
     backend/wakeplan.h \
     cli/commandlineparser.h \

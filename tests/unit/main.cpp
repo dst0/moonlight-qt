@@ -57,6 +57,7 @@ int main(int argc, char** argv)
     failures += runD3d11YCoCgRTests(argc, argv) != 0;
 #endif
     failures += runNvHttpTests(argc, argv) != 0;
+    failures += runCnsa2PqcTests(argc, argv) != 0;
     failures += runPairingTests(argc, argv) != 0;
     failures += runBoxArtTests(argc, argv) != 0;
     failures += runPreferencesTests(argc, argv) != 0;
