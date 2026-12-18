@@ -27,12 +27,15 @@
 #include "backend/keychain_mac.h"
 #endif
 #include "backend/certpinning.h"
+#include "backend/computermanager.h"
 #include "backend/identitymanager.h"
 #include "backend/nvcomputer.h"
 #ifdef Q_OS_DARWIN
 #include "backend/keychain_mac.h"
 #endif
 #include "backend/nvpairingmanager.h"
+#include <QSharedPointer>
+#include <QSignalSpy>
 #include "testcerts.h"
 #include "tests.h"
 
@@ -180,10 +183,14 @@ class MockPairV2Server : public QObject
 {
     Q_OBJECT
 public:
-    MockPairV2Server(const TestCert& serverIdentity, QString expectedPin, bool corruptServerSig = false) :
+    MockPairV2Server(const TestCert& serverIdentity,
+                     QString expectedPin,
+                     bool corruptServerSig = false,
+                     bool holdFirstInit = false) :
         m_ServerCert(serverIdentity),
         m_ExpectedPin(std::move(expectedPin)),
-        m_CorruptSig(corruptServerSig)
+        m_CorruptSig(corruptServerSig),
+        m_HoldFirstInit(holdFirstInit)
     {
         QSslConfiguration cfg = QSslConfiguration::defaultConfiguration();
         cfg.setLocalCertificate(m_ServerCert.cert());
@@ -205,19 +212,26 @@ public:
     bool listening = false;
     int initRequests = 0;
     int confirmRequests = 0;
+    bool holdingInit = false;
+    int heldSocketDisconnected = 0;
 
 private slots:
     void onPending()
     {
         while (QTcpSocket* rawSock = m_Server.nextPendingConnection()) {
             auto* sslSock = qobject_cast<QSslSocket*>(rawSock);
-            auto* buf = new QByteArray();
-            connect(rawSock, &QTcpSocket::readyRead, rawSock, [this, rawSock, sslSock, buf]() {
+            auto buf = QSharedPointer<QByteArray>::create();
+            auto handled = QSharedPointer<bool>::create(false);
+            connect(rawSock, &QTcpSocket::readyRead, rawSock, [this, rawSock, sslSock, buf, handled]() {
+                if (*handled) {
+                    return;
+                }
                 buf->append(rawSock->readAll());
                 const int hdrEnd = buf->indexOf("\r\n\r\n");
                 if (hdrEnd < 0) {
                     return;
                 }
+                *handled = true;
                 const int lineEnd = buf->indexOf("\r\n");
                 const QList<QByteArray> parts = buf->left(lineEnd).split(' ');
                 const QUrl reqUrl(QString::fromUtf8(parts.value(1)));
@@ -229,6 +243,17 @@ private slots:
                 QByteArray body;
                 if (path == QStringLiteral("/pair-v2") && phrase == QStringLiteral("init") && !peerCli.isNull()) {
                     ++initRequests;
+                    if (m_HoldFirstInit && initRequests == 1) {
+                        holdingInit = true;
+                        connect(rawSock, &QTcpSocket::disconnected, this, [this]() {
+                            holdingInit = false;
+                            ++heldSocketDisconnected;
+                        });
+                        return;
+                    }
+                    if (holdingInit) {
+                        body = "<root status_code=\"409\"><paired>0</paired></root>";
+                    } else {
                     const QByteArray salt = QByteArray::fromHex(q.queryItemValue(QStringLiteral("salt")).toUtf8());
                     const QByteArray cnonce = QByteArray::fromHex(q.queryItemValue(QStringLiteral("clientnonce")).toUtf8());
                     const QByteArray cfp = QByteArray::fromHex(q.queryItemValue(QStringLiteral("clientfp")).toUtf8());
@@ -267,6 +292,7 @@ private slots:
                              QString::fromLatin1(sfp.toHex()),
                              QString::fromLatin1(iv.toHex()),
                              QString::fromLatin1(sealed.toHex())).toUtf8();
+                    }
                 } else if (path == QStringLiteral("/pair-v2") && phrase == QStringLiteral("confirm") && !peerCli.isNull()) {
                     ++confirmRequests;
                     const QByteArray iv = QByteArray::fromHex(q.queryItemValue(QStringLiteral("iv")).toUtf8());
@@ -303,7 +329,6 @@ private slots:
                     QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
                 rawSock->write(wire);
                 rawSock->disconnectFromHost();
-                delete buf;
             });
             connect(rawSock, &QTcpSocket::disconnected, rawSock, &QObject::deleteLater);
         }
@@ -314,6 +339,7 @@ private:
     TestCert m_ServerCert;
     QString m_ExpectedPin;
     bool m_CorruptSig;
+    bool m_HoldFirstInit;
     QSslCertificate m_PeerClientCert;
     QByteArray m_ClientFp;
     QByteArray m_Ht;
@@ -504,6 +530,139 @@ private slots:
         const auto res = mgr.pair(QStringLiteral("7.1.431.-1"), QStringLiteral("4829"), learnedCert, true);
         QCOMPARE(res, NvPairingManager::PairState::PAIRED);
         QCOMPARE(learnedCert, newP384Srv.cert());
+    }
+
+    void cancelPairingAbortsInFlightPairV2AndAllowsRetryWithout409()
+    {
+        const TestCert srv = TestCerts::makeSelfSignedP384("PairV2CancelServer");
+        MockPairV2Server server(srv, QStringLiteral("4829"), false, true);
+        QVERIFY(server.listening);
+
+        auto cleanupHosts = qScopeGuard([]() {
+            QSettings settings;
+            settings.remove(QStringLiteral("hosts"));
+            settings.remove(QStringLiteral("hostsbackup"));
+            settings.sync();
+        });
+
+        {
+            QSettings settings;
+            settings.remove(QStringLiteral("hosts"));
+            settings.remove(QStringLiteral("hostsbackup"));
+            settings.beginWriteArray(QStringLiteral("hosts"));
+            settings.setArrayIndex(0);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("cancel-pair-host"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("44444444-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("127.0.0.1"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+            settings.setValue(QStringLiteral("httpsport"), server.port());
+            settings.setValue(QStringLiteral("isnvidia"), false);
+            settings.endArray();
+            settings.sync();
+        }
+
+        ComputerManager cm(nullptr);
+        NvComputer* pc = nullptr;
+        for (NvComputer* candidate : cm.getComputers()) {
+            if (candidate && candidate->uuid == QStringLiteral("44444444-2222-3333-4444-555555555555")) {
+                pc = candidate;
+                break;
+            }
+        }
+        QVERIFY(pc != nullptr);
+        {
+            QWriteLocker lock(&pc->lock);
+            pc->activeAddress = NvAddress(QStringLiteral("127.0.0.1"), 47989);
+            pc->activeHttpsPort = server.port();
+            pc->sdsPairingVersion = 2;
+        }
+
+        QSignalSpy completedSpy(&cm, &ComputerManager::pairingCompleted);
+        cm.pairHost(pc, QStringLiteral("4829"));
+
+        // Wait until /pair-v2?phrase=init is open and held by the server
+        QTRY_COMPARE_WITH_TIMEOUT(server.initRequests, 1, 5000);
+        QVERIFY(server.holdingInit);
+        QCOMPARE(completedSpy.count(), 0);
+
+        // Cancelling must abort the in-flight request promptly and suppress stale completion signals
+        cm.cancelPairing();
+        QTRY_COMPARE_WITH_TIMEOUT(server.heldSocketDisconnected, 1, 3000);
+        QVERIFY(!server.holdingInit);
+        QTest::qWait(150);
+        QCOMPARE(completedSpy.count(), 0);
+        {
+            QReadLocker lock(&pc->lock);
+            QVERIFY(pc->serverCert.isNull());
+        }
+
+        // Retrying immediately must succeed instead of hitting HTTP 409
+        cm.pairHost(pc, QStringLiteral("4829"));
+        QTRY_COMPARE_WITH_TIMEOUT(completedSpy.count(), 1, 5000);
+        QVERIFY(completedSpy.at(0).at(1).toString().isEmpty());
+        QCOMPARE(server.initRequests, 2);
+        QCOMPARE(server.confirmRequests, 1);
+        {
+            QReadLocker lock(&pc->lock);
+            QCOMPARE(pc->serverCert, srv.cert());
+        }
+    }
+
+    void immediateCancelPairingSuppressesCompletionSignal()
+    {
+        const TestCert srv = TestCerts::makeSelfSignedP384("PairV2ImmediateCancel");
+        MockPairV2Server server(srv, QStringLiteral("4829"));
+        QVERIFY(server.listening);
+
+        auto cleanupHosts = qScopeGuard([]() {
+            QSettings settings;
+            settings.remove(QStringLiteral("hosts"));
+            settings.remove(QStringLiteral("hostsbackup"));
+            settings.sync();
+        });
+
+        {
+            QSettings settings;
+            settings.remove(QStringLiteral("hosts"));
+            settings.remove(QStringLiteral("hostsbackup"));
+            settings.beginWriteArray(QStringLiteral("hosts"));
+            settings.setArrayIndex(0);
+            settings.setValue(QStringLiteral("hostname"), QStringLiteral("immediate-cancel-host"));
+            settings.setValue(QStringLiteral("uuid"), QStringLiteral("55555555-2222-3333-4444-555555555555"));
+            settings.setValue(QStringLiteral("localaddress"), QStringLiteral("127.0.0.1"));
+            settings.setValue(QStringLiteral("localport"), 47989);
+            settings.setValue(QStringLiteral("httpsport"), server.port());
+            settings.setValue(QStringLiteral("isnvidia"), false);
+            settings.endArray();
+            settings.sync();
+        }
+
+        ComputerManager cm(nullptr);
+        NvComputer* pc = nullptr;
+        for (NvComputer* candidate : cm.getComputers()) {
+            if (candidate && candidate->uuid == QStringLiteral("55555555-2222-3333-4444-555555555555")) {
+                pc = candidate;
+                break;
+            }
+        }
+        QVERIFY(pc != nullptr);
+        {
+            QWriteLocker lock(&pc->lock);
+            pc->activeAddress = NvAddress(QStringLiteral("127.0.0.1"), 47989);
+            pc->activeHttpsPort = server.port();
+            pc->sdsPairingVersion = 2;
+        }
+
+        QSignalSpy completedSpy(&cm, &ComputerManager::pairingCompleted);
+        cm.pairHost(pc, QStringLiteral("4829"));
+        cm.cancelPairing();
+
+        QTest::qWait(200);
+        QCOMPARE(completedSpy.count(), 0);
+        {
+            QReadLocker lock(&pc->lock);
+            QVERIFY(pc->serverCert.isNull());
+        }
     }
 
 private:

@@ -4,6 +4,7 @@
 #include <Limelight.h>
 
 #include <QDebug>
+#include <QMutexLocker>
 #include <QUuid>
 #include <QtNetwork/QNetworkReply>
 #include <QEventLoop>
@@ -99,9 +100,74 @@ void NvHTTP::setHttpsPort(uint16_t port)
     m_BaseUrlHttps.setPort(port);
 }
 
+void NvHttpCancelToken::cancel()
+{
+    QMutexLocker locker(&m_Mutex);
+    if (m_Cancelled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (m_ActiveReply != nullptr) {
+        QMetaObject::invokeMethod(m_ActiveReply, "abort", Qt::QueuedConnection);
+    }
+}
+
+bool NvHttpCancelToken::isCancelled() const
+{
+    return m_Cancelled.load(std::memory_order_acquire);
+}
+
+bool NvHttpCancelToken::setActiveReply(QNetworkReply* reply)
+{
+    QMutexLocker locker(&m_Mutex);
+    if (m_Cancelled.load(std::memory_order_acquire)) {
+        return false;
+    }
+    m_ActiveReply = reply;
+    return true;
+}
+
+void NvHttpCancelToken::clearActiveReply()
+{
+    QMutexLocker locker(&m_Mutex);
+    m_ActiveReply = nullptr;
+}
+
+void NvHttpCancelToken::markFinished()
+{
+    QMutexLocker locker(&m_Mutex);
+    m_Finished = true;
+    m_FinishedCondition.wakeAll();
+}
+
+bool NvHttpCancelToken::isFinished() const
+{
+    QMutexLocker locker(&m_Mutex);
+    return m_Finished;
+}
+
+bool NvHttpCancelToken::waitForFinished(int timeoutMs)
+{
+    QMutexLocker locker(&m_Mutex);
+    if (m_Finished) {
+        return true;
+    }
+    if (timeoutMs < 0) {
+        while (!m_Finished) {
+            m_FinishedCondition.wait(&m_Mutex, QDeadlineTimer(QDeadlineTimer::Forever));
+        }
+        return true;
+    }
+    return m_FinishedCondition.wait(&m_Mutex, QDeadlineTimer(timeoutMs));
+}
+
 void NvHTTP::setTrueUid(bool useTrueUid)
 {
     m_UseTrueUid = useTrueUid;
+}
+
+void NvHTTP::setCancelToken(std::shared_ptr<NvHttpCancelToken> cancelToken)
+{
+    m_CancelToken = std::move(cancelToken);
 }
 
 NvAddress NvHTTP::address()
@@ -739,7 +805,25 @@ NvHTTP::openConnectionInternal(QUrl baseUrl,
     request.setAttribute(QNetworkRequest::ConnectionCacheExpiryTimeoutSecondsAttribute, 0);
 #endif
 
+    if (m_CancelToken && m_CancelToken->isCancelled()) {
+        throw QtNetworkReplyException(QNetworkReply::OperationCanceledError, "Request cancelled");
+    }
+
     QNetworkReply* reply = m_Nam->get(request);
+    if (m_CancelToken && !m_CancelToken->setActiveReply(reply)) {
+        reply->abort();
+        delete reply;
+        throw QtNetworkReplyException(QNetworkReply::OperationCanceledError, "Request cancelled");
+    }
+    struct ActiveReplyGuard {
+        std::shared_ptr<NvHttpCancelToken> token;
+        ~ActiveReplyGuard() {
+            if (token) {
+                token->clearActiveReply();
+            }
+        }
+    } activeReplyGuard{m_CancelToken};
+
     if (pinServerCert) {
         CertPinning::enforce(reply, m_ServerCert);
     } else if (isHttps && allowUnpinnedPairing) {
@@ -777,7 +861,24 @@ NvHTTP::openConnectionInternal(QUrl baseUrl,
     if (logLevel >= NvLogLevel::NVLL_VERBOSE) {
         qInfo() << "Executing request:" << command;
     }
-    loop.exec(QEventLoop::ExcludeUserInputEvents);
+    if (!reply->isFinished() && (!m_CancelToken || !m_CancelToken->isCancelled())) {
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+    }
+
+    if (m_CancelToken) {
+        m_CancelToken->clearActiveReply();
+    }
+
+    if (m_CancelToken && m_CancelToken->isCancelled()) {
+        if (!reply->isFinished()) {
+            reply->abort();
+        }
+#if QT_VERSION < QT_VERSION_CHECK(6, 3, 0)
+        m_Nam->clearAccessCache();
+#endif
+        delete reply;
+        throw QtNetworkReplyException(QNetworkReply::OperationCanceledError, "Request cancelled");
+    }
 
     // Abort the request if it timed out
     if (!reply->isFinished())

@@ -3,6 +3,8 @@
 #include "identitymanager.h"
 #include "nvhttp.h"
 
+#include <memory>
+
 #include <openssl/x509.h>
 #include <openssl/evp.h>
 
@@ -25,6 +27,8 @@ public:
                               int serverPairingVersion = 2);
 
     ~NvPairingManager();
+
+    void setCancelToken(std::shared_ptr<NvHttpCancelToken> cancelToken);
 
     PairState
     pair(QString appVersion, QString pin, QSslCertificate& serverCert, bool requireCnsa2 = true);
@@ -60,6 +64,7 @@ private:
     signMessage(const QByteArray& message);
 
     NvHTTP m_Http;
+    std::shared_ptr<NvHttpCancelToken> m_CancelToken;
     int m_ServerPairingVersion = 0;
     X509* m_Cert;
     EVP_PKEY* m_PrivateKey;

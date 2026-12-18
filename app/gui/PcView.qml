@@ -623,7 +623,7 @@ CenteredGridView {
              qsTr("If your host PC is running Sunshine, navigate to the Sunshine web UI to enter the PIN.")
         standardButtons: Dialog.Cancel
         onRejected: {
-            // FIXME: We should interrupt pairing here
+            computerModel.cancelPairing()
         }
     }
 

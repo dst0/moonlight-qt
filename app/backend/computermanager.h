@@ -17,9 +17,11 @@
 #include <QMutex>
 #include <QWaitCondition>
 
+#include <memory>
 #include <optional>
 
 class ComputerManager;
+class NvHttpCancelToken;
 
 class DelayedFlushThread : public QThread
 {
@@ -238,6 +240,8 @@ public:
 
     void pairHost(NvComputer* computer, QString pin);
 
+    Q_INVOKABLE void cancelPairing();
+
     void quitRunningApp(NvComputer* computer);
 
     QVector<NvComputer*> getComputers();
@@ -294,4 +298,9 @@ private:
     QWaitCondition m_DelayedFlushCondition;
     bool m_NeedsDelayedFlush;
     int m_RotatedLegacyPairedHostCount = 0;
+    QMutex m_PairingMutex;
+    quint64 m_NextPairingId = 0;
+    quint64 m_ActivePairingId = 0;
+    std::shared_ptr<NvHttpCancelToken> m_ActivePairingCancel;
+    QList<QPair<NvComputer*, std::shared_ptr<NvHttpCancelToken>>> m_InFlightPairingCancels;
 };
