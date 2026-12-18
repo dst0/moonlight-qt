@@ -78,8 +78,11 @@ Item {
     NavigableMessageDialog {
         id: pairCompleteDialog
         closePolicy: Popup.CloseOnEscape
+        imageSrc: (typeof window !== "undefined" && window.tintedUrl)
+                  ? window.tintedUrl(window.theme.successText, "res/baseline-check_circle_outline-24px.svg")
+                  : "qrc:/res/baseline-check_circle_outline-24px.svg"
 
-        text:qsTr("Pairing completed successfully")
+        text: qsTr("Pairing completed successfully")
         standardButtons: Dialog.Ok
         onClosed: {
             Qt.quit()
