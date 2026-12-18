@@ -107,6 +107,12 @@ NvPairingManager::~NvPairingManager()
     EVP_PKEY_free(m_PrivateKey);
 }
 
+void NvPairingManager::setCancelToken(std::shared_ptr<NvHttpCancelToken> cancelToken)
+{
+    m_CancelToken = std::move(cancelToken);
+    m_Http.setCancelToken(m_CancelToken);
+}
+
 QByteArray
 NvPairingManager::generateRandomBytes(int length)
 {
@@ -681,6 +687,9 @@ bool constantTimeEq(const QByteArray& a, const QByteArray& b)
 NvPairingManager::PairState
 NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverCert, bool requireCnsa2)
 {
+    if (m_CancelToken && m_CancelToken->isCancelled()) {
+        return PairState::FAILED;
+    }
     if (requireCnsa2 || m_ServerPairingVersion >= 2) {
         return pairV2(pin, serverCert, requireCnsa2);
     }
@@ -741,6 +750,10 @@ NvPairingManager::pairV2(QString pin, QSslCertificate& serverCert, bool requireC
         qWarning() << "/pair-v2 init failed:" << e.toQString();
         return PairState::FAILED;
     } catch (const QtNetworkReplyException& e) {
+        if (m_CancelToken && m_CancelToken->isCancelled()) {
+            qInfo() << "/pair-v2 init cancelled";
+            return PairState::FAILED;
+        }
         qWarning() << "/pair-v2 init transport failed:" << e.toQString();
         return PairState::FAILED;
     }
@@ -865,6 +878,11 @@ NvPairingManager::pairV2(QString pin, QSslCertificate& serverCert, bool requireC
         return PairState::FAILED;
     }
 
+    if (m_CancelToken && m_CancelToken->isCancelled()) {
+        cleansePairingKeys();
+        return PairState::FAILED;
+    }
+
     QSslCertificate confirmPeerCert;
     const QString confirmQuery =
         QStringLiteral("phrase=confirm&iv=") + QString::fromLatin1(ivC2S.toHex()) +
@@ -876,6 +894,10 @@ NvPairingManager::pairV2(QString pin, QSslCertificate& serverCert, bool requireC
         NvHTTP::verifyResponseStatus(confirmXml);
     } catch (const std::exception& e) {
         cleansePairingKeys();
+        if (m_CancelToken && m_CancelToken->isCancelled()) {
+            qInfo() << "/pair-v2 confirm cancelled";
+            return PairState::FAILED;
+        }
         qWarning() << "/pair-v2 confirm failed:" << e.what();
         return PairState::FAILED;
     }

@@ -309,6 +309,26 @@ ComputerManager::~ComputerManager()
         delete entry;
     }
 
+    // Cancel and wait for any in-flight pairing tasks before deleting NvComputer objects
+    QList<std::shared_ptr<NvHttpCancelToken>> pendingCancels;
+    {
+        QMutexLocker pairingLocker(&m_PairingMutex);
+        m_ActivePairingCancel.reset();
+        m_ActivePairingId = 0;
+        for (const auto& entry : std::as_const(m_InFlightPairingCancels)) {
+            if (entry.second) {
+                pendingCancels.append(entry.second);
+            }
+        }
+        m_InFlightPairingCancels.clear();
+    }
+    for (const auto& token : std::as_const(pendingCancels)) {
+        token->cancel();
+    }
+    for (const auto& token : std::as_const(pendingCancels)) {
+        token->waitForFinished(3000);
+    }
+
     // Destroy all NvComputer objects now that polling is halted
     for (NvComputer* computer : std::as_const(m_KnownHosts)) {
         delete computer;
@@ -682,6 +702,29 @@ public:
         // Delete cached box art
         BoxArtManager::deleteBoxArt(m_Computer);
 
+        // Wait for any cancelled pairing task referencing this computer to exit
+        QList<std::shared_ptr<NvHttpCancelToken>> hostPairingCancels;
+        {
+            QMutexLocker pairingLocker(&m_ComputerManager->m_PairingMutex);
+            for (auto it = m_ComputerManager->m_InFlightPairingCancels.begin();
+                 it != m_ComputerManager->m_InFlightPairingCancels.end(); ) {
+                if (it->first == m_Computer) {
+                    if (it->second) {
+                        hostPairingCancels.append(it->second);
+                    }
+                    it = m_ComputerManager->m_InFlightPairingCancels.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const auto& token : std::as_const(hostPairingCancels)) {
+            token->cancel();
+        }
+        for (const auto& token : std::as_const(hostPairingCancels)) {
+            token->waitForFinished(3000);
+        }
+
         // Finally, delete the computer itself. This must be done
         // last because the polling thread might be using it.
         delete m_Computer;
@@ -694,6 +737,25 @@ private:
 
 void ComputerManager::deleteHost(NvComputer* computer)
 {
+    if (computer != nullptr) {
+        QList<std::shared_ptr<NvHttpCancelToken>> hostPairingCancels;
+        {
+            QMutexLocker pairingLocker(&m_PairingMutex);
+            for (const auto& entry : std::as_const(m_InFlightPairingCancels)) {
+                if (entry.first == computer && entry.second) {
+                    hostPairingCancels.append(entry.second);
+                    if (entry.second == m_ActivePairingCancel) {
+                        m_ActivePairingCancel.reset();
+                        m_ActivePairingId = 0;
+                    }
+                }
+            }
+        }
+        for (const auto& token : std::as_const(hostPairingCancels)) {
+            token->cancel();
+        }
+    }
+
     if (m_Prefs != nullptr && computer != nullptr) {
         QByteArray deletedFingerprint;
         {
@@ -760,13 +822,15 @@ class PendingPairingTask : public QObject, public QRunnable
     Q_OBJECT
 
 public:
-    PendingPairingTask(ComputerManager* computerManager, NvComputer* computer, QString pin)
+    PendingPairingTask(ComputerManager* computerManager,
+                       NvComputer* computer,
+                       QString pin,
+                       std::shared_ptr<NvHttpCancelToken> cancelToken)
         : m_ComputerManager(computerManager),
           m_Computer(computer),
-          m_Pin(pin)
+          m_Pin(pin),
+          m_CancelToken(std::move(cancelToken))
     {
-        connect(this, &PendingPairingTask::pairingCompleted,
-                computerManager, &ComputerManager::pairingCompleted);
     }
 
 signals:
@@ -775,7 +839,21 @@ signals:
 private:
     void run()
     {
+        struct FinishGuard {
+            std::shared_ptr<NvHttpCancelToken> token;
+            ~FinishGuard() {
+                if (token) {
+                    token->markFinished();
+                }
+            }
+        } finishGuard{m_CancelToken};
+
+        if (m_CancelToken && m_CancelToken->isCancelled()) {
+            return;
+        }
+
         NvPairingManager pairingManager(m_Computer);
+        pairingManager.setCancelToken(m_CancelToken);
 
         QString appVersion;
         QSslCertificate serverCert;
@@ -787,6 +865,9 @@ private:
 
         try {
            NvPairingManager::PairState result = pairingManager.pair(appVersion, m_Pin, serverCert);
+           if (m_CancelToken && m_CancelToken->isCancelled()) {
+               return;
+           }
            switch (result)
            {
            case NvPairingManager::PairState::PIN_WRONG:
@@ -822,8 +903,14 @@ private:
                break;
            }
         } catch (const GfeHttpResponseException& e) {
+            if (m_CancelToken && m_CancelToken->isCancelled()) {
+                return;
+            }
             emit pairingCompleted(m_Computer, tr("GeForce Experience returned error: %1").arg(e.toQString()));
         } catch (const QtNetworkReplyException& e) {
+            if (m_CancelToken && m_CancelToken->isCancelled()) {
+                return;
+            }
             emit pairingCompleted(m_Computer, e.toQString());
         }
     }
@@ -831,14 +918,66 @@ private:
     ComputerManager* m_ComputerManager;
     NvComputer* m_Computer;
     QString m_Pin;
+    std::shared_ptr<NvHttpCancelToken> m_CancelToken;
 };
 
 void ComputerManager::pairHost(NvComputer* computer, QString pin)
 {
+    std::shared_ptr<NvHttpCancelToken> previousCancel;
+    auto cancelToken = std::make_shared<NvHttpCancelToken>();
+    quint64 pairingId = 0;
+
+    {
+        QMutexLocker locker(&m_PairingMutex);
+        for (auto it = m_InFlightPairingCancels.begin(); it != m_InFlightPairingCancels.end(); ) {
+            if (!it->second || it->second->isFinished()) {
+                it = m_InFlightPairingCancels.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        previousCancel = m_ActivePairingCancel;
+        m_ActivePairingCancel = cancelToken;
+        pairingId = ++m_NextPairingId;
+        m_ActivePairingId = pairingId;
+        m_InFlightPairingCancels.append(qMakePair(computer, cancelToken));
+    }
+
+    if (previousCancel) {
+        previousCancel->cancel();
+    }
+
     // Punt to a worker thread to avoid stalling the
     // UI while waiting for pairing to complete
-    PendingPairingTask* pairing = new PendingPairingTask(this, computer, pin);
+    PendingPairingTask* pairing = new PendingPairingTask(this, computer, pin, cancelToken);
+    connect(pairing, &PendingPairingTask::pairingCompleted,
+            this, [this, pairingId, cancelToken](NvComputer* completedComputer, QString error) {
+        {
+            QMutexLocker locker(&m_PairingMutex);
+            if (cancelToken->isCancelled() || m_ActivePairingId != pairingId) {
+                return;
+            }
+            m_ActivePairingCancel.reset();
+            m_ActivePairingId = 0;
+        }
+        emit pairingCompleted(completedComputer, error);
+    });
     QThreadPool::globalInstance()->start(pairing);
+}
+
+void ComputerManager::cancelPairing()
+{
+    std::shared_ptr<NvHttpCancelToken> activeCancel;
+    {
+        QMutexLocker locker(&m_PairingMutex);
+        activeCancel = m_ActivePairingCancel;
+        m_ActivePairingCancel.reset();
+        m_ActivePairingId = 0;
+    }
+
+    if (activeCancel) {
+        activeCancel->cancel();
+    }
 }
 
 class PendingQuitTask : public QObject, public QRunnable

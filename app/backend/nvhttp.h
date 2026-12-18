@@ -6,11 +6,36 @@
 
 #include <Limelight.h>
 
+#include <atomic>
+#include <memory>
+
+#include <QDeadlineTimer>
+#include <QMutex>
 #include <QUrl>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QWaitCondition>
 
 class NvComputer;
+
+class NvHttpCancelToken
+{
+public:
+    void cancel();
+    bool isCancelled() const;
+    bool setActiveReply(QNetworkReply* reply);
+    void clearActiveReply();
+    void markFinished();
+    bool isFinished() const;
+    bool waitForFinished(int timeoutMs = -1);
+
+private:
+    mutable QMutex m_Mutex;
+    QWaitCondition m_FinishedCondition;
+    std::atomic<bool> m_Cancelled{false};
+    bool m_Finished = false;
+    QNetworkReply* m_ActiveReply = nullptr;
+};
 
 class NvDisplayMode
 {
@@ -155,6 +180,7 @@ public:
     void setAddress(NvAddress address);
     void setHttpsPort(uint16_t port);
     void setTrueUid(bool useTrueUid);
+    void setCancelToken(std::shared_ptr<NvHttpCancelToken> cancelToken);
 
     NvAddress address();
 
@@ -240,4 +266,5 @@ private:
     QNetworkAccessManager* m_Nam;
     QSslCertificate m_ServerCert;
     bool m_UseTrueUid;
+    std::shared_ptr<NvHttpCancelToken> m_CancelToken;
 };
