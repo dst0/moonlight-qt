@@ -397,6 +397,7 @@ void SdlInputHandler::releaseInputForModalDialog()
 void SdlInputHandler::notifyFocusGained()
 {
     m_ModalDialogOpen = false;
+    updateKeyboardGrabState();
     updateShortcutCaptureState();
 }
 

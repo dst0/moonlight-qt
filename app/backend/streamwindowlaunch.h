@@ -1,7 +1,11 @@
 #pragma once
 
+#include <QByteArray>
+#include <QPoint>
+#include <QRect>
 #include <QString>
 #include <QStringList>
+#include <QVector>
 
 // Command line of a stream-window child process (multi-stream).
 //
@@ -17,6 +21,9 @@
 namespace StreamWindowLaunch
 {
 
+inline constexpr const char kTargetScreenXEnv[] = "MOONLIGHT_TARGET_SCREEN_X";
+inline constexpr const char kTargetScreenYEnv[] = "MOONLIGHT_TARGET_SCREEN_Y";
+
 // The arguments after the executable for a stream window of this host and app
 QStringList childArguments(const QString& uuid, const QString& appName);
 
@@ -26,6 +33,13 @@ bool isEncoded(const QString& argument);
 // Decodes an argument made by childArguments(). Fails for anything malformed, for a UUID
 // that NvComputer::isValidUuid() refuses and for an empty or overlong app name.
 bool decode(const QString& argument, QString& uuid, QString& appName);
+
+// Parses strict base-10 signed screen origin coordinates in [-100000, 100000].
+bool parseTargetScreenOrigin(const QByteArray& rawX, const QByteArray& rawY, QPoint& outOrigin);
+
+// Returns the display index matching targetOrigin by exact topLeft(), else first display
+// containing targetOrigin, else fallbackIndex clamped to valid bounds (0 if empty).
+int matchDisplayOrigin(const QPoint& targetOrigin, const QVector<QRect>& displayBounds, int fallbackIndex = 0);
 
 constexpr int kMaxAppNameLength = 1024;
 

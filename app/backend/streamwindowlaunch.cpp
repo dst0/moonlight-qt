@@ -4,10 +4,40 @@
 
 #include <QByteArray>
 
+#include <algorithm>
+
 namespace {
 
 const QLatin1String kPrefix("sdswindow.");
 constexpr int kMaxArgumentLength = 16 + 2 * 64 * 4 + 2 * StreamWindowLaunch::kMaxAppNameLength * 4;
+constexpr int kMaxTargetCoord = 100000;
+
+bool parseStrictCoord(const QByteArray& raw, int& out)
+{
+    if (raw.isEmpty()) {
+        return false;
+    }
+    int start = 0;
+    if (raw.at(0) == '-' || raw.at(0) == '+') {
+        if (raw.size() == 1) {
+            return false;
+        }
+        start = 1;
+    }
+    for (int i = start; i < raw.size(); ++i) {
+        const char ch = raw.at(i);
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    bool ok = false;
+    const int value = raw.toInt(&ok, 10);
+    if (!ok || value < -kMaxTargetCoord || value > kMaxTargetCoord) {
+        return false;
+    }
+    out = value;
+    return true;
+}
 
 QString hexOf(const QString& value)
 {
@@ -66,4 +96,33 @@ bool StreamWindowLaunch::decode(const QString& argument, QString& uuid, QString&
     uuid = decodedUuid;
     appName = decodedApp;
     return true;
+}
+
+bool StreamWindowLaunch::parseTargetScreenOrigin(const QByteArray& rawX, const QByteArray& rawY, QPoint& outOrigin)
+{
+    int x = 0;
+    int y = 0;
+    if (!parseStrictCoord(rawX, x) || !parseStrictCoord(rawY, y)) {
+        return false;
+    }
+    outOrigin = QPoint(x, y);
+    return true;
+}
+
+int StreamWindowLaunch::matchDisplayOrigin(const QPoint& targetOrigin, const QVector<QRect>& displayBounds, int fallbackIndex)
+{
+    if (displayBounds.isEmpty()) {
+        return 0;
+    }
+    for (int i = 0; i < displayBounds.size(); ++i) {
+        if (!displayBounds.at(i).isEmpty() && displayBounds.at(i).topLeft() == targetOrigin) {
+            return i;
+        }
+    }
+    for (int i = 0; i < displayBounds.size(); ++i) {
+        if (!displayBounds.at(i).isEmpty() && displayBounds.at(i).contains(targetOrigin)) {
+            return i;
+        }
+    }
+    return std::clamp(fallbackIndex, 0, static_cast<int>(displayBounds.size()) - 1);
 }
