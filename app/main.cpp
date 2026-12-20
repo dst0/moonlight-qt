@@ -25,7 +25,6 @@
 #include <QScreen>
 #include <QWindow>
 
-#include <algorithm>
 #include <mutex>
 #include <thread>
 
@@ -1363,8 +1362,8 @@ int main(int argc, char *argv[])
                     const QRect avail = matchedScreen->availableGeometry();
                     constexpr int kWinW = 640;
                     constexpr int kWinH = 240;
-                    initialWindowX = avail.x() + std::max(0, (avail.width() - kWinW) / 2);
-                    initialWindowY = avail.y() + std::max(0, (avail.height() - kWinH) / 2);
+                    initialWindowX = avail.x() + qMax(0, (avail.width() - kWinW) / 2);
+                    initialWindowY = avail.y() + qMax(0, (avail.height() - kWinH) / 2);
                     hasInitialWindowPos = true;
                 }
             }
