@@ -47,6 +47,8 @@ public:
 
     bool start(const Identity& server, const Identity& trustedClient, QString* error);
     void stop();
+    bool isRunning() const;
+    bool reset();
 
     quint16 port() const { return m_Port; }
 

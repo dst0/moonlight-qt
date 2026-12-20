@@ -208,6 +208,19 @@ void MockHost::stop()
     }
 }
 
+bool MockHost::isRunning() const
+{
+    return m_Proc.state() == QProcess::Running;
+}
+
+bool MockHost::reset()
+{
+    if (!isRunning()) {
+        return false;
+    }
+    return cmd({ { QStringLiteral("cmd"), QStringLiteral("reset") } }).value(QStringLiteral("ok")).toBool();
+}
+
 QByteArray MockHost::readLine(int timeoutMs)
 {
     QElapsedTimer timer;
