@@ -4,6 +4,7 @@
 #include "backend/lanpolicy.h"
 #include "backend/sdsclient.h"
 #include "backend/sdslaunchparams.h"
+#include "backend/streamwindowlaunch.h"
 #include "backend/windowactivation.h"
 #include "settings/streamingpreferences.h"
 #include "streaming/macfullscreenhints.h"
@@ -811,6 +812,19 @@ bool Session::initialize(QQuickWindow* qtWindow)
     } initPendingFocusGuard;
 
     m_QtWindow = qtWindow;
+
+    QPoint envTargetOrigin;
+    if (StreamWindowLaunch::parseTargetScreenOrigin(
+            qgetenv(StreamWindowLaunch::kTargetScreenXEnv),
+            qgetenv(StreamWindowLaunch::kTargetScreenYEnv),
+            envTargetOrigin)) {
+        m_InitialDisplayOrigin = envTargetOrigin;
+        m_HasInitialDisplayOrigin = true;
+    }
+    else if (m_QtWindow != nullptr && m_QtWindow->screen() != nullptr) {
+        m_InitialDisplayOrigin = m_QtWindow->screen()->geometry().topLeft();
+        m_HasInitialDisplayOrigin = true;
+    }
 
     auto normalizeEvenDim = [](int dim) -> int {
         const int clamped = std::max(2, dim);
@@ -1905,39 +1919,49 @@ void Session::getWindowDimensions(int desiredWidth, int desiredHeight, bool only
     // Create our window on the same display that Qt's UI
     // was being displayed on.
     else {
-        Q_ASSERT(m_QtWindow != nullptr);
-        if (m_QtWindow != nullptr) {
-            QScreen* screen = m_QtWindow->screen();
-            if (screen != nullptr) {
-                QRect displayRect = screen->geometry();
+        Q_ASSERT(m_QtWindow != nullptr || m_HasInitialDisplayOrigin);
+        if (m_QtWindow != nullptr && m_QtWindow->isVisible() && m_QtWindow->screen() != nullptr) {
+            m_InitialDisplayOrigin = m_QtWindow->screen()->geometry().topLeft();
+            m_HasInitialDisplayOrigin = true;
+        }
 
-                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                            "Qt UI screen is at (%d,%d)",
-                            displayRect.x(), displayRect.y());
-                for (int i = 0; i < SDL_GetNumVideoDisplays(); i++) {
-                    SDL_Rect displayBounds;
+        bool hasTargetOrigin = m_HasInitialDisplayOrigin;
+        QPoint targetOrigin = m_InitialDisplayOrigin;
+        if (!hasTargetOrigin && m_QtWindow != nullptr && m_QtWindow->screen() != nullptr) {
+            targetOrigin = m_QtWindow->screen()->geometry().topLeft();
+            hasTargetOrigin = true;
+        }
 
-                    if (SDL_GetDisplayBounds(i, &displayBounds) == 0) {
-                        if (displayBounds.x == displayRect.x() &&
-                            displayBounds.y == displayRect.y()) {
-                            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                                        "SDL found matching display %d",
-                                        i);
-                            displayIndex = i;
-                            break;
-                        }
-                    }
-                    else {
-                        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                                    "SDL_GetDisplayBounds(%d) failed: %s",
-                                    i, SDL_GetError());
-                    }
+        if (hasTargetOrigin) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Target UI screen is at (%d,%d)",
+                        targetOrigin.x(), targetOrigin.y());
+            const int numDisplays = SDL_GetNumVideoDisplays();
+            QVector<QRect> sdlDisplays;
+            sdlDisplays.reserve(qMax(0, numDisplays));
+            for (int i = 0; i < numDisplays; i++) {
+                SDL_Rect displayBounds;
+                if (SDL_GetDisplayBounds(i, &displayBounds) == 0) {
+                    sdlDisplays.append(QRect(displayBounds.x, displayBounds.y,
+                                             displayBounds.w, displayBounds.h));
+                }
+                else {
+                    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                                "SDL_GetDisplayBounds(%d) failed: %s",
+                                i, SDL_GetError());
+                    sdlDisplays.append(QRect());
                 }
             }
-            else {
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                            "Qt window is not associated with a QScreen!");
+            if (!sdlDisplays.isEmpty()) {
+                displayIndex = StreamWindowLaunch::matchDisplayOrigin(targetOrigin, sdlDisplays, 0);
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "SDL found matching display %d",
+                            displayIndex);
             }
+        }
+        else if (m_QtWindow == nullptr || m_QtWindow->screen() == nullptr) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                        "Qt window is not associated with a QScreen!");
         }
     }
 
@@ -2837,18 +2861,12 @@ void Session::exec()
 
     FocusSessionRegistration focusRegistration(this);
     {
-        bool pendingFocus = false;
-        {
-            std::lock_guard<std::mutex> lock(s_FocusMutex);
-            s_FocusSession = this;
-            pendingFocus = s_FocusPending;
-            s_FocusPending = false;
-            pendingFocusGuard.armed = false;
-        }
-        if (pendingFocus) {
-            focusWindowOnMainThread();
-        }
+        std::lock_guard<std::mutex> lock(s_FocusMutex);
+        s_FocusSession = this;
+        s_FocusPending = false;
+        pendingFocusGuard.armed = false;
     }
+    focusWindowOnMainThread();
 
     bool needsFirstEnterCapture = false;
     bool needsPostDecoderCreationCapture = false;
@@ -3197,6 +3215,18 @@ void Session::exec()
                 break;
             case SDL_WINDOWEVENT_LEAVE:
                 m_InputHandler->notifyMouseLeave();
+                break;
+            case SDL_WINDOWEVENT_SHOWN:
+            case SDL_WINDOWEVENT_EXPOSED:
+            case SDL_WINDOWEVENT_SIZE_CHANGED:
+            case SDL_WINDOWEVENT_RESIZED:
+            case SDL_WINDOWEVENT_MAXIMIZED:
+            case SDL_WINDOWEVENT_RESTORED:
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+            case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+#endif
+                m_InputHandler->updateKeyboardGrabState();
+                m_InputHandler->updatePointerRegionLock();
                 break;
             }
 

@@ -126,6 +126,10 @@ ApplicationWindow {
         if (!isGuiLaunch) {
             window.width = 640
             window.height = 240
+            if (hasInitialWindowPos) {
+                window.x = initialWindowX
+                window.y = initialWindowY
+            }
             window.show()
         } else if (SystemProperties.hasDesktopEnvironment) {
             if (StreamingPreferences.uiDisplayMode == StreamingPreferences.UI_MAXIMIZED) {

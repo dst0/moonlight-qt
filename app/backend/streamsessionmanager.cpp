@@ -11,6 +11,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QGuiApplication>
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -21,9 +22,11 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProcessEnvironment>
+#include <QScreen>
 #include <QSslConfiguration>
 #include <QTimer>
 #include <QUrl>
+#include <QWindow>
 #include <QtDebug>
 
 #include <algorithm>
@@ -472,6 +475,25 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
     env.insert(QStringLiteral("MOONLIGHT_METRICS_PIPE"), QStringLiteral("1"));
     env.insert(QStringLiteral("MOONLIGHT_CONTROL_PIPE"), QStringLiteral("1"));
     env.insert(QStringLiteral("MOONLIGHT_COMPUTER_NAME"), sanitizedName);
+    env.remove(QString::fromLatin1(StreamWindowLaunch::kTargetScreenXEnv));
+    env.remove(QString::fromLatin1(StreamWindowLaunch::kTargetScreenYEnv));
+
+    QWindow* sourceWindow = QGuiApplication::focusWindow();
+    if (sourceWindow == nullptr || !sourceWindow->isVisible()) {
+        sourceWindow = nullptr;
+        const QWindowList windows = QGuiApplication::topLevelWindows();
+        for (QWindow* w : windows) {
+            if (w != nullptr && w->isVisible()) {
+                sourceWindow = w;
+                break;
+            }
+        }
+    }
+    if (sourceWindow != nullptr && sourceWindow->screen() != nullptr) {
+        const QRect screenGeo = sourceWindow->screen()->geometry();
+        env.insert(QString::fromLatin1(StreamWindowLaunch::kTargetScreenXEnv), QString::number(screenGeo.x()));
+        env.insert(QString::fromLatin1(StreamWindowLaunch::kTargetScreenYEnv), QString::number(screenGeo.y()));
+    }
     process->setProcessEnvironment(env);
 
     ActiveStream entry;
@@ -519,6 +541,7 @@ bool StreamSessionManager::launchStream(const QString& computerUuid, const QStri
     if (auto it = m_Streams.find(trimmedUuid); it != m_Streams.end() && it->process) {
         const qint64 pid = it->process->processId();
         if (pid > 0) {
+            WindowActivation::prepareAndRaiseProcess(pid);
             const ProcessMetrics::Snapshot snap = ProcessMetrics::sampleProcess(pid, it->localState);
             if (snap.ramBytes >= 0) {
                 it->clientRamBytes = snap.ramBytes;

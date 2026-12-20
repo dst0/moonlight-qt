@@ -22,6 +22,7 @@
 #include <QTemporaryFile>
 #include <QRegularExpression>
 #include <QTimer>
+#include <QScreen>
 #include <QWindow>
 
 #include <mutex>
@@ -68,6 +69,7 @@
 #include "backend/computermanager.h"
 #include "backend/shortcutconflictscontroller.h"
 #include "backend/streamsessionmanager.h"
+#include "backend/streamwindowlaunch.h"
 #include "backend/systemproperties.h"
 #include "backend/updatemanager.h"
 #include "backend/windowactivation.h"
@@ -1336,8 +1338,41 @@ int main(int argc, char *argv[])
 
     if (hasGUI) {
         const bool isGuiLaunch = (commandLineParserResult == GlobalCommandLineParser::NormalStartRequested);
+        QPoint targetOrigin;
+        const bool hasTargetScreen = !isGuiLaunch &&
+                StreamWindowLaunch::parseTargetScreenOrigin(
+                    qgetenv(StreamWindowLaunch::kTargetScreenXEnv),
+                    qgetenv(StreamWindowLaunch::kTargetScreenYEnv),
+                    targetOrigin);
+        QScreen* matchedScreen = nullptr;
+        bool hasInitialWindowPos = false;
+        int initialWindowX = 0;
+        int initialWindowY = 0;
+        if (hasTargetScreen) {
+            const QList<QScreen*> screens = QGuiApplication::screens();
+            if (!screens.isEmpty()) {
+                QVector<QRect> qtDisplayBounds;
+                qtDisplayBounds.reserve(screens.size());
+                for (QScreen* screen : screens) {
+                    qtDisplayBounds.append(screen != nullptr ? screen->geometry() : QRect());
+                }
+                const int matchedIndex = StreamWindowLaunch::matchDisplayOrigin(targetOrigin, qtDisplayBounds, 0);
+                matchedScreen = screens.at(matchedIndex);
+                if (matchedScreen != nullptr) {
+                    const QRect avail = matchedScreen->availableGeometry();
+                    constexpr int kWinW = 640;
+                    constexpr int kWinH = 240;
+                    initialWindowX = avail.x() + qMax(0, (avail.width() - kWinW) / 2);
+                    initialWindowY = avail.y() + qMax(0, (avail.height() - kWinH) / 2);
+                    hasInitialWindowPos = true;
+                }
+            }
+        }
         engine.rootContext()->setContextProperty("initialView", initialView);
         engine.rootContext()->setContextProperty("isGuiLaunch", isGuiLaunch);
+        engine.rootContext()->setContextProperty("hasInitialWindowPos", hasInitialWindowPos);
+        engine.rootContext()->setContextProperty("initialWindowX", initialWindowX);
+        engine.rootContext()->setContextProperty("initialWindowY", initialWindowY);
         engine.rootContext()->setContextProperty("initialWindowTitle",
                                                  isGuiLaunch ? QString() : WindowActivation::formatPcWindowTitle(initialTargetPc));
 
@@ -1345,6 +1380,14 @@ int main(int argc, char *argv[])
         engine.load(QUrl(QStringLiteral("qrc:/gui/main.qml")));
         if (engine.rootObjects().isEmpty())
             return -1;
+
+        if (hasTargetScreen && matchedScreen != nullptr && !engine.rootObjects().isEmpty()) {
+            if (auto* quickWin = qobject_cast<QQuickWindow*>(engine.rootObjects().first())) {
+                if (quickWin->screen() != matchedScreen) {
+                    quickWin->setScreen(matchedScreen);
+                }
+            }
+        }
 
         // Startup smoke test hook (tests/smoke/macos-bundle-smoke.sh): only in portable mode,
         // where settings and the Keychain identity are isolated from the user's real ones.

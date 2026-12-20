@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMutex>
+#include <QPoint>
 #include <QSemaphore>
 #include <QSslCertificate>
 #include <QSslKey>
@@ -323,6 +324,8 @@ private:
     bool m_AudioMuted;
     Uint32 m_FullScreenFlag;
     QQuickWindow* m_QtWindow;
+    bool m_HasInitialDisplayOrigin = false;
+    QPoint m_InitialDisplayOrigin;
     bool m_UnexpectedTermination;
     SdlInputHandler* m_InputHandler;
     int m_MouseEmulationRefCount;

@@ -22,6 +22,7 @@
 #include <QJsonObject>
 #include <QCloseEvent>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QSignalSpy>
 #include <QSslEllipticCurve>
 #include <QSslServer>
@@ -1607,6 +1608,189 @@ private slots:
 #else
         QSKIP("POSIX SIGTERM-ignoring teardown timing test");
 #endif
+    }
+
+    void parsesTargetScreenOriginAndMatchesDisplayOrigin()
+    {
+        QPoint origin(42, 42);
+        QVERIFY(StreamWindowLaunch::parseTargetScreenOrigin("1710", "-333", origin));
+        QCOMPARE(origin, QPoint(1710, -333));
+        QVERIFY(StreamWindowLaunch::parseTargetScreenOrigin("0", "0", origin));
+        QCOMPARE(origin, QPoint(0, 0));
+        QVERIFY(StreamWindowLaunch::parseTargetScreenOrigin("-100000", "100000", origin));
+        QCOMPARE(origin, QPoint(-100000, 100000));
+        QVERIFY(StreamWindowLaunch::parseTargetScreenOrigin("+120", "-45", origin));
+        QCOMPARE(origin, QPoint(120, -45));
+
+        const QPoint sentinel(7, 8);
+        for (const QPair<QByteArray, QByteArray>& bad : {
+                 QPair<QByteArray, QByteArray>("", "0"),
+                 QPair<QByteArray, QByteArray>("0", ""),
+                 QPair<QByteArray, QByteArray>("", ""),
+                 QPair<QByteArray, QByteArray>(" 0", "0"),
+                 QPair<QByteArray, QByteArray>("0 ", "0"),
+                 QPair<QByteArray, QByteArray>("10px", "0"),
+                 QPair<QByteArray, QByteArray>("0", "1.5"),
+                 QPair<QByteArray, QByteArray>("-", "0"),
+                 QPair<QByteArray, QByteArray>("+", "0"),
+                 QPair<QByteArray, QByteArray>("0x10", "0"),
+                 QPair<QByteArray, QByteArray>("--10", "0"),
+                 QPair<QByteArray, QByteArray>("10 20", "0"),
+                 QPair<QByteArray, QByteArray>("100001", "0"),
+                 QPair<QByteArray, QByteArray>("0", "-100001"),
+                 QPair<QByteArray, QByteArray>("99999999999999999999", "0"),
+             }) {
+            origin = sentinel;
+            QVERIFY2(!StreamWindowLaunch::parseTargetScreenOrigin(bad.first, bad.second, origin),
+                     qPrintable(QStringLiteral("accepted (%1, %2)")
+                                    .arg(QString::fromLatin1(bad.first), QString::fromLatin1(bad.second))));
+            QCOMPARE(origin, sentinel);
+        }
+
+        const QVector<QRect> empty;
+        QCOMPARE(StreamWindowLaunch::matchDisplayOrigin(QPoint(1710, -333), empty, 0), 0);
+
+        const QVector<QRect> multi {
+            QRect(0, 0, 1710, 1112),
+            QRect(1710, -333, 2560, 1440),
+        };
+        QCOMPARE(StreamWindowLaunch::matchDisplayOrigin(QPoint(1710, -333), multi, 0), 1);
+        QCOMPARE(StreamWindowLaunch::matchDisplayOrigin(QPoint(0, 0), multi, 1), 0);
+        // Interior point containment match
+        QCOMPARE(StreamWindowLaunch::matchDisplayOrigin(QPoint(2500, 100), multi, 0), 1);
+        // Unknown/disconnected display falls back cleanly (and clamps fallbackIndex)
+        QCOMPARE(StreamWindowLaunch::matchDisplayOrigin(QPoint(9000, 9000), multi, 0), 0);
+        QCOMPARE(StreamWindowLaunch::matchDisplayOrigin(QPoint(9000, 9000), multi, 99), 1);
+        QCOMPARE(StreamWindowLaunch::matchDisplayOrigin(QPoint(9000, 9000), multi, -5), 0);
+
+        // Failed SDL_GetDisplayBounds entries stored as empty QRect must not match (0, 0)
+        const QVector<QRect> withGap {
+            QRect(),
+            QRect(0, 0, 1920, 1080),
+        };
+        QCOMPARE(StreamWindowLaunch::matchDisplayOrigin(QPoint(0, 0), withGap, 0), 1);
+    }
+
+    void propagatesTargetScreenOriginOnlyWhenWindowVisible()
+    {
+        struct EnvGuard
+        {
+            QByteArray oldX;
+            QByteArray oldY;
+            bool hadX = false;
+            bool hadY = false;
+
+            EnvGuard()
+            {
+                if (qEnvironmentVariableIsSet(StreamWindowLaunch::kTargetScreenXEnv)) {
+                    hadX = true;
+                    oldX = qgetenv(StreamWindowLaunch::kTargetScreenXEnv);
+                }
+                if (qEnvironmentVariableIsSet(StreamWindowLaunch::kTargetScreenYEnv)) {
+                    hadY = true;
+                    oldY = qgetenv(StreamWindowLaunch::kTargetScreenYEnv);
+                }
+            }
+
+            ~EnvGuard()
+            {
+                if (hadX) {
+                    qputenv(StreamWindowLaunch::kTargetScreenXEnv, oldX);
+                } else {
+                    qunsetenv(StreamWindowLaunch::kTargetScreenXEnv);
+                }
+                if (hadY) {
+                    qputenv(StreamWindowLaunch::kTargetScreenYEnv, oldY);
+                } else {
+                    qunsetenv(StreamWindowLaunch::kTargetScreenYEnv);
+                }
+            }
+        } envGuard;
+
+        // Seed stale parent env values to verify omission removes them when no visible QWindow exists.
+        qputenv(StreamWindowLaunch::kTargetScreenXEnv, "12345");
+        qputenv(StreamWindowLaunch::kTargetScreenYEnv, "-6789");
+
+        for (QWindow* existing : QGuiApplication::topLevelWindows()) {
+            QVERIFY(existing == nullptr || !existing->isVisible());
+        }
+
+        StreamSessionManager manager;
+        QTemporaryDir outDir;
+        QVERIFY(outDir.isValid());
+
+        const QString uuidNoWin = QStringLiteral("55555555-5555-5555-5555-555555555555");
+        const QString uuidWithWin = QStringLiteral("66666666-6666-6666-6666-666666666666");
+        const QString uuidHiddenWin = QStringLiteral("77777777-7777-7777-7777-777777777777");
+        const QString tokenNoWin = StreamWindowLaunch::childArguments(uuidNoWin, QStringLiteral("Desktop")).at(1);
+        const QString tokenWithWin = StreamWindowLaunch::childArguments(uuidWithWin, QStringLiteral("Desktop")).at(1);
+        const QString tokenHiddenWin = StreamWindowLaunch::childArguments(uuidHiddenWin, QStringLiteral("Desktop")).at(1);
+
+#ifdef Q_OS_WIN
+        const QString winScript = QStringLiteral(
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$f = New-Object System.Windows.Forms.Form; "
+            "$f.ShowInTaskbar = $false; "
+            "$f.WindowState = 'Minimized'; "
+            "$f.add_Shown({ "
+            "  $x = if (Test-Path Env:%1) { 'SET:' + $env:%1 } else { 'UNSET' }; "
+            "  $y = if (Test-Path Env:%2) { 'SET:' + $env:%2 } else { 'UNSET' }; "
+            "  [System.IO.File]::WriteAllText((Join-Path '%3' ($args[1] + '.env')), \"$x|$y\") "
+            "}); "
+            "[System.Windows.Forms.Application]::Run($f) #")
+            .arg(QString::fromLatin1(StreamWindowLaunch::kTargetScreenXEnv),
+                 QString::fromLatin1(StreamWindowLaunch::kTargetScreenYEnv),
+                 outDir.path());
+        manager.setExecutableOverrideForTest(QStringLiteral("powershell.exe"),
+                                             {QStringLiteral("-NoProfile"),
+                                              QStringLiteral("-NonInteractive"),
+                                              QStringLiteral("-WindowStyle"),
+                                              QStringLiteral("Hidden"),
+                                              QStringLiteral("-Command"),
+                                              winScript});
+#else
+        const QString unixScript = QStringLiteral(
+            "x=${%1+SET:$%1}; y=${%2+SET:$%2}; "
+            "printf '%s|%s' \"${x:-UNSET}\" \"${y:-UNSET}\" > \"$0/$2.env\"; "
+            "exec sleep 30")
+            .arg(QString::fromLatin1(StreamWindowLaunch::kTargetScreenXEnv),
+                 QString::fromLatin1(StreamWindowLaunch::kTargetScreenYEnv));
+        manager.setExecutableOverrideForTest(
+            QStringLiteral("/bin/sh"),
+            {QStringLiteral("-c"), unixScript, outDir.path()});
+#endif
+
+        auto readEnvFile = [&outDir](const QString& token) -> QString {
+            QFile f(outDir.path() + QStringLiteral("/") + token + QStringLiteral(".env"));
+            if (!f.open(QIODevice::ReadOnly)) {
+                return QString();
+            }
+            return QString::fromUtf8(f.readAll());
+        };
+
+        QVERIFY(manager.launchStream(uuidNoWin, QStringLiteral("NoWin"), QStringLiteral("Desktop")));
+        QTRY_COMPARE_WITH_TIMEOUT(readEnvFile(tokenNoWin), QStringLiteral("UNSET|UNSET"), 5000);
+
+        QWindow win;
+        win.setGeometry(0, 0, 160, 120);
+        win.show();
+        QCoreApplication::processEvents();
+        QTRY_VERIFY_WITH_TIMEOUT(win.isVisible() && win.screen() != nullptr, 5000);
+        const QRect screenGeo = win.screen()->geometry();
+        const QString expectedSet = QStringLiteral("SET:%1|SET:%2").arg(screenGeo.x()).arg(screenGeo.y());
+
+        QVERIFY(manager.launchStream(uuidWithWin, QStringLiteral("WithWin"), QStringLiteral("Desktop")));
+        QTRY_COMPARE_WITH_TIMEOUT(readEnvFile(tokenWithWin), expectedSet, 5000);
+
+        win.hide();
+        QCoreApplication::processEvents();
+        QTRY_VERIFY_WITH_TIMEOUT(!win.isVisible(), 5000);
+
+        QVERIFY(manager.launchStream(uuidHiddenWin, QStringLiteral("HiddenWin"), QStringLiteral("Desktop")));
+        QTRY_COMPARE_WITH_TIMEOUT(readEnvFile(tokenHiddenWin), QStringLiteral("UNSET|UNSET"), 5000);
+
+        manager.stopAllStreams();
+        QTRY_COMPARE_WITH_TIMEOUT(manager.activeStreamCount(), 0, 5000);
     }
 };
 
