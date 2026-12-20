@@ -31,6 +31,13 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 class State:
     def __init__(self):
         self.cond = threading.Condition()
+        self.epoch = 0
+        with self.cond:
+            self.reset()
+
+    # Caller holds self.cond (or called from __init__)
+    def reset(self):
+        self.epoch += 1
         self.feature_enabled = True
         self.stream_active = True
         self.version = 1
@@ -69,6 +76,7 @@ class State:
         self.faults = []
         self.log = []
         self.handshake_failures = 0
+        self.cond.notify_all()
 
     # Must hold self.cond
     def add_event(self, ev):
@@ -196,6 +204,7 @@ class Handler(BaseHTTPRequestHandler):
             "status": None,
         }
         with st.cond:
+            self.req_epoch = st.epoch
             st.log.append(self.log_entry)
             limits = dict(st.limits)
 
@@ -218,6 +227,10 @@ class Handler(BaseHTTPRequestHandler):
             stream_active = st.stream_active
         if delay_fault:
             time.sleep(delay_fault.get("ms", 100) / 1000.0)
+        with st.cond:
+            if st.epoch != self.req_epoch:
+                self.close_connection = True
+                return
         if fault:
             headers = {"Retry-After": fault["retry_after"]} if "retry_after" in fault else None
             return self.error(fault["status"], fault.get("error", "internal"), headers=headers)
@@ -287,8 +300,11 @@ class Handler(BaseHTTPRequestHandler):
     def file_clipboard(self, method, body):
         st = self.server.state
         with st.cond:
-            while method == "GET" and st.file_clip_block:
+            while method == "GET" and st.file_clip_block and st.epoch == self.req_epoch:
                 st.cond.wait(0.2)
+            if st.epoch != self.req_epoch:
+                self.close_connection = True
+                return
             read = "clipboard_read" in st.permissions and "file_download" in st.permissions
             write = "clipboard_write" in st.permissions and "file_upload" in st.permissions
             headers = {"X-SDS-Clipboard-Seq": st.file_clip_seq, "X-SDS-Clipboard-Epoch": st.file_clip_epoch}
@@ -494,6 +510,9 @@ class Handler(BaseHTTPRequestHandler):
             if spin:
                 return self.json_resp(200, {"events": [{"id": after + 1, "type": "future_feature"}], "last_id": 0})
             while True:
+                if st.epoch != self.req_epoch:
+                    self.close_connection = True
+                    return
                 evs = [e for e in st.events if e["id"] > after]
                 remaining = deadline - time.monotonic()
                 if evs or remaining <= 0:
@@ -715,6 +734,9 @@ class Server(ThreadingHTTPServer):
 def handle_command(state, cmd):
     c = cmd.get("cmd")
     with state.cond:
+        if c == "reset":
+            state.reset()
+            return {"ok": True}
         if c == "config":
             for key in ("permissions", "stream_active", "feature_enabled", "version", "file_clip_block", "features", "drop_delivered"):
                 if key in cmd:

@@ -113,6 +113,7 @@ class TestSdsClient : public QObject
 
 private slots:
     void initTestCase();
+    void cleanupTestCase();
     void init();
     void cleanup();
 
@@ -180,6 +181,8 @@ private:
     QTemporaryDir* m_Tmp = nullptr;
     QString m_Downloads;
     SdsTest::MockHost* m_Host = nullptr;
+    std::unique_ptr<SdsTest::MockHost> m_DefaultHost;
+    std::unique_ptr<SdsTest::MockHost> m_OverrideHost;
     EventCollector m_Events;
     std::unique_ptr<SdsClient> m_Sds;
 };
@@ -192,6 +195,16 @@ void TestSdsClient::initTestCase()
     QVERIFY(SdsTest::generateIdentity(m_CertDir.path(), QStringLiteral("client"), QStringLiteral("NVIDIA GameStream Client"), &m_Client));
     QVERIFY(SdsTest::generateIdentity(m_CertDir.path(), QStringLiteral("other-client"), QStringLiteral("NVIDIA GameStream Client"), &m_OtherClient));
     qInfo() << "TLS backend:" << QSslSocket::activeBackend() << QSslSocket::sslLibraryVersionString();
+    m_DefaultHost = std::make_unique<SdsTest::MockHost>();
+    QString error;
+    QVERIFY2(m_DefaultHost->start(m_ServerA, m_Client, &error), qPrintable(error));
+}
+
+void TestSdsClient::cleanupTestCase()
+{
+    m_Host = nullptr;
+    m_OverrideHost.reset();
+    m_DefaultHost.reset();
 }
 
 void TestSdsClient::init()
@@ -200,7 +213,13 @@ void TestSdsClient::init()
     m_Tmp = new QTemporaryDir();
     QVERIFY(m_Tmp->isValid());
     m_Downloads = m_Tmp->filePath(QStringLiteral("Downloads/Moonlight"));
-    QVERIFY(startMock(m_ServerA, m_Client));
+    m_OverrideHost.reset();
+    if (!m_DefaultHost || !m_DefaultHost->reset()) {
+        m_DefaultHost = std::make_unique<SdsTest::MockHost>();
+        QString error;
+        QVERIFY2(m_DefaultHost->start(m_ServerA, m_Client, &error), qPrintable(error));
+    }
+    m_Host = m_DefaultHost.get();
 }
 
 void TestSdsClient::cleanup()
@@ -209,7 +228,7 @@ void TestSdsClient::cleanup()
         m_Sds->stop();
         m_Sds.reset();
     }
-    delete m_Host;
+    m_OverrideHost.reset();
     m_Host = nullptr;
     delete m_Tmp;
     m_Tmp = nullptr;
@@ -217,13 +236,14 @@ void TestSdsClient::cleanup()
 
 bool TestSdsClient::startMock(const SdsTest::Identity& server, const SdsTest::Identity& trustedClient)
 {
-    delete m_Host;
-    m_Host = new SdsTest::MockHost();
+    m_OverrideHost = std::make_unique<SdsTest::MockHost>();
     QString error;
-    if (!m_Host->start(server, trustedClient, &error)) {
+    if (!m_OverrideHost->start(server, trustedClient, &error)) {
         qWarning() << error;
+        m_OverrideHost.reset();
         return false;
     }
+    m_Host = m_OverrideHost.get();
     return true;
 }
 
