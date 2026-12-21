@@ -158,6 +158,52 @@ public:
     using QObject::QObject;
 };
 
+class SdsTestStubComputerManager : public QObject
+{
+    Q_OBJECT
+public:
+    using QObject::QObject;
+signals:
+    void quitAppCompleted(QVariant error);
+};
+
+class SdsTestStubStreamSessionManager : public QObject
+{
+    Q_OBJECT
+public:
+    using QObject::QObject;
+    QStringList streamingUuids;
+    QStringList stoppedUuids;
+    QStringList launchedArgs;
+
+    void reset()
+    {
+        streamingUuids.clear();
+        stoppedUuids.clear();
+        launchedArgs.clear();
+    }
+
+    Q_INVOKABLE bool isComputerStreaming(const QString& uuid) const
+    {
+        return streamingUuids.contains(uuid);
+    }
+
+    Q_INVOKABLE bool stopStream(const QString& uuid, bool = false)
+    {
+        stoppedUuids.append(uuid);
+        return streamingUuids.contains(uuid);
+    }
+
+    Q_INVOKABLE bool launchStream(const QString& uuid, const QString& name, const QString& app)
+    {
+        launchedArgs.append(uuid + QLatin1Char('|') + name + QLatin1Char('|') + app);
+        return true;
+    }
+
+signals:
+    void activeStreamsChanged();
+};
+
 class SdsTestStubSingletonObject : public QObject
 {
     Q_OBJECT
@@ -199,13 +245,23 @@ signals:
 
 namespace {
 
+SdsTestStubComputerManager* testStubComputerManager()
+{
+    static SdsTestStubComputerManager instance;
+    return &instance;
+}
+
+SdsTestStubStreamSessionManager* testStubStreamSessionManager()
+{
+    static SdsTestStubStreamSessionManager instance;
+    return &instance;
+}
+
 void ensureQmlTestStubsRegistered()
 {
     static bool registered = false;
     static SdsTestStubGamepadNavigation nav;
     static SdsTestStubSystemProperties props;
-    static SdsTestStubSingletonObject computerMgr;
-    static SdsTestStubSingletonObject streamSessionMgr;
     static SdsTestStubSingletonObject updateMgr;
     static SdsTestStubShortcutConflictsController shortcutConflictsCtrl;
     if (!registered) {
@@ -221,8 +277,8 @@ void ensureQmlTestStubsRegistered()
         registerCppSingleton("SdlGamepadKeyNavigation", "SdlGamepadKeyNavigation", &nav);
         registerCppSingleton("SystemProperties", "SystemProperties", &props);
         registerCppSingleton("StreamingPreferences", "StreamingPreferences", StreamingPreferences::get());
-        registerCppSingleton("ComputerManager", "ComputerManager", &computerMgr);
-        registerCppSingleton("StreamSessionManager", "StreamSessionManager", &streamSessionMgr);
+        registerCppSingleton("ComputerManager", "ComputerManager", testStubComputerManager());
+        registerCppSingleton("StreamSessionManager", "StreamSessionManager", testStubStreamSessionManager());
         registerCppSingleton("UpdateManager", "UpdateManager", &updateMgr);
         registerCppSingleton("ShortcutConflictsController", "ShortcutConflictsController", &shortcutConflictsCtrl);
         qmlRegisterType<SdsTestStubComputerModel>("ComputerModel", 1, 0, "ComputerModel");
@@ -1059,6 +1115,92 @@ private slots:
         QVERIFY(pcHostResEnd > pcHostResStart);
         const QString pcHostResSection = pcQml.mid(pcHostResStart, pcHostResEnd - pcHostResStart);
         QVERIFY(!pcHostResSection.contains(QStringLiteral("buildModel(")));
+    }
+
+    void quitSegueStopsSeparateStreamBeforeHostCancel()
+    {
+        ensureQmlTestStubsRegistered();
+        auto* streamMgr = testStubStreamSessionManager();
+        streamMgr->reset();
+
+        const QString guiDir = sourceRoot() + QStringLiteral("/app/gui");
+        QFile appViewFile(guiDir + QStringLiteral("/AppView.qml"));
+        QVERIFY(appViewFile.open(QIODevice::ReadOnly));
+        const QString appViewQml = QString::fromUtf8(appViewFile.readAll());
+        QVERIFY(appViewQml.contains(QStringLiteral("\"stopSeparateWindowUuid\": useSeparateWindow() ? appModel.computerUuid() : \"\"")));
+
+        QQmlEngine engine;
+        engine.addImportPath(guiDir);
+        const QUrl quitSegueUrl = QUrl::fromLocalFile(guiDir + QStringLiteral("/QuitSegue.qml"));
+        const QByteArray harnessQml =
+            "import QtQuick 2.12\n"
+            "import QtQuick.Controls 2.12\n"
+            "Item {\n"
+            "    width: 640; height: 480\n"
+            "    property int quitCalls: 0\n"
+            "    property QtObject toolBar: QtObject { property bool visible: true }\n"
+            "    property alias stackView: sv\n"
+            "    StackView { id: sv; anchors.fill: parent; initialItem: Item {} }\n"
+            "    function pushQuit(url, uuid) {\n"
+            "        var comp = Qt.createComponent(url)\n"
+            "        if (comp.status !== Component.Ready) { console.warn(comp.errorString()); return false }\n"
+            "        var obj = comp.createObject(sv, {\n"
+            "            appName: 'Desktop',\n"
+            "            stopSeparateWindowUuid: uuid,\n"
+            "            quitRunningAppFn: function() { quitCalls += 1 }\n"
+            "        })\n"
+            "        sv.push(obj, StackView.Immediate)\n"
+            "        return true\n"
+            "    }\n"
+            "    function popQuit() { sv.pop(StackView.Immediate) }\n"
+            "}\n";
+
+        auto runCase = [&](const QString& uuid, bool initiallyStreaming, bool popBeforeExit, int expectedStops, int expectedImmediateQuits, int expectedFinalQuits) {
+            streamMgr->reset();
+            if (initiallyStreaming) {
+                streamMgr->streamingUuids.append(uuid);
+            }
+            auto root = createQml(engine, harnessQml);
+            QVERIFY(root);
+
+            QVariant pushed = false;
+            QVERIFY(QMetaObject::invokeMethod(root.get(), "pushQuit",
+                                              Q_RETURN_ARG(QVariant, pushed),
+                                              Q_ARG(QVariant, quitSegueUrl.toString()),
+                                              Q_ARG(QVariant, uuid)));
+            QVERIFY(pushed.toBool());
+            QCoreApplication::processEvents();
+
+            QCOMPARE(streamMgr->stoppedUuids.size(), expectedStops);
+            if (expectedStops > 0) {
+                QCOMPARE(streamMgr->stoppedUuids.first(), uuid);
+            }
+            QCOMPARE(root->property("quitCalls").toInt(), expectedImmediateQuits);
+
+            if (popBeforeExit) {
+                QVERIFY(QMetaObject::invokeMethod(root.get(), "popQuit"));
+                QCoreApplication::processEvents();
+            }
+
+            streamMgr->streamingUuids.clear();
+            emit streamMgr->activeStreamsChanged();
+            QCoreApplication::processEvents();
+            QCOMPARE(root->property("quitCalls").toInt(), expectedFinalQuits);
+
+            // Second signal must never double-dispatch host /cancel
+            emit streamMgr->activeStreamsChanged();
+            QCoreApplication::processEvents();
+            QCOMPARE(root->property("quitCalls").toInt(), expectedFinalQuits);
+        };
+
+        // Case 1: separate window is streaming -> stop local child first, then dispatch /cancel once on exit
+        runCase(QStringLiteral("uuid-pc2"), true, false, 1, 0, 1);
+        // Case 2: no separate window streaming -> dispatch /cancel immediately without calling stopStream
+        runCase(QStringLiteral("uuid-pc2"), false, false, 0, 1, 1);
+        // Case 3: popped/deactivated before stream exits -> never dispatch stale /cancel
+        runCase(QStringLiteral("uuid-pc2"), true, true, 1, 0, 0);
+
+        streamMgr->reset();
     }
 };
 

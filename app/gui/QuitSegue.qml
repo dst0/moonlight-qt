@@ -8,6 +8,9 @@ import StreamSessionManager 1.0
 Item {
     property string appName
     property var quitRunningAppFn
+    property string stopSeparateWindowUuid : ""
+    property bool quitDispatched : false
+    property bool segueActive : false
     property Session nextSession : null
     property string nextAppName : ""
     property bool nextLaunchSeparateWindow : false
@@ -15,6 +18,20 @@ Item {
     property string nextComputerName : ""
 
     property string stageText : qsTr("Quitting %1...").arg(appName)
+
+    function dispatchQuitIfReady()
+    {
+        if (!segueActive || quitDispatched) {
+            return
+        }
+        if (stopSeparateWindowUuid !== "" && StreamSessionManager.isComputerStreaming(stopSeparateWindowUuid)) {
+            return
+        }
+        quitDispatched = true
+        if (quitRunningAppFn) {
+            quitRunningAppFn()
+        }
+    }
 
     function quitAppCompleted(error)
     {
@@ -44,22 +61,30 @@ Item {
     StackView.onActivated: {
         // Hide the toolbar before we start loading
         toolBar.visible = false
+        segueActive = true
+        quitDispatched = false
 
-        // Connect the quit completion signal
+        // Connect the quit completion signal and wait for any local separate
+        // stream window to exit before sending /cancel to the host.
         ComputerManager.quitAppCompleted.connect(quitAppCompleted)
+        StreamSessionManager.activeStreamsChanged.connect(dispatchQuitIfReady)
 
-        // Start the quit operation if requested
-        if (quitRunningAppFn) {
-            quitRunningAppFn()
+        if (stopSeparateWindowUuid !== "" && StreamSessionManager.isComputerStreaming(stopSeparateWindowUuid)) {
+            StreamSessionManager.stopStream(stopSeparateWindowUuid)
         }
+
+        dispatchQuitIfReady()
     }
 
     StackView.onDeactivating: {
+        segueActive = false
+
         // Show the toolbar again
         toolBar.visible = true
 
-        // Disconnect the signal
+        // Disconnect signals
         ComputerManager.quitAppCompleted.disconnect(quitAppCompleted)
+        StreamSessionManager.activeStreamsChanged.disconnect(dispatchQuitIfReady)
     }
 
     Row {
