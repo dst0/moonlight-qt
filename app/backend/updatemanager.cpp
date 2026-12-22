@@ -1224,6 +1224,7 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
         const bool acceptVer = isSafeVersionToken(buildVer) &&
                                (!preserveAuthoritativeCommits || entry.value(QStringLiteral("currentVersion")).toString().isEmpty()) &&
                                !keepDeployed;
+        const bool commitChanged = acceptCommit && (existingCommit.isEmpty() || !commitsMatch(existingCommit, buildCommit));
         if (acceptCommit && !existingCommit.isEmpty() && !commitsMatch(existingCommit, buildCommit)) {
             entry.remove(QStringLiteral("commitRelation"));
         }
@@ -1263,7 +1264,7 @@ void UpdateManager::refreshKnownHostsFromComputerManager(bool preserveAuthoritat
                            rel == QLatin1String("diverged") ||
                            rel == QLatin1String("unknown")) {
                     entry.insert(QStringLiteral("updateAvailable"), false);
-                } else {
+                } else if (commitChanged) {
                     entry.remove(QStringLiteral("updateAvailable"));
                 }
             }
@@ -1703,6 +1704,7 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
         if (isSafeCommitHex(effectiveTgtCommit) && isSafeCommitHex(curCommit)) {
             const bool commitOk = commitsMatch(curCommit, effectiveTgtCommit);
             if (commitOk) {
+                item.insert(QStringLiteral("commitRelation"), QStringLiteral("equal"));
                 if (!tgtVer.isEmpty() && !curVer.isEmpty()) {
                     item.insert(QStringLiteral("updateAvailable"), !versionsMatch(curVer, tgtVer));
                 } else if (tgtVer.isEmpty()) {
@@ -1804,6 +1806,7 @@ bool UpdateManager::parseStatusReportJson(const QByteArray& jsonBytes)
         const bool protoOk = !isSafeCommitHex(tgtProto) || commitsMatch(curProto, tgtProto);
         const bool versionOk = tgtClientVer.isEmpty() || curClientVer.isEmpty() || versionsMatch(curClientVer, tgtClientVer);
         if (commitOk) {
+            clientMap.insert(QStringLiteral("commitRelation"), QStringLiteral("equal"));
             const bool protoUpdate = !protoOk && (clientProtoRelation.isEmpty()
                 ? (clientUaVal.isBool() && clientUaVal.toBool())
                 : (clientProtoRelation == QLatin1String("behind")));
