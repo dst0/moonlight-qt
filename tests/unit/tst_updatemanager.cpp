@@ -2550,6 +2550,192 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
         }
     }
+
+    void strictlyNewerCommitRelationControlsUpdateAvailable()
+    {
+        UpdateManager mgr;
+        mgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        mgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+
+        MockComputerManager cm;
+        QVariantMap aheadHost;
+        aheadHost.insert(QStringLiteral("uuid"), QStringLiteral("u-ahead"));
+        aheadHost.insert(QStringLiteral("name"), QStringLiteral("host-ahead"));
+        aheadHost.insert(QStringLiteral("hostIp"), QStringLiteral("192.168.10.21"));
+        aheadHost.insert(QStringLiteral("online"), true);
+        aheadHost.insert(QStringLiteral("paired"), true);
+        aheadHost.insert(QStringLiteral("hostOs"), QStringLiteral("linux"));
+        aheadHost.insert(QStringLiteral("currentCommit"), QStringLiteral("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        aheadHost.insert(QStringLiteral("currentVersion"), QStringLiteral("0.1.2"));
+        cm.hosts.append(aheadHost);
+        mgr.setComputerManager(&cm);
+
+        // Ahead, diverged, and unknown commits must never be forced to updateAvailable=true even if JSON claims true.
+        // Legacy JSON without commit_relation must trust update_available=false instead of forcing true on hash mismatch.
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "target_sunshine_version": "0.1.2",
+            "target_client_commit": "cccccccccccccccccccccccccccccccccccccccc",
+            "target_client_version": "6.3.2",
+            "hosts": [
+                {
+                    "uuid": "u-ahead",
+                    "name": "host-ahead",
+                    "host_ip": "192.168.10.21",
+                    "reachable": true,
+                    "service_active": true,
+                    "pq_tls_ok": true,
+                    "current_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "current_version": "0.1.2",
+                    "target_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "commit_relation": "ahead",
+                    "update_available": true
+                },
+                {
+                    "uuid": "u-diverged",
+                    "name": "host-diverged",
+                    "host_ip": "192.168.10.22",
+                    "reachable": true,
+                    "service_active": true,
+                    "pq_tls_ok": true,
+                    "current_commit": "dddddddddddddddddddddddddddddddddddddddd",
+                    "current_version": "0.1.2",
+                    "target_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "commit_relation": "diverged",
+                    "update_available": true
+                },
+                {
+                    "uuid": "u-unknown",
+                    "name": "host-unknown",
+                    "host_ip": "192.168.10.23",
+                    "reachable": true,
+                    "service_active": true,
+                    "pq_tls_ok": true,
+                    "current_commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "current_version": "0.1.2",
+                    "target_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "commit_relation": "unknown",
+                    "update_available": true
+                },
+                {
+                    "uuid": "u-legacy-false",
+                    "name": "host-legacy-false",
+                    "host_ip": "192.168.10.24",
+                    "reachable": true,
+                    "service_active": true,
+                    "pq_tls_ok": true,
+                    "current_commit": "ffffffffffffffffffffffffffffffffffffffff",
+                    "current_version": "0.1.2",
+                    "target_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "update_available": false
+                },
+                {
+                    "uuid": "u-behind",
+                    "name": "host-behind",
+                    "host_ip": "192.168.10.25",
+                    "reachable": true,
+                    "service_active": true,
+                    "pq_tls_ok": true,
+                    "current_commit": "1111111111111111111111111111111111111111",
+                    "current_version": "0.1.2",
+                    "target_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "commit_relation": "behind",
+                    "update_available": false
+                }
+            ],
+            "client": {
+                "installed_path": "/Applications/Moonlight Secure Desktop.app",
+                "current_commit": "2222222222222222222222222222222222222222",
+                "current_version": "6.3.2",
+                "target_commit": "cccccccccccccccccccccccccccccccccccccccc",
+                "target_version": "6.3.2",
+                "commit_relation": "ahead",
+                "update_available": true
+            }
+        })"));
+
+        auto findHost = [&mgr](const QString& uuid) -> QVariantMap {
+            for (const QVariant& v : mgr.hosts()) {
+                const QVariantMap m = v.toMap();
+                if (m.value(QStringLiteral("uuid")).toString() == uuid) {
+                    return m;
+                }
+            }
+            return {};
+        };
+
+        QCOMPARE(findHost(QStringLiteral("u-ahead")).value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(findHost(QStringLiteral("u-ahead")).value(QStringLiteral("commitRelation")).toString(), QStringLiteral("ahead"));
+        QCOMPARE(findHost(QStringLiteral("u-diverged")).value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(findHost(QStringLiteral("u-unknown")).value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(findHost(QStringLiteral("u-legacy-false")).value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(findHost(QStringLiteral("u-behind")).value(QStringLiteral("updateAvailable")).toBool(), true);
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("commitRelation")).toString(), QStringLiteral("ahead"));
+        QCOMPARE(mgr.outdatedHostCount(), 1);
+
+        // ComputerManager poll returning a different unclassified commit must clear updateAvailable instead of claiming true.
+        QVariantMap changedHost = aheadHost;
+        changedHost.insert(QStringLiteral("currentCommit"), QStringLiteral("3333333333333333333333333333333333333333"));
+        cm.hosts[0] = changedHost;
+        emit cm.computerStateChanged();
+        QCoreApplication::processEvents();
+        QVERIFY(!findHost(QStringLiteral("u-ahead")).contains(QStringLiteral("updateAvailable")));
+        QVERIFY(!findHost(QStringLiteral("u-ahead")).contains(QStringLiteral("commitRelation")));
+
+        // Client with equal commit and ahead protocol_commit_relation stays up to date.
+        QVERIFY(mgr.parseStatusReportJson(R"({
+            "target_client_commit": "cccccccccccccccccccccccccccccccccccccccc",
+            "target_client_version": "6.3.2",
+            "hosts": [],
+            "client": {
+                "installed_path": "/Applications/Moonlight Secure Desktop.app",
+                "current_commit": "cccccccccccccccccccccccccccccccccccccccc",
+                "current_version": "6.3.2",
+                "current_protocol_commit": "9999999999999999999999999999999999999999",
+                "target_commit": "cccccccccccccccccccccccccccccccccccccccc",
+                "target_version": "6.3.2",
+                "target_protocol_commit": "8888888888888888888888888888888888888888",
+                "commit_relation": "equal",
+                "protocol_commit_relation": "ahead",
+                "update_available": true
+            }
+        })"));
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("updateAvailable")).toBool(), false);
+        QCOMPARE(mgr.clientStatus().value(QStringLiteral("protocolCommitRelation")).toString(), QStringLiteral("ahead"));
+
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) != nullptr) {
+            const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
+            UpdateManager& qmlMgr = sharedQmlUpdateManager();
+            qmlMgr.clearLogs();
+            qmlMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+            qmlMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+            QVERIFY(qmlMgr.parseStatusReportJson(R"({
+                "target_sunshine_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "target_client_commit": "cccccccccccccccccccccccccccccccccccccccc",
+                "hosts": [
+                    {"uuid": "u-a", "name": "host-ahead", "host_ip": "192.168.10.21", "reachable": true, "pq_tls_ok": true, "current_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "target_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "commit_relation": "ahead", "update_available": false},
+                    {"uuid": "u-d", "name": "host-diverged", "host_ip": "192.168.10.22", "reachable": true, "pq_tls_ok": true, "current_commit": "dddddddddddddddddddddddddddddddddddddddd", "target_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "commit_relation": "diverged", "update_available": false}
+                ],
+                "client": {"installed_path": "/Applications/Moonlight Secure Desktop.app", "current_commit": "2222222222222222222222222222222222222222", "target_commit": "cccccccccccccccccccccccccccccccccccccccc", "commit_relation": "ahead", "update_available": false}
+            })"));
+            std::unique_ptr<QObject> win = createFleetDialogWindow(sharedQmlEngine(), guiDir);
+            QVERIFY(win != nullptr);
+            QObject* dlg = win->property("fleetDialog").value<QObject*>();
+            QVERIFY(dlg);
+            QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+            QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
+            QTRY_COMPARE_WITH_TIMEOUT(findQmlObjects(dlg, QStringLiteral("hostStatusLabel")).size(), 2, 2000);
+            const QList<QObject*> hostLabels = findQmlObjects(dlg, QStringLiteral("hostStatusLabel"));
+            QCOMPARE(hostLabels.at(0)->property("text").toString(), QStringLiteral("Ahead"));
+            QCOMPARE(hostLabels.at(1)->property("text").toString(), QStringLiteral("Diverged"));
+            QObject* clientLabel = dlg->findChild<QObject*>(QStringLiteral("clientStatusLabel"));
+            QVERIFY(clientLabel != nullptr);
+            QCOMPARE(clientLabel->property("text").toString(), QStringLiteral("Ahead"));
+            QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+            QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
+        }
+    }
 };
 
 int runUpdateManagerTests(int argc, char** argv)

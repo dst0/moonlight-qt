@@ -583,16 +583,26 @@ NavigableDialog {
                                                                                    modelData.currentCommit && modelData.currentCommit.length > 0)
                                     readonly property bool isOffline: hostCard.isOfflineHost
                                     readonly property bool hasHostError: !isOffline && !!(modelData.error && modelData.error.length > 0)
-                                    readonly property bool isUpToDate: !isOffline && modelData.updateAvailable === false && hasTargetAndCurrent && !hasHostError
+                                    readonly property string commitRelation: modelData.commitRelation || ""
+                                    readonly property bool isAhead: !isOffline && !hasHostError && modelData.updateAvailable === false && hasTargetAndCurrent && commitRelation === "ahead"
+                                    readonly property bool isDiverged: !isOffline && !hasHostError && modelData.updateAvailable === false && hasTargetAndCurrent && commitRelation === "diverged"
+                                    readonly property bool isUnknownRelation: !isOffline && !hasHostError && modelData.updateAvailable === false && hasTargetAndCurrent && commitRelation === "unknown"
+                                    readonly property bool isUpToDate: !isOffline && modelData.updateAvailable === false && hasTargetAndCurrent && !hasHostError && !isAhead && !isDiverged && !isUnknownRelation
                                     text: isOffline
                                           ? qsTr("Offline")
                                           : (hasHostError
                                              ? qsTr("Error")
                                              : (modelData.updateAvailable === true
                                                 ? qsTr("Update available")
-                                                : (isUpToDate
-                                                   ? qsTr("Up to date")
-                                                   : (UpdateManager.checking ? qsTr("Checking...") : qsTr("Unknown")))))
+                                                : (isAhead
+                                                   ? qsTr("Ahead")
+                                                   : (isDiverged
+                                                      ? qsTr("Diverged")
+                                                      : (isUnknownRelation
+                                                         ? qsTr("Unknown")
+                                                         : (isUpToDate
+                                                            ? qsTr("Up to date")
+                                                            : (UpdateManager.checking ? qsTr("Checking...") : qsTr("Unknown"))))))))
                                     textFormat: Text.PlainText
                                     font.pixelSize: 11
                                     font.bold: true
@@ -600,7 +610,7 @@ NavigableDialog {
                                            ? dialog.textMuted
                                            : (hasHostError
                                               ? dialog.dangerColor
-                                              : (isUpToDate
+                                              : ((isUpToDate || isAhead)
                                                  ? dialog.successColor
                                                  : (modelData.updateAvailable === true ? dialog.accentColor : dialog.textMuted)))
                                     horizontalAlignment: Text.AlignRight
@@ -943,22 +953,32 @@ NavigableDialog {
                                 readonly property bool hasTargetAndCurrent: !!(effectiveTargetCommit.length > 0 &&
                                                                                UpdateManager.clientStatus.currentCommit && UpdateManager.clientStatus.currentCommit.length > 0)
                                 readonly property bool hasClientError: !!(UpdateManager.clientStatus.error && UpdateManager.clientStatus.error.length > 0)
-                                readonly property bool isUpToDate: UpdateManager.clientStatus.updateAvailable === false && hasTargetAndCurrent && !hasClientError
+                                readonly property string commitRelation: UpdateManager.clientStatus.commitRelation || ""
+                                readonly property bool isAhead: !hasClientError && UpdateManager.clientStatus.updateAvailable === false && hasTargetAndCurrent && commitRelation === "ahead"
+                                readonly property bool isDiverged: !hasClientError && UpdateManager.clientStatus.updateAvailable === false && hasTargetAndCurrent && commitRelation === "diverged"
+                                readonly property bool isUnknownRelation: !hasClientError && UpdateManager.clientStatus.updateAvailable === false && hasTargetAndCurrent && commitRelation === "unknown"
+                                readonly property bool isUpToDate: UpdateManager.clientStatus.updateAvailable === false && hasTargetAndCurrent && !hasClientError && !isAhead && !isDiverged && !isUnknownRelation
                                 text: hasClientError
                                       ? qsTr("Error")
                                       : (UpdateManager.clientStatus.updateAvailable === true
                                          ? qsTr("Update available")
-                                         : (isUpToDate
-                                            ? qsTr("Up to date")
-                                            : (UpdateManager.checking
-                                               ? qsTr("Checking...")
-                                               : qsTr("Unknown"))))
+                                         : (isAhead
+                                            ? qsTr("Ahead")
+                                            : (isDiverged
+                                               ? qsTr("Diverged")
+                                               : (isUnknownRelation
+                                                  ? qsTr("Unknown")
+                                                  : (isUpToDate
+                                                     ? qsTr("Up to date")
+                                                     : (UpdateManager.checking
+                                                        ? qsTr("Checking...")
+                                                        : qsTr("Unknown")))))))
                                 textFormat: Text.PlainText
                                 font.pixelSize: 11
                                 font.bold: true
                                 color: hasClientError
                                        ? dialog.dangerColor
-                                       : (isUpToDate
+                                       : ((isUpToDate || isAhead)
                                           ? dialog.successColor
                                           : (UpdateManager.clientStatus.updateAvailable === true ? dialog.accentColor : dialog.textMuted))
                                 horizontalAlignment: Text.AlignRight
