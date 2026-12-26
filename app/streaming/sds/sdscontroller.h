@@ -37,6 +37,7 @@ public:
         bool files = false;            // user setting on and host advertises "files"
         bool fileClipboard = false;    // separate opt-in plus both settings and host feature
         bool focusContext = false;     // host advertises "focus_context" and auto shortcuts active
+        bool inputLocks = false;       // host advertises "input_locks" for lock-key sync
         bool xdndDrop = false;         // host supports coordinate-aware /sds/v1/drops
         QString unavailableReason;     // shown when the user drops a file but files == false
     };
@@ -49,6 +50,7 @@ public:
         std::function<bool()> windowFocused;                     // main thread; unset: always focused
         std::function<void(bool isTerminal)> onFocusContextChanged; // main thread
         std::function<void(const QString& hostOs)> onHostOsDetected; // main thread
+        std::function<Sds::KeyboardLocks()> readKeyboardLocks;       // main thread
     };
 
     static constexpr int kMessageMs = 4000;
@@ -72,6 +74,7 @@ public:
     bool requestFilePicker(quint64 nowMs);
     void sendFiles(const QStringList& paths, quint64 nowMs);
     void downloadOutboxNow(quint64 nowMs);
+    void notifyFocusGained(quint64 nowMs);
 
     // Sds::ClientListener, called on the client's worker thread
     void onSdsClientEvent(const Sds::ClientEvent& event) override;
@@ -93,6 +96,8 @@ private:
     bool clipboardReadable() const;
     bool windowFocused() const;
     bool lazyClipboardActive() const;
+    bool canSyncInputLocks() const;
+    void maybeSyncKeyboardLocks(quint64 nowMs, bool force = false);
     void onHostLazyOfferDemanded(const QString& offerId);
     void publishLocalLazyFilesIfAny(qint64 generation, quint64 nowMs);
 
@@ -108,6 +113,9 @@ private:
     bool m_Started = false;
     bool m_Ready = false;
     bool m_PushOnFocus = false;   // the start-up push waits for focus
+    bool m_SyncLocksOnFocus = false;
+    bool m_InputLocksSyncedOnce = false;
+    quint64 m_LastLockSyncMs = 0;
     bool m_Stopped = false;
     qint64 m_FileGeneration = -1;
     bool m_FileBaselineReady = false;

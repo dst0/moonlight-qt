@@ -41,7 +41,7 @@ class State:
         self.feature_enabled = True
         self.stream_active = True
         self.version = 1
-        self.features = ["clipboard", "files", "file_clipboard", "lazy_clipboard", "mic"]
+        self.features = ["clipboard", "files", "file_clipboard", "lazy_clipboard", "mic", "input_locks"]
         self.drop_delivered = "xdnd"
         self.permissions = ["clipboard_read", "clipboard_write", "file_upload", "file_download"]
         self.limits = {
@@ -67,6 +67,7 @@ class State:
         self.completed_drops = []
         self.drop_counter = 0
         self.client_puts = []
+        self.input_locks_puts = []
         self.uploads = {}
         self.completed = []
         self.completed_names = set()
@@ -248,6 +249,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.events()
             if parts == ["clipboard"] and method == "PUT":
                 return self.clipboard_put(body)
+            if parts == ["input", "locks"] and method == "PUT":
+                return self.input_locks_put(body)
             if parts == ["clipboard"] and method == "GET":
                 return self.clipboard_get()
             if parts == ["file-clipboard"] and method in ("GET", "PUT"):
@@ -328,6 +331,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json_resp(200, payload, headers=headers)
                 return self.send(204, headers=headers)
             return self.json_resp(200, st.file_clip, headers=headers)
+
+    def input_locks_put(self, body):
+        payload = json.loads(body.decode("utf-8"))
+        if not isinstance(payload, dict) or not payload:
+            return self.error(400, "bad_request")
+        for k, v in payload.items():
+            if k not in ("num_lock", "caps_lock") or not isinstance(v, bool):
+                return self.error(400, "bad_request")
+        st = self.server.state
+        with st.cond:
+            st.input_locks_puts.append(payload)
+        self.json_resp(200, {"ok": True, "applied": True})
 
     def capabilities(self):
         st = self.server.state
@@ -835,6 +850,7 @@ def handle_command(state, cmd):
             return {
                 "ok": True,
                 "client_puts": list(state.client_puts),
+                "input_locks_puts": list(state.input_locks_puts),
                 "completed": list(state.completed),
                 "uploads": {k: len(v["data"]) for k, v in state.uploads.items()},
                 "clip_seq": state.clip_seq,

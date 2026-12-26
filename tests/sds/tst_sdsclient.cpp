@@ -164,6 +164,7 @@ private slots:
     void sendBatchCompleteStaleIdDoesNotDestroyActiveBatch();
     void sendBatchNextChunkRejectsInvalid200Offset();
     void tileRefinementLongPollOverPinnedMtls();
+    void inputLocksSyncAndSilent404();
 
 private:
     bool startMock(const SdsTest::Identity& server, const SdsTest::Identity& trustedClient);
@@ -2116,6 +2117,45 @@ void TestSdsClient::tileRefinementLongPollOverPinnedMtls()
     QCOMPARE(badInbox->queuedTileCount(), std::size_t(0));
     QCOMPARE(badInbox->peakBitrateMbps(), 0.0);
     QCOMPARE(badHttpRequests, 0);
+}
+
+void TestSdsClient::inputLocksSyncAndSilent404()
+{
+    startClient();
+    QVERIFY(waitReady());
+
+    KeyboardLocks locks;
+    locks.hasNumLock = true;
+    locks.numLock = true;
+    locks.hasCapsLock = true;
+    locks.capsLock = false;
+    m_Sds->syncKeyboardLocks(locks);
+
+    QVERIFY(QTest::qWaitFor([this]() {
+        return m_Host->state().value(QStringLiteral("input_locks_puts")).toArray().size() == 1;
+    }, 5000));
+    const QJsonObject put = m_Host->state().value(QStringLiteral("input_locks_puts")).toArray()[0].toObject();
+    QCOMPARE(put.value(QStringLiteral("num_lock")).toBool(), true);
+    QCOMPARE(put.value(QStringLiteral("caps_lock")).toBool(), false);
+    QCOMPARE(put.size(), 2);
+
+    // 404 from an older host must not stop the client or emit user-facing errors.
+    m_Host->fault(obj({ { QStringLiteral("kind"), QStringLiteral("status") },
+                        { QStringLiteral("method"), QStringLiteral("PUT") },
+                        { QStringLiteral("path_prefix"), QStringLiteral("/sds/v1/input/locks") },
+                        { QStringLiteral("status"), 404 } }));
+    const int eventsBefore = m_Events.events().size();
+    locks.capsLock = true;
+    m_Sds->syncKeyboardLocks(locks);
+    QVERIFY(QTest::qWaitFor([this]() {
+        return requests(QStringLiteral("PUT"), QStringLiteral("/sds/v1/input/locks")).size() == 2;
+    }, 5000));
+    QTest::qWait(100);
+    const auto allEvents = m_Events.events();
+    for (int i = eventsBefore; i < allEvents.size(); ++i) {
+        QVERIFY(allEvents[i].type != ClientEvent::Stopped);
+        QVERIFY(allEvents[i].type != ClientEvent::Notice);
+    }
 }
 
 int runSdsClientTests(int argc, char** argv)

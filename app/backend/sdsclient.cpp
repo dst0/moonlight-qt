@@ -292,6 +292,33 @@ public:
         m_Nam = nullptr;
     }
 
+    void doSyncKeyboardLocks(const KeyboardLocks& locks)
+    {
+        if (locks.empty() || !canRun() || !m_HaveCaps || !m_Caps.hasFeature("input_locks")) {
+            return;
+        }
+        if (QNetworkReply* prev = m_InputLocksReply.data()) {
+            m_InputLocksReply.clear();
+            prev->abort();
+        }
+        QJsonObject obj;
+        if (locks.hasNumLock) {
+            obj.insert(QStringLiteral("num_lock"), locks.numLock);
+        }
+        if (locks.hasCapsLock) {
+            obj.insert(QStringLiteral("caps_lock"), locks.capsLock);
+        }
+        const QByteArray body = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+        m_InputLocksReply = send("PUT", QStringLiteral("/sds/v1/input/locks"), QUrlQuery(), body,
+                                 QByteArrayLiteral("application/json"), {}, 5000, kMaxJsonResponse,
+                                 [this](const HttpResult& r) {
+            if (r.pinFailure) {
+                pinFailure();
+            }
+            // Silently ignore 404/403/5xx/abort from older hosts or disabled keyboards.
+        });
+    }
+
     void doSendClipboard(ClipboardItem item)
     {
         if (!canRun() || !m_HaveCaps || !m_Cfg.clipboardEnabled || !m_Caps.has(kPermClipboardWrite)) {
@@ -997,6 +1024,7 @@ private:
         }
         m_Replies.clear();
         m_PollReply = nullptr;
+        m_InputLocksReply.clear();
     }
 
     // ---- capabilities and events --------------------------------------------------------
@@ -2393,6 +2421,7 @@ private:
     int m_PollFailures = 0;
     int m_FastPolls = 0;
     QNetworkReply* m_PollReply = nullptr;
+    QPointer<QNetworkReply> m_InputLocksReply;
     QElapsedTimer m_PollTimer;
 
     QList<ClipPut> m_ClipQueue;
@@ -3324,6 +3353,12 @@ void SdsClient::sendDroppedFiles(double nx, double ny, const QStringList& paths)
 {
     SdsWorker* w = m_Worker;
     post([w, nx, ny, paths]() { w->doSendDroppedFiles(nx, ny, paths); });
+}
+
+void SdsClient::syncKeyboardLocks(const KeyboardLocks& locks)
+{
+    SdsWorker* w = m_Worker;
+    post([w, locks]() { w->doSyncKeyboardLocks(locks); });
 }
 
 class SdsTileRefinementWorker : public QObject

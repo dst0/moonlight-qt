@@ -56,6 +56,7 @@ public:
     bool requestFilePicker();
     void sendFiles(const QStringList& paths);
     void downloadOutboxNow();
+    void notifyFocusGained();
 
 private:
     SdsSession(Overlay::OverlayManager& overlay, std::function<bool()> otherOverlayActive);

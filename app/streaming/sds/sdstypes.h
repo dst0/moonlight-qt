@@ -74,6 +74,21 @@ struct Capabilities
     {
         return hasFeature("focus_context");
     }
+
+    bool hasInputLocks() const
+    {
+        return hasFeature("input_locks");
+    }
+};
+
+struct KeyboardLocks
+{
+    bool hasNumLock = false;
+    bool numLock = false;
+    bool hasCapsLock = false;
+    bool capsLock = false;
+
+    bool empty() const { return !hasNumLock && !hasCapsLock; }
 };
 
 struct ClipboardEntryMeta
@@ -198,6 +213,7 @@ public:
                                          const QString& /*stageDir*/,
                                          std::shared_ptr<LazyTransferResult> /*result*/) {}
     virtual void sendDroppedFiles(double /*nx*/, double /*ny*/, const QStringList& /*paths*/) {}
+    virtual void syncKeyboardLocks(const KeyboardLocks& locks) { Q_UNUSED(locks); }
 };
 
 // Platform clipboard access (NSPasteboard on macOS). Main thread only.

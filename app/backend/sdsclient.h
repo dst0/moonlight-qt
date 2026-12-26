@@ -68,6 +68,7 @@ public:
                                  const QString& stageDir,
                                  std::shared_ptr<Sds::LazyTransferResult> result) override;
     void sendDroppedFiles(double nx, double ny, const QStringList& paths) override;
+    void syncKeyboardLocks(const Sds::KeyboardLocks& locks) override;
 
 private:
     template <typename F> void post(F&& f);
