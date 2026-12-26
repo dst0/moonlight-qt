@@ -12,6 +12,10 @@
 #include <QCryptographicHash>
 #include <QStandardPaths>
 
+#ifdef Q_OS_DARWIN
+#include <CoreGraphics/CGEventSource.h>
+#endif
+
 namespace {
 
 constexpr Uint32 kTickMs = 300;
@@ -31,6 +35,27 @@ void pushUserEvent(int code)
     event.type = SDL_USEREVENT;
     event.user.code = code;
     SDL_PushEvent(&event);
+}
+
+Sds::KeyboardLocks readLocalKeyboardLocks()
+{
+    Sds::KeyboardLocks locks;
+#ifdef Q_OS_DARWIN
+    // macOS has no OS-level Num Lock state or LED; keep remote numpads in numeric mode
+    // and mirror the live HID Caps Lock modifier state.
+    locks.hasNumLock = true;
+    locks.numLock = true;
+    const CGEventFlags flags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+    locks.hasCapsLock = true;
+    locks.capsLock = (flags & kCGEventFlagMaskAlphaShift) != 0;
+#else
+    const SDL_Keymod mods = SDL_GetModState();
+    locks.hasNumLock = true;
+    locks.numLock = (mods & KMOD_NUM) != 0;
+    locks.hasCapsLock = true;
+    locks.capsLock = (mods & KMOD_CAPS) != 0;
+#endif
+    return locks;
 }
 
 } // namespace
@@ -57,10 +82,11 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
 
     const auto hostFingerprint = QString::fromLatin1(cfg.serverCert.digest(QCryptographicHash::Sha256).toHex());
     const bool hostFocusContext = sdsVersion >= 1 && sdsFeatures.contains(QStringLiteral("focus_context"));
+    const bool hostInputLocks = sdsVersion >= 1 && sdsFeatures.contains(QStringLiteral("input_locks"));
     const bool wantFocusContext = hostFocusContext &&
             prefs->effectiveShortcutTranslationMode(hostFingerprint) == StreamingPreferences::STM_AUTO;
 
-    if (!prefs->clipboardSync && !prefs->fileTransfer && !wantFocusContext) {
+    if (!prefs->clipboardSync && !prefs->fileTransfer && !wantFocusContext && !hostInputLocks) {
         return nullptr;
     }
 
@@ -71,6 +97,7 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
     options.clipboard = prefs->clipboardSync && hostClipboard;
     options.files = prefs->fileTransfer && hostFiles;
     options.focusContext = wantFocusContext;
+    options.inputLocks = hostInputLocks;
     options.fileClipboard = options.clipboard && options.files && prefs->fileClipboard &&
             Sds::platformClipboardSupportsNativeFileClipboard() &&
             prefs->fileClipboardHosts.contains(hostFingerprint) &&
@@ -89,6 +116,7 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
         options.files = false;
         options.fileClipboard = false;
         options.focusContext = false;
+        options.inputLocks = false;
         options.unavailableReason = QStringLiteral("File transfer needs a paired host");
     }
 
@@ -103,13 +131,14 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
     hooks.windowFocused = windowFocused ? std::move(windowFocused) : []() { return false; };
     hooks.onFocusContextChanged = std::move(onFocusContextChanged);
     hooks.onHostOsDetected = std::move(onHostOsDetected);
+    hooks.readKeyboardLocks = []() { return readLocalKeyboardLocks(); };
 
     session->m_Controller = std::make_unique<SdsController>(
                 options,
                 options.clipboard ? Sds::createPlatformClipboard() : std::unique_ptr<Sds::IClipboardBackend>(),
                 hooks);
 
-    if (options.clipboard || options.files || options.focusContext) {
+    if (options.clipboard || options.files || options.focusContext || options.inputLocks) {
         QSslConfiguration identity = IdentityManager::get()->getSslConfig();
         cfg.clientCert = identity.localCertificate();
         cfg.clientKey = identity.privateKey();
@@ -123,10 +152,11 @@ std::unique_ptr<SdsSession> SdsSession::create(NvComputer* computer,
 
         session->m_Controller->attachClient(std::make_unique<SdsClient>(cfg, session->m_Controller.get()));
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                    "SDS: clipboard %s, file transfer %s, focus_context %s",
+                    "SDS: clipboard %s, file transfer %s, focus_context %s, input_locks %s",
                     options.clipboard ? "on" : "off",
                     options.files ? "on" : "off",
-                    options.focusContext ? "on" : "off");
+                    options.focusContext ? "on" : "off",
+                    options.inputLocks ? "on" : "off");
     }
 
     session->m_Controller->start(nowMs());
@@ -197,6 +227,13 @@ void SdsSession::handleDropFiles(double nx, double ny, const QStringList& paths)
 void SdsSession::downloadOutboxNow()
 {
     m_Controller->downloadOutboxNow(nowMs());
+}
+
+void SdsSession::notifyFocusGained()
+{
+    if (m_Controller != nullptr) {
+        m_Controller->notifyFocusGained(nowMs());
+    }
 }
 
 bool SdsSession::requestFilePicker()

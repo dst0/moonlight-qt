@@ -60,7 +60,7 @@ void SdsController::start(quint64 nowMs)
         m_FileGeneration = m_Clipboard->changeCount();
     }
 
-    if (m_Client && (m_Options.clipboard || m_Options.files || m_Options.focusContext)) {
+    if (m_Client && (m_Options.clipboard || m_Options.files || m_Options.focusContext || m_Options.inputLocks)) {
         m_Client->start();
     }
     else {
@@ -181,6 +181,11 @@ void SdsController::tick(quint64 nowMs)
         }
     }
 
+    if (focused && m_SyncLocksOnFocus && canSyncInputLocks()) {
+        m_SyncLocksOnFocus = false;
+        maybeSyncKeyboardLocks(nowMs);
+    }
+
     if (focused && m_Ready && !m_Stopped && clipboardWritable()) {
         if (m_PushOnFocus) {
             // The start-up push that waited for focus
@@ -219,6 +224,41 @@ bool SdsController::lazyClipboardActive() const
 {
     return m_Ready && !m_Stopped && m_Options.fileClipboard && m_Options.files &&
            m_Clipboard && m_Clipboard->isAvailable() && m_Caps.hasFeature("lazy_clipboard");
+}
+
+bool SdsController::canSyncInputLocks() const
+{
+    return m_Ready && !m_Stopped && m_Client && m_Options.inputLocks &&
+           m_Caps.hasInputLocks() && static_cast<bool>(m_Hooks.readKeyboardLocks);
+}
+
+void SdsController::maybeSyncKeyboardLocks(quint64 nowMs, bool force)
+{
+    if (!canSyncInputLocks()) {
+        return;
+    }
+    if (!force && m_InputLocksSyncedOnce && (nowMs - m_LastLockSyncMs) < 50) {
+        return;
+    }
+    const KeyboardLocks locks = m_Hooks.readKeyboardLocks();
+    if (locks.empty()) {
+        return;
+    }
+    m_InputLocksSyncedOnce = true;
+    m_LastLockSyncMs = nowMs;
+    m_Client->syncKeyboardLocks(locks);
+}
+
+void SdsController::notifyFocusGained(quint64 nowMs)
+{
+    if (!canSyncInputLocks()) {
+        if (m_Options.inputLocks && !m_Stopped) {
+            m_SyncLocksOnFocus = true;
+        }
+        return;
+    }
+    m_SyncLocksOnFocus = false;
+    maybeSyncKeyboardLocks(nowMs);
 }
 
 void SdsController::publishLocalLazyFilesIfAny(qint64 generation, quint64 nowMs)
@@ -423,6 +463,15 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
                 m_PushOnFocus = true;
             }
         }
+        if (canSyncInputLocks()) {
+            if (windowFocused()) {
+                m_SyncLocksOnFocus = false;
+                maybeSyncKeyboardLocks(nowMs, true);
+            }
+            else {
+                m_SyncLocksOnFocus = true;
+            }
+        }
         break;
 
     case ClientEvent::CapabilitiesChanged:
@@ -453,6 +502,15 @@ void SdsController::handleEvent(const ClientEvent& ev, quint64 nowMs)
             }
             m_Clipboard->retireFiles();
             m_FileGeneration = m_Clipboard->changeCount();
+        }
+        if (canSyncInputLocks()) {
+            if (windowFocused()) {
+                m_SyncLocksOnFocus = false;
+                maybeSyncKeyboardLocks(nowMs, true);
+            }
+            else {
+                m_SyncLocksOnFocus = true;
+            }
         }
         break;
 

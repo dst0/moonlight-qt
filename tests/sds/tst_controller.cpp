@@ -138,6 +138,10 @@ public:
     {
         droppedBatches.append({nx, ny, paths});
     }
+    void syncKeyboardLocks(const KeyboardLocks& locks) override
+    {
+        lockSyncs.append(locks);
+    }
 
     struct DropBatch { double nx; double ny; QStringList paths; };
 
@@ -153,6 +157,7 @@ public:
     QList<LazyClipboardOffer> fulfilledOffers;
     QList<QPair<LazyClipboardOffer, QString>> fetchedOffers;
     QList<DropBatch> droppedBatches;
+    QList<KeyboardLocks> lockSyncs;
 };
 
 Capabilities caps(std::initializer_list<const char*> perms)
@@ -219,6 +224,7 @@ private slots:
     void lazyOffersFollowFocus();
     void nativeFileClipboardFollowsFocus();
     void focusContextRunsWithoutClipboardOrFilesAndResetsOnStop();
+    void inputLocksSyncOnReadyFocusGainAndCapabilityGate();
 
 private:
     void make(bool clipboard = true, bool files = true, const QString& reason = QString(), bool nativeFiles = false);
@@ -1051,6 +1057,81 @@ void TestController::focusContextRunsWithoutClipboardOrFilesAndResetsOnStop()
     ctl->processPendingEvents(700);
     QVERIFY(!lastTerminal);
     QCOMPARE(contextCalls, 2);
+}
+
+void TestController::inputLocksSyncOnReadyFocusGainAndCapabilityGate()
+{
+    KeyboardLocks current;
+    current.hasNumLock = true;
+    current.numLock = true;
+    current.hasCapsLock = true;
+    current.capsLock = false;
+
+    auto makeLockCtl = [&](bool focusedStart) {
+        m_Focused = focusedStart;
+        SdsController::Options o;
+        o.clipboard = false;
+        o.files = false;
+        o.inputLocks = true;
+        SdsController::Hooks h;
+        h.wake = [this]() { m_Wakes++; };
+        h.windowFocused = [this]() { return m_Focused; };
+        h.readKeyboardLocks = [&]() { return current; };
+        auto ctl = std::make_unique<SdsController>(o, nullptr, h);
+        auto client = std::make_unique<FakeClient>();
+        FakeClient* fake = client.get();
+        ctl->attachClient(std::move(client));
+        ctl->start(0);
+        return std::pair<std::unique_ptr<SdsController>, FakeClient*>(std::move(ctl), fake);
+    };
+
+    // 1. Host without input_locks feature never receives lock sync.
+    {
+        auto [ctl, fake] = makeLockCtl(true);
+        ctl->onSdsClientEvent(ready(caps({}), false));
+        ctl->processPendingEvents(100);
+        ctl->notifyFocusGained(500);
+        QVERIFY(fake->lockSyncs.isEmpty());
+    }
+
+    // 2. Focused at Ready syncs immediately; focus gain re-syncs updated Caps Lock.
+    {
+        auto [ctl, fake] = makeLockCtl(true);
+        Capabilities c = caps({});
+        c.features.insert(QStringLiteral("input_locks"));
+        ctl->onSdsClientEvent(ready(c, false));
+        ctl->processPendingEvents(100);
+        QCOMPARE(fake->lockSyncs.size(), 1);
+        QVERIFY(fake->lockSyncs[0].hasNumLock && fake->lockSyncs[0].numLock);
+        QVERIFY(fake->lockSyncs[0].hasCapsLock && !fake->lockSyncs[0].capsLock);
+
+        // Immediate focus-gain burst within debounce window is skipped.
+        ctl->notifyFocusGained(120);
+        QCOMPARE(fake->lockSyncs.size(), 1);
+
+        // Later focus gain re-syncs changed lock state.
+        current.capsLock = true;
+        ctl->notifyFocusGained(500);
+        QCOMPARE(fake->lockSyncs.size(), 2);
+        QVERIFY(fake->lockSyncs[1].hasCapsLock && fake->lockSyncs[1].capsLock);
+    }
+
+    // 3. Unfocused at Ready defers until focus gain / focused tick.
+    {
+        current.capsLock = false;
+        auto [ctl, fake] = makeLockCtl(false);
+        Capabilities c = caps({});
+        c.features.insert(QStringLiteral("input_locks"));
+        ctl->onSdsClientEvent(ready(c, false));
+        ctl->processPendingEvents(100);
+        QVERIFY(fake->lockSyncs.isEmpty());
+
+        m_Focused = true;
+        ctl->tick(300);
+        QCOMPARE(fake->lockSyncs.size(), 1);
+        QVERIFY(fake->lockSyncs[0].hasNumLock && fake->lockSyncs[0].numLock);
+        QVERIFY(fake->lockSyncs[0].hasCapsLock && !fake->lockSyncs[0].capsLock);
+    }
 }
 
 int runControllerTests(int argc, char** argv)
