@@ -252,7 +252,7 @@ private slots:
             "<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>"
             "<sdsVersion>1</sdsVersion>"
             "<sdsHostOs>linux</sdsHostOs>"
-            "<sdsFeatures>clipboard,files,file_clipboard,focus_context,lazy_clipboard,xdnd_drop,host_encoder,host_capture_adapter,host_resolution,host_display_backend,adaptive_tile_refinement</sdsFeatures>"
+            "<sdsFeatures>clipboard,files,file_clipboard,focus_context,input_locks,lazy_clipboard,xdnd_drop,host_encoder,host_capture_adapter,host_resolution,host_display_backend,adaptive_tile_refinement</sdsFeatures>"
             "<sdsEncoders>vaapi,vulkan,software</sdsEncoders>"
             "<sdsDisplayBackends>wayland,x11</sdsDisplayBackends>"
             "<sdsDefaultDisplayBackend>wayland</sdsDefaultDisplayBackend>"
@@ -269,6 +269,7 @@ private slots:
         QCOMPARE(pc.sdsHostOs, QStringLiteral("linux"));
         QCOMPARE(pc.resolvedHostOs(), QStringLiteral("linux"));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("focus_context")));
+        QVERIFY(pc.hasSdsFeature(QStringLiteral("input_locks")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("host_encoder")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("host_capture_adapter")));
         QVERIFY(pc.hasSdsFeature(QStringLiteral("host_resolution")));

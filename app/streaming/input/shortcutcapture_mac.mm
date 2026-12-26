@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -283,6 +284,29 @@ struct TapSharedState
     }
 };
 
+static void releaseSwallowedKeys(TapSharedState* st)
+{
+    const uint32_t nowMs = static_cast<uint32_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL);
+    for (int word = 0; word < 4; ++word) {
+        uint64_t bits = st->swallowedMask[word];
+        if (bits == 0) {
+            continue;
+        }
+        st->swallowedMask[word] = 0;
+        while (bits != 0) {
+            const int bit = __builtin_ctzll(bits);
+            bits &= (bits - 1);
+            TapQueuedKey k;
+            k.macKeyCode = static_cast<uint16_t>((word << 6) + bit);
+            k.carbonMods = 0;
+            k.pressed = false;
+            k.repeat = false;
+            k.timestampMs = nowMs;
+            st->pushKey(k);
+        }
+    }
+}
+
 static CGEventRef shortcutEventTapCallback(CGEventTapProxy /*proxy*/,
                                            CGEventType type,
                                            CGEventRef event,
@@ -296,8 +320,13 @@ static CGEventRef shortcutEventTapCallback(CGEventTapProxy /*proxy*/,
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         if (!st->active.load(std::memory_order_acquire) ||
             st->permanentlyDisabled.load(std::memory_order_acquire)) {
+            st->swallowedMask[0] = 0;
+            st->swallowedMask[1] = 0;
+            st->swallowedMask[2] = 0;
+            st->swallowedMask[3] = 0;
             return event;
         }
+        releaseSwallowedKeys(st);
         const quint64 nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         const quint64 oldest = st->timeoutTimestampsNs[st->timeoutIdx];
         st->timeoutTimestampsNs[st->timeoutIdx] = nowNs;
@@ -318,6 +347,12 @@ static CGEventRef shortcutEventTapCallback(CGEventTapProxy /*proxy*/,
     }
 
     if (!st->active.load(std::memory_order_acquire)) {
+        if (st->swallowedMask[0] | st->swallowedMask[1] | st->swallowedMask[2] | st->swallowedMask[3]) {
+            st->swallowedMask[0] = 0;
+            st->swallowedMask[1] = 0;
+            st->swallowedMask[2] = 0;
+            st->swallowedMask[3] = 0;
+        }
         return event;
     }
 
@@ -396,6 +431,8 @@ static CGEventRef shortcutEventTapCallback(CGEventTapProxy /*proxy*/,
 
 static void* tapThreadEntry(void* arg)
 {
+    pthread_setname_np("SdsShortcutTap");
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     TapSharedState* st = static_cast<TapSharedState*>(arg);
     if (!st) {
         return nullptr;
@@ -448,6 +485,8 @@ static void* tapThreadEntry(void* arg)
 
 static void* wakeThreadEntry(void* arg)
 {
+    pthread_setname_np("SdsShortcutWake");
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     TapSharedState* st = static_cast<TapSharedState*>(arg);
     if (!st || st->wakePipeFds[0] < 0) {
         return nullptr;
@@ -518,11 +557,20 @@ public:
             return;
         }
         m_TapState->stopRequested.store(false, std::memory_order_release);
-        if (::pthread_create(&m_WakeThread, nullptr, wakeThreadEntry, m_TapState) == 0) {
+        pthread_attr_t attr;
+        const bool hasAttr = (::pthread_attr_init(&attr) == 0);
+        if (hasAttr) {
+            ::pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+        const pthread_attr_t* attrPtr = hasAttr ? &attr : nullptr;
+        if (::pthread_create(&m_WakeThread, attrPtr, wakeThreadEntry, m_TapState) == 0) {
             m_WakeThreadRunning = true;
         }
-        if (::pthread_create(&m_TapThread, nullptr, tapThreadEntry, m_TapState) == 0) {
+        if (::pthread_create(&m_TapThread, attrPtr, tapThreadEntry, m_TapState) == 0) {
             m_TapThreadRunning = true;
+        }
+        if (hasAttr) {
+            ::pthread_attr_destroy(&attr);
         }
         m_ThreadsStarted = true;
     }
@@ -609,6 +657,7 @@ public:
             CGEventTapEnable(m_TapState->tapPort, false);
         }
         restoreAppMenuShortcuts();
+        updateLatencyActivity(false);
     }
 
     void noteKeyEvent(const SDL_KeyboardEvent* event, bool wasSpecialCombo)
@@ -680,13 +729,14 @@ public:
 private:
     void applyEffectiveCaptureState()
     {
+        const bool inputActive = m_WindowFocused && m_CaptureActive && !m_ModalDialogOpen;
+        updateLatencyActivity(inputActive);
+
         const bool translationOn = (m_TranslationMode != StreamingPreferences::STM_OFF);
         const bool allowMenuSuppression =
                 m_MenuSuppressionWanted &&
                 translationOn &&
-                m_WindowFocused &&
-                m_CaptureActive &&
-                !m_ModalDialogOpen;
+                inputActive;
 
         if (allowMenuSuppression) {
             suppressAppMenuShortcuts();
@@ -697,15 +747,36 @@ private:
 
         const bool allowTap =
                 m_HasTapRules &&
-                m_WindowFocused &&
-                m_CaptureActive &&
-                !m_ModalDialogOpen &&
+                inputActive &&
                 !m_TapState->permanentlyDisabled.load(std::memory_order_acquire) &&
                 m_TapState->tapPort != nullptr;
 
         m_TapState->active.store(allowTap, std::memory_order_release);
         if (m_TapState->tapPort) {
             CGEventTapEnable(m_TapState->tapPort, allowTap);
+        }
+    }
+
+    void updateLatencyActivity(bool active)
+    {
+        if (![NSThread isMainThread]) {
+            return;
+        }
+        if (active) {
+            if (m_LatencyActivity == nil) {
+                @autoreleasepool {
+                    m_LatencyActivity = [[[NSProcessInfo processInfo]
+                        beginActivityWithOptions:(NSActivityUserInteractive | NSActivityLatencyCritical)
+                        reason:@"Secure Desktop Stream active input"] retain];
+                }
+            }
+        }
+        else if (m_LatencyActivity != nil) {
+            @autoreleasepool {
+                [[NSProcessInfo processInfo] endActivity:m_LatencyActivity];
+                [m_LatencyActivity release];
+                m_LatencyActivity = nil;
+            }
         }
     }
 
@@ -914,6 +985,7 @@ private:
     id m_DeactivateObserver = nil;
     id m_HideObserver = nil;
     id m_TisObserver = nil;
+    id m_LatencyActivity = nil;
 
     QSet<QString> m_ReportedIds;
     std::function<void(const RuntimeConflictNotification&)> m_OnRuntimeConflict;
