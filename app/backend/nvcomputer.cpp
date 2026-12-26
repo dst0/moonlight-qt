@@ -348,7 +348,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
         for (const QString& feature : features) {
             QString f = feature.trimmed().toLower();
             if ((f == "clipboard" || f == "files" || f == "mic" || f == "file_clipboard" ||
-                 f == "focus_context" ||
+                 f == "focus_context" || f == "input_locks" ||
                  f == "host_encoder" || f == "host_capture_adapter" || f == "host_resolution" ||
                  f == "host_display_backend" ||
                  f == "lazy_clipboard" || f == "xdnd_drop" || f == "hw_ycocgr_444" ||
