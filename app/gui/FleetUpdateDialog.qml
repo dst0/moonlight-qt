@@ -128,14 +128,14 @@ NavigableDialog {
 
     function progressRingFillColor(status) {
         if (status === "failed" || status === "rolled_back" || status === "error") return dialog.dangerColor
-        if (status === "cancelled" || status === "cancelling") return dialog.warnColor
+        if (status === "cancelled" || status === "cancelling" || status === "skipped") return dialog.warnColor
         return dialog.successColor
     }
 
     function deployStatusColor(status) {
         if (status === "updated" || status === "up_to_date" || status === "ok") return dialog.successColor
         if (status === "failed" || status === "rolled_back" || status === "error") return dialog.dangerColor
-        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled" || status === "cancelling") return dialog.warnColor
+        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled" || status === "cancelling" || status === "skipped") return dialog.warnColor
         return dialog.accentColor
     }
 
@@ -146,7 +146,7 @@ NavigableDialog {
         if (status === "failed" || status === "rolled_back" || status === "error") {
             return isDarkTheme ? "#351b1e" : "#ffebe9"
         }
-        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled" || status === "cancelling") {
+        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled" || status === "cancelling" || status === "skipped") {
             return isDarkTheme ? "#2d2515" : "#fff8c5"
         }
         return isDarkTheme ? "#1b2c44" : "#ddf4ff"
@@ -159,7 +159,7 @@ NavigableDialog {
         if (status === "failed" || status === "rolled_back" || status === "error") {
             return isDarkTheme ? "#8e2d2d" : "#ff8182"
         }
-        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled" || status === "cancelling") {
+        if (status === "pending" || status === "queued" || status === "warn" || status === "cancelled" || status === "cancelling" || status === "skipped") {
             return isDarkTheme ? "#6e5117" : "#d4a72c"
         }
         return isDarkTheme ? "#2f5785" : "#80ccff"
@@ -540,6 +540,7 @@ NavigableDialog {
 
                                     Label {
                                         id: hostDeployStatusLabel
+                                        objectName: "hostDeployStatusLabel"
                                         anchors.centerIn: parent
                                         text: hostCard.hostDeployStatus.toUpperCase()
                                         textFormat: Text.PlainText
@@ -775,7 +776,9 @@ NavigableDialog {
                                         hostCard.hostDeployStatus === "rolled_back" ||
                                         hostCard.hostDeployStatus === "error")
                                        ? dialog.dangerColor
-                                       : dialog.textMuted
+                                       : (hostCard.hostDeployStatus === "skipped"
+                                          ? dialog.warnColor
+                                          : dialog.textMuted)
                                 text: hostErrText.length > 0
                                       ? ((hostDeployMsg.length > 0 && hostDeployMsg !== hostErrText)
                                          ? (hostDeployMsg + "\n" + hostErrText)

@@ -2351,8 +2351,12 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
                 }
                 const QString hostErr = readJsonString(ho, "error");
                 if (!hostErr.isEmpty()) {
-                    item.insert(QStringLiteral("error"), hostErr);
-                    item.insert(QStringLiteral("deployMessage"), hostErr);
+                    if (status == QStringLiteral("skipped")) {
+                        item.insert(QStringLiteral("deployMessage"), hostErr);
+                    } else {
+                        item.insert(QStringLiteral("error"), hostErr);
+                        item.insert(QStringLiteral("deployMessage"), hostErr);
+                    }
                 }
                 item.insert(QStringLiteral("pqTlsOk"), ho.value(QStringLiteral("pq_tls_verified")).toBool());
                 m_Hosts[idx] = item;
@@ -2502,6 +2506,7 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
     const bool isInfoOnly = (status == QStringLiteral("info") && !obj.contains(QStringLiteral("host_result")));
     auto isTerminalForCancelling = [](const QString& s, int p, bool isClient) {
         if (s == QStringLiteral("cancelled") ||
+            s == QStringLiteral("skipped") ||
             s == QStringLiteral("updated") ||
             s == QStringLiteral("up_to_date") ||
             s == QStringLiteral("failed") ||
@@ -2517,6 +2522,7 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
     };
     auto isAlreadyTerminalState = [](const QString& s, int curPct, bool isClient) {
         if (s == QStringLiteral("cancelled") ||
+            s == QStringLiteral("skipped") ||
             s == QStringLiteral("updated") ||
             s == QStringLiteral("up_to_date") ||
             s == QStringLiteral("failed") ||
@@ -2645,7 +2651,13 @@ bool UpdateManager::processNdjsonLine(const QByteArray& line)
                         }
                         const QString hrErr = readJsonString(hr, "error");
                         if (!hrErr.isEmpty()) {
-                            item.insert(QStringLiteral("error"), hrErr);
+                            if (hrStatus == QStringLiteral("skipped")) {
+                                if (message.isEmpty() || !canUpdateFromCancelling) {
+                                    item.insert(QStringLiteral("deployMessage"), hrErr);
+                                }
+                            } else {
+                                item.insert(QStringLiteral("error"), hrErr);
+                            }
                         }
                         item.insert(QStringLiteral("pqTlsOk"), hr.value(QStringLiteral("pq_tls_verified")).toBool());
                     }

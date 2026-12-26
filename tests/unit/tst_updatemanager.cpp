@@ -2736,6 +2736,97 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
         }
     }
+
+    void skippedHostShowsWarningNotError()
+    {
+        if (qobject_cast<QGuiApplication*>(QCoreApplication::instance()) == nullptr) {
+            QSKIP("needs a QGuiApplication");
+        }
+        const QString guiDir = testSourceRoot() + QStringLiteral("/app/gui");
+        UpdateManager& qmlMgr = sharedQmlUpdateManager();
+        qmlMgr.clearLogs();
+        qmlMgr.setRepoRootOverride(QStringLiteral("/nonexistent/repo"));
+        qmlMgr.setInstallerPathOverride(QStringLiteral("/nonexistent/sds-installer"));
+        QVERIFY(qmlMgr.parseStatusReportJson(R"({
+            "target_sunshine_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "target_sunshine_short": "bbbbbbbb",
+            "hosts": [
+                {"uuid": "u-skip", "name": "host-skip", "host_ip": "192.168.10.30", "reachable": true, "pq_tls_ok": true, "current_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "target_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "update_available": true},
+                {"uuid": "u-fail", "name": "host-fail", "host_ip": "192.168.10.31", "reachable": true, "pq_tls_ok": true, "current_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "target_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "update_available": true}
+            ],
+            "client": {"current_commit": "cccccccccccccccccccccccccccccccccccccccc", "target_commit": "cccccccccccccccccccccccccccccccccccccccc", "update_available": false}
+        })"));
+
+        auto findHost = [&](const QString& uuid) -> QVariantMap {
+            for (const QVariant& v : qmlMgr.hosts()) {
+                const QVariantMap m = v.toMap();
+                if (m.value(QStringLiteral("uuid")).toString() == uuid) {
+                    return m;
+                }
+            }
+            return {};
+        };
+
+        // Progress event with status=warn and host_result.status=skipped carries reason in error field.
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"deploy-host","target":"u-skip","status":"warn","progress_pct":100,"message":"No signed release published yet","host_result":{"uuid":"u-skip","name":"host-skip","host_ip":"192.168.10.30","status":"skipped","error":"No signed release published yet","pq_tls_verified":true,"rolled_back":false}})"));
+        QCOMPARE(findHost(QStringLiteral("u-skip")).value(QStringLiteral("deployStatus")).toString(), QStringLiteral("skipped"));
+        QCOMPARE(findHost(QStringLiteral("u-skip")).value(QStringLiteral("deployProgress")).toInt(), 100);
+        QVERIFY(findHost(QStringLiteral("u-skip")).value(QStringLiteral("error")).toString().isEmpty());
+        QCOMPARE(findHost(QStringLiteral("u-skip")).value(QStringLiteral("deployMessage")).toString(),
+                 QStringLiteral("No signed release published yet"));
+
+        // Skipped is terminal: a later non-terminal event must not clobber it.
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"phase":"deploy-host","target":"u-skip","status":"running","progress_pct":50,"message":"Stale event"})"));
+        QCOMPARE(findHost(QStringLiteral("u-skip")).value(QStringLiteral("deployStatus")).toString(), QStringLiteral("skipped"));
+        QCOMPARE(findHost(QStringLiteral("u-skip")).value(QStringLiteral("deployMessage")).toString(),
+                 QStringLiteral("No signed release published yet"));
+
+        // final_result keeps skipped reason out of error while preserving real errors for failed hosts.
+        QVERIFY(qmlMgr.processNdjsonLine(R"({"type":"final_result","result":{"ok":false,"summary":"Fleet update finished","errors":["SSH failed"],"host_results":[{"uuid":"u-skip","status":"skipped","error":"No signed release published yet","pq_tls_verified":true},{"uuid":"u-fail","status":"failed","error":"SSH failed","pq_tls_verified":false}]}})"));
+        QVERIFY(findHost(QStringLiteral("u-skip")).value(QStringLiteral("error")).toString().isEmpty());
+        QCOMPARE(findHost(QStringLiteral("u-skip")).value(QStringLiteral("deployMessage")).toString(),
+                 QStringLiteral("No signed release published yet"));
+        QCOMPARE(findHost(QStringLiteral("u-fail")).value(QStringLiteral("error")).toString(),
+                 QStringLiteral("SSH failed"));
+
+        std::unique_ptr<QObject> win = createFleetDialogWindow(sharedQmlEngine(), guiDir);
+        QVERIFY(win != nullptr);
+        QObject* dlg = win->property("fleetDialog").value<QObject*>();
+        QVERIFY(dlg);
+        QVERIFY(QMetaObject::invokeMethod(dlg, "open"));
+        QTRY_VERIFY_WITH_TIMEOUT(dlg->property("opened").toBool(), 3000);
+
+        const QColor warnColor = dlg->property("warnColor").value<QColor>();
+        const QColor dangerColor = dlg->property("dangerColor").value<QColor>();
+
+        QTRY_COMPARE_WITH_TIMEOUT(findQmlObjects(dlg, QStringLiteral("hostStatusLabel")).size(), 2, 2000);
+        const QList<QObject*> statusLabels = findQmlObjects(dlg, QStringLiteral("hostStatusLabel"));
+        const QList<QObject*> badges = findQmlObjects(dlg, QStringLiteral("hostDeployStatusLabel"));
+        const QList<QObject*> rings = findQmlObjects(dlg, QStringLiteral("hostProgressRing"));
+        const QList<QObject*> messages = findQmlObjects(dlg, QStringLiteral("hostErrorOrDeployLabel"));
+        QCOMPARE(badges.size(), 2);
+        QCOMPARE(rings.size(), 2);
+        QCOMPARE(messages.size(), 2);
+
+        const int skipIdx = (badges.at(0)->property("text").toString() == QStringLiteral("SKIPPED")) ? 0 : 1;
+        const int failIdx = 1 - skipIdx;
+
+        QCOMPARE(statusLabels.at(skipIdx)->property("text").toString(), QStringLiteral("Update available"));
+        QCOMPARE(badges.at(skipIdx)->property("text").toString(), QStringLiteral("SKIPPED"));
+        QCOMPARE(badges.at(skipIdx)->property("color").value<QColor>(), warnColor);
+        QCOMPARE(rings.at(skipIdx)->property("fillColor").value<QColor>(), warnColor);
+        QCOMPARE(messages.at(skipIdx)->property("text").toString(), QStringLiteral("No signed release published yet"));
+        QCOMPARE(messages.at(skipIdx)->property("color").value<QColor>(), warnColor);
+
+        QCOMPARE(statusLabels.at(failIdx)->property("text").toString(), QStringLiteral("Error"));
+        QCOMPARE(badges.at(failIdx)->property("text").toString(), QStringLiteral("FAILED"));
+        QCOMPARE(badges.at(failIdx)->property("color").value<QColor>(), dangerColor);
+        QCOMPARE(rings.at(failIdx)->property("fillColor").value<QColor>(), dangerColor);
+        QCOMPARE(messages.at(failIdx)->property("color").value<QColor>(), dangerColor);
+
+        QVERIFY(QMetaObject::invokeMethod(dlg, "close"));
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg->property("opened").toBool(), 3000);
+    }
 };
 
 int runUpdateManagerTests(int argc, char** argv)
